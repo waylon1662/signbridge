@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SideBridge 首次接入向导</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 640px; margin: 0 auto; padding: 20px 16px 60px; line-height: 1.6; color: #1c1c1e; }
+  h1 { font-size: 22px; }
+  .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin: 14px 0; }
+  .card.done { border-color: #34c759; background: #f2fbf4; }
+  .card.active { border-color: #007aff; }
+  .card h2 { font-size: 17px; margin: 0 0 8px; }
+  button, .btn { display: inline-block; background: #007aff; color: #fff; border: 0;
+    border-radius: 10px; padding: 10px 18px; font-size: 16px; cursor: pointer; text-decoration: none; }
+  button:disabled { background: #bbb; }
+  .warn { background: #fff8e6; border: 1px solid #f0c040; border-radius: 12px; padding: 14px 16px; }
+  .err { color: #d70015; }
+  .ok { color: #248a3d; }
+  .muted { color: #666; font-size: 14px; }
+  code { background: #f2f2f7; padding: 1px 6px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<h1>SideBridge 首次接入向导</h1>
+<p class="muted">配对码：<code id="code">—</code>（和小助手显示的 6 位数字核对一致再继续）</p>
+
+<div class="warn">
+  <b>先看清再继续</b>
+  <ul>
+    <li>这是自建服务器方案：Apple ID 登录态、配对文件、签名私钥只存在你自己的服务器上，不要把服务器给别人共用。</li>
+    <li>免费 Apple ID 上限：同时最多 3 个 App、10 个 App ID、签名 7 天过期需续签。</li>
+    <li>证书数量有限：签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。向导签名之前会让你再确认一次。</li>
+    <li>设备需要 iOS / iPadOS 17.4 以上。</li>
+  </ul>
+</div>
+
+<div class="card" id="card-pairing">
+  <h2>1. 配对文件</h2>
+  <p id="pairing-status">等待电脑小助手上传…（数据线连电脑，手机点「信任此电脑」）</p>
+  <p class="muted">没有小助手时也可以手动选已有的 RPPairing 文件：
+    <input type="file" id="pairing-file"></p>
+</div>
+
+<div class="card" id="card-account">
+  <h2>2. 登录 Apple ID</h2>
+  <p id="account-status">检测中…</p>
+  <p><a class="btn" href="/accounts" target="_blank" rel="noopener">打开账号页登录</a></p>
+  <p class="muted">建议用专门的 Apple ID，不要用主力账号。登录含双重认证，在账号页完成，回来这里会自动检测。</p>
+</div>
+
+<div class="card" id="card-identify">
+  <h2>3. 识别设备（Tailscale）</h2>
+  <p id="identify-status">服务器会挨个验证 tailnet 里在线的 iOS 设备，能通过配对验证的那台就是你的手机。</p>
+  <div id="ts-guide" style="display:none">
+    <p><b>还没找到设备？先让手机加入 Tailscale：</b></p>
+    <ol>
+      <li>手机装 Tailscale App 并登录同一个账号</li>
+      <li>允许添加 VPN 配置</li>
+      <li>打开 Tailscale 开关</li>
+      <li>注意：iOS 同时只能开一个 VPN，开 Tailscale 会顶掉 Loon 等其他 VPN，识别完可切回</li>
+    </ol>
+  </div>
+  <button id="btn-identify">开始识别</button>
+</div>
+
+<div class="card" id="card-team">
+  <h2>4. 注册到开发者 team</h2>
+  <p id="team-status">识别成功后，把这台设备注册进 Apple ID 的 team，签出的包才认这台机。</p>
+  <button id="btn-team" disabled>注册设备</button>
+</div>
+
+<div class="card" id="card-sign">
+  <h2>5. 签名 SideBridge</h2>
+  <p id="cert-status">证书状态检测中…</p>
+  <label><input type="checkbox" id="confirm-cert"> 我知道证书满时旧证书会被吊销，确认签名</label>
+  <p><button id="btn-sign" disabled>签名</button></p>
+  <p id="sign-status"></p>
+</div>
+
+<div class="card" id="card-install">
+  <h2>6. 安装到手机</h2>
+  <p id="install-status">签好后这里会出现安装链接，用手机浏览器打开本页点安装。</p>
+  <p id="install-link"></p>
+  <p class="muted">装完去 设置 → 通用 → VPN 与设备管理，信任开发者。之后刷新续签在 SideBridge 里完成，不用再连电脑。</p>
+</div>
+
+<p class="err" id="global-error"></p>
+
+<script>
+const params = new URLSearchParams(location.search);
+const token = params.get('token') || '';
+document.getElementById('code').textContent = params.get('code') || '—';
+const headers = { 'X-Onboard-Token': token };
+
+async function api(path, opts) {
+  const res = await fetch(path, Object.assign({ headers }, opts || {}));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data.error && data.error.message) || ('请求失败 ' + res.status));
+  return data;
+}
+function setText(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = cls || '';
+}
+function mark(id, cls) { document.getElementById(id).className = 'card ' + cls; }
+
+let state = null;
+async function refresh() {
+  try {
+    state = await api('/onboard/api/state');
+  } catch (e) {
+    setText('global-error', e.message, 'err');
+    return;
+  }
+  setText('global-error', '');
+
+  if (state.pairingUploaded) {
+    setText('pairing-status', '配对文件已收到 ✓', 'ok');
+    mark('card-pairing', 'done');
+  }
+  if (state.appleIdLoggedIn) {
+    setText('account-status', '已登录：' + state.appleId + ' ✓', 'ok');
+    mark('card-account', 'done');
+  } else {
+    setText('account-status', '服务器还没登录 Apple ID，点上面按钮去登录。');
+  }
+
+  const identified = !!state.tsIp;
+  if (identified) {
+    setText('identify-status',
+      '已识别：' + (state.deviceName || '') + '（' + (state.tsHostname || '') +
+      '，' + state.tsIp + '，UDID …' + (state.udidTail || '') + '）✓', 'ok');
+    mark('card-identify', 'done');
+    document.getElementById('ts-guide').style.display = 'none';
+  } else if (state.step === 'identifying') {
+    setText('identify-status', state.probeStatus || '识别中…');
+  } else if (state.step === 'ts_not_found' || state.step === 'ts_unavailable') {
+    setText('identify-status', state.error || '没找到设备', 'err');
+    document.getElementById('ts-guide').style.display = 'block';
+  }
+  document.getElementById('btn-identify').disabled =
+    !state.pairingUploaded || state.step === 'identifying' || identified;
+
+  const teamDone = ['team_registered', 'signing', 'signed'].includes(state.step);
+  document.getElementById('btn-team').disabled = !identified || teamDone || !state.appleIdLoggedIn;
+  if (teamDone) {
+    setText('team-status', '设备已注册到 team ✓', 'ok');
+    mark('card-team', 'done');
+  } else if (state.error && state.step === 'identified') {
+    setText('team-status', state.error, 'err');
+  }
+
+  document.getElementById('btn-sign').disabled =
+    !(state.step === 'team_registered') || !document.getElementById('confirm-cert').checked;
+  if (state.step === 'signing') setText('sign-status', '签名中，稍等…');
+  if (state.step === 'signed') {
+    setText('sign-status', '签名完成 ✓', 'ok');
+    mark('card-sign', 'done');
+    const manifest = location.origin + '/onboard/install/' + token + '/manifest.plist';
+    const itms = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(manifest);
+    document.getElementById('install-status').textContent = '在手机上点下面按钮安装 SideBridge：';
+    document.getElementById('install-link').innerHTML =
+      '<a class="btn" href="' + itms + '">安装 SideBridge</a>';
+    mark('card-install', 'active');
+  }
+}
+
+async function loadCert() {
+  try {
+    const c = await api('/onboard/api/cert-status');
+    if (!c.loggedIn) { setText('cert-status', '登录 Apple ID 后显示证书状态。'); return; }
+    setText('cert-status', '当前 team 证书数量：' + c.certCount + '。' + (c.warning || ''));
+  } catch (e) {
+    setText('cert-status', e.message, 'err');
+  }
+}
+
+document.getElementById('pairing-file').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  try {
+    await api('/onboard/api/pairing', { method: 'POST', body: await file.arrayBuffer() });
+    refresh();
+  } catch (e) { setText('pairing-status', e.message, 'err'); }
+});
+document.getElementById('btn-identify').addEventListener('click', async () => {
+  try { await api('/onboard/api/identify', { method: 'POST' }); refresh(); }
+  catch (e) { setText('identify-status', e.message, 'err'); }
+});
+document.getElementById('btn-team').addEventListener('click', async () => {
+  try {
+    setText('team-status', '注册中…');
+    await api('/onboard/api/register-team', { method: 'POST' });
+    loadCert(); refresh();
+  } catch (e) { setText('team-status', e.message, 'err'); }
+});
+document.getElementById('confirm-cert').addEventListener('change', refresh);
+document.getElementById('btn-sign').addEventListener('click', async () => {
+  try {
+    await api('/onboard/api/sign-sb', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+      body: JSON.stringify({ confirmCertRisk: true }),
+    });
+    refresh();
+  } catch (e) { setText('sign-status', e.message, 'err'); }
+});
+
+refresh(); loadCert();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
