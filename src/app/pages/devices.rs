@@ -19,11 +19,11 @@ pub fn Devices() -> impl IntoView {
     view! {
         <div class="page">
             <div class="page-header">
-                <h1>"Devices"</h1>
+                <h1>"设备"</h1>
             </div>
 
             <section class="card">
-                <h2>"Register Device by IP"</h2>
+                <h2>"按 IP 注册设备"</h2>
                 <RegisterForm action=register_action />
 
                 {move || {
@@ -31,7 +31,7 @@ pub fn Devices() -> impl IntoView {
                         Some(
                             view! {
                                 <div class="alert alert-info">
-                                    "Connecting to device. This can take a few seconds..."
+                                    "正在连接设备，可能需要几秒…"
                                 </div>
                             }
                                 .into_any(),
@@ -44,7 +44,7 @@ pub fn Devices() -> impl IntoView {
                                 Ok(id) => {
                                     view! {
                                         <div class="alert alert-success">
-                                            "Device registered (ID: " {id} ")"
+                                            "设备已注册（ID：" {id} ")"
                                         </div>
                                     }
                                         .into_any()
@@ -52,7 +52,7 @@ pub fn Devices() -> impl IntoView {
                                 Err(e) => {
                                     view! {
                                         <div class="alert alert-error">
-                                            "Error: " {e.to_string()}
+                                            "错误：" {e.to_string()}
                                         </div>
                                     }
                                         .into_any()
@@ -63,20 +63,20 @@ pub fn Devices() -> impl IntoView {
             </section>
 
             <section class="card">
-                <h2>"Registered Devices"</h2>
+                <h2>"已注册设备"</h2>
                 <Suspense fallback=|| {
-                    view! { <p class="loading">"Loading..."</p> }
+                    view! { <p class="loading">"加载中…"</p> }
                 }>
                     {move || {
                         devices
                             .get()
                             .map(|result| match result {
                                 Err(e) => {
-                                    view! { <p class="error">"Error: " {e.to_string()}</p> }
+                                    view! { <p class="error">"错误：" {e.to_string()}</p> }
                                         .into_any()
                                 }
                                 Ok(devs) if devs.is_empty() => {
-                                    view! { <p class="muted">"No devices registered."</p> }
+                                    view! { <p class="muted">"尚未注册设备。"</p> }
                                         .into_any()
                                 }
                                 Ok(devs) => {
@@ -84,10 +84,10 @@ pub fn Devices() -> impl IntoView {
                                         <table class="table">
                                             <thead>
                                                 <tr>
-                                                    <th>"Name"</th>
+                                                    <th>"名称"</th>
                                                     <th>"IP"</th>
                                                     <th>"UDID"</th>
-                                                    <th>"Actions"</th>
+                                                    <th>"操作"</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -96,7 +96,7 @@ pub fn Devices() -> impl IntoView {
                                                     .map(|d| {
                                                         let id = d.id.clone();
                                                         let confirm_msg = format!(
-                                                            "Delete device \"{}\"? This removes it from JAS but does not touch the device itself.",
+                                                            "删除设备 \"{}\"？这只会把它从 JAS 移除，不影响设备本身。",
                                                             d.name,
                                                         );
                                                         let mdns_ip = d.mdns_ip.clone();
@@ -116,7 +116,7 @@ pub fn Devices() -> impl IntoView {
                                                                         href=format!("/devices/{}", d.id)
                                                                         attr:class="btn btn-sm btn-secondary"
                                                                     >
-                                                                        "Manage"
+                                                                        "管理"
                                                                     </A>
                                                                     <form on:submit=move |e: leptos::ev::SubmitEvent| {
                                                                         e.prevent_default();
@@ -125,7 +125,7 @@ pub fn Devices() -> impl IntoView {
                                                                         }
                                                                     }>
                                                                         <button type="submit" class="btn btn-sm btn-danger">
-                                                                            "Delete"
+                                                                            "删除"
                                                                         </button>
                                                                     </form>
                                                                 </td>
@@ -155,10 +155,10 @@ fn RegisterForm(action: ServerAction<RegisterDevice>) -> impl IntoView {
         <ActionForm action=action>
             <div class="form-row">
                 <label class="form-field">
-                    "IP Address" <input type="text" name="ip" required placeholder="10.0.0.2" />
+                    "IP 地址" <input type="text" name="ip" required placeholder="10.0.0.2" />
                 </label>
                 <label class="form-field">
-                    "RPPairing File (.plist)"
+                    "RPPairing 配对文件 (.plist)"
                     <input
                         type="file"
                         accept=".plist"
@@ -179,7 +179,7 @@ fn RegisterForm(action: ServerAction<RegisterDevice>) -> impl IntoView {
                 class="btn btn-primary"
                 prop:disabled=move || pairing_b64.get().is_empty() || action.pending().get()
             >
-                {move || if action.pending().get() { "Registering…" } else { "Register" }}
+                {move || if action.pending().get() { "注册中…" } else { "注册" }}
             </button>
         </ActionForm>
     }
@@ -200,7 +200,7 @@ fn read_file_as_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSigna
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
 
-    status.set(format!("Reading {}...", file.name()));
+    status.set(format!("读取 {} 中…", file.name()));
     let reader = web_sys::FileReader::new().expect("FileReader");
     let r2 = reader.clone();
     let cb: Closure<dyn FnMut()> = Closure::once(move || {
@@ -208,7 +208,7 @@ fn read_file_as_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSigna
             if let Some(data_url) = result.as_string() {
                 if let Some(b64) = data_url.split(',').nth(1) {
                     out.set(b64.to_string());
-                    status.set("File loaded.".to_string());
+                    status.set("文件已加载。".to_string());
                 }
             }
         }

@@ -1,12 +1,14 @@
 use leptos::prelude::*;
 use leptos_router::components::A;
 
+use crate::app::components::{job_kind_label, job_stage_label, job_status_label};
 use crate::app::{list_jobs, QueueEntry};
 
 fn format_ts(ts: Option<i64>) -> String {
     match ts {
         Some(ts) => chrono::DateTime::from_timestamp(ts, 0)
             .unwrap_or_default()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
             .format("%Y-%m-%d %H:%M")
             .to_string(),
         None => "-".to_string(),
@@ -58,39 +60,39 @@ pub fn Queue() -> impl IntoView {
     view! {
         <div class="page">
             <div class="page-header">
-                <h1>"Job Queue"</h1>
+                <h1>"任务队列"</h1>
                 <button
                     class="btn btn-sm btn-secondary"
                     on:click=move |_| trigger.update(|n| *n += 1)
                 >
-                    "Refresh"
+                    "续签"
                 </button>
             </div>
 
-            <Suspense fallback=|| view! { <p class="loading">"Loading jobs…"</p> }>
+            <Suspense fallback=|| view! { <p class="loading">"任务加载中…"</p> }>
                 {move || {
                     jobs.get()
                         .map(|result| match result {
                             Err(e) => {
                                 view! {
-                                    <p class="error">"Failed to load queue: " {e.to_string()}</p>
+                                    <p class="error">"队列加载失败：" {e.to_string()}</p>
                                 }
                                     .into_any()
                             }
                             Ok(entries) if entries.is_empty() => {
-                                view! { <p class="muted">"No jobs yet."</p> }.into_any()
+                                view! { <p class="muted">"暂无任务。"</p> }.into_any()
                             }
                             Ok(entries) => {
                                 view! {
                                     <table class="table">
                                         <thead>
                                             <tr>
-                                                <th>"App"</th>
-                                                <th>"Device"</th>
-                                                <th>"Kind"</th>
-                                                <th>"Status"</th>
-                                                <th>"Started"</th>
-                                                <th>"Finished"</th>
+                                                <th>"应用"</th>
+                                                <th>"设备"</th>
+                                                <th>"类型"</th>
+                                                <th>"状态"</th>
+                                                <th>"开始时间"</th>
+                                                <th>"完成时间"</th>
                                             </tr>
                                         </thead>
                                         <tbody>
@@ -119,10 +121,10 @@ pub fn Queue() -> impl IntoView {
                                                                     {j.device_name}
                                                                 </A>
                                                             </td>
-                                                            <td class="mono">{j.kind}</td>
+                                                            <td>{job_kind_label(&j.kind)}</td>
                                                             <td>
                                                                 <span class=badge_class>
-                                                                    {j.status.clone()}
+                                                                    {job_status_label(&j.status)}
                                                                 </span>
                                                                 {is_running
                                                                     .then(|| {
@@ -130,7 +132,7 @@ pub fn Queue() -> impl IntoView {
                                                                             .map(|s| {
                                                                                 view! {
                                                                                     <span class="job-stage">
-                                                                                        " - " {s}
+                                                                                        " - " {job_stage_label(&s)}
                                                                                     </span>
                                                                                 }
                                                                             })

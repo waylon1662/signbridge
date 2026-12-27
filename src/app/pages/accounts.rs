@@ -29,7 +29,7 @@ pub fn Accounts() -> impl IntoView {
     view! {
         <div class="page">
             <div class="page-header">
-                <h1>"Apple Accounts"</h1>
+                <h1>"Apple 账号"</h1>
             </div>
 
             {move || {
@@ -40,7 +40,7 @@ pub fn Accounts() -> impl IntoView {
                         Ok(n) => {
                             view! {
                                 <div class="alert alert-success">
-                                    "Revoked " {n}
+                                    "已吊销 " {n}
                                     " iOS development certificate(s). You can now install apps again."
                                 </div>
                             }
@@ -49,7 +49,7 @@ pub fn Accounts() -> impl IntoView {
                         Err(e) => {
                             view! {
                                 <div class="alert alert-error">
-                                    "Revoke failed: " {e.to_string()}
+                                    "吊销失败：" {e.to_string()}
                                 </div>
                             }
                                 .into_any()
@@ -58,25 +58,25 @@ pub fn Accounts() -> impl IntoView {
             }}
 
             <section class="card">
-                <h2>"Add Apple ID"</h2>
+                <h2>"添加 Apple ID"</h2>
                 <AddAccountForm on_success=move || accounts.refetch() />
             </section>
 
             <section class="card">
-                <h2>"Accounts"</h2>
+                <h2>"账号"</h2>
                 <Suspense fallback=|| {
-                    view! { <p class="loading">"Loading..."</p> }
+                    view! { <p class="loading">"加载中…"</p> }
                 }>
                     {move || {
                         accounts
                             .get()
                             .map(|r| match r {
                                 Err(e) => {
-                                    view! { <p class="error">"Error: " {e.to_string()}</p> }
+                                    view! { <p class="error">"错误：" {e.to_string()}</p> }
                                         .into_any()
                                 }
                                 Ok(accs) if accs.is_empty() => {
-                                    view! { <p class="muted">"No accounts added yet."</p> }
+                                    view! { <p class="muted">"尚未添加账号。"</p> }
                                         .into_any()
                                 }
                                 Ok(accs) => {
@@ -85,8 +85,8 @@ pub fn Accounts() -> impl IntoView {
                                             <thead>
                                                 <tr>
                                                     <th>"Apple ID"</th>
-                                                    <th>"Team"</th>
-                                                    <th>"Actions"</th>
+                                                    <th>"团队"</th>
+                                                    <th>"操作"</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -99,11 +99,11 @@ pub fn Accounts() -> impl IntoView {
                                                         let appids_id = a.id.clone();
                                                         let appids_email = a.apple_id.clone();
                                                         let delete_msg = format!(
-                                                            "Remove account \"{}\" from JAS? Installed apps signed with this account will keep running until their certs expire.",
+                                                            "从 JAS 移除账号 \"{}\"？用此账号签名的已装应用会继续运行，直到证书过期。",
                                                             a.apple_id,
                                                         );
                                                         let revoke_msg = format!(
-                                                            "Revoke ALL iOS development certificates for \"{}\"? Apps signed with the revoked cert will stop working until you reinstall them.",
+                                                            "吊销 \"{}\" 的全部 iOS 开发证书？用被吊销证书签名的应用将无法运行，直到重新安装。",
                                                             a.apple_id,
                                                         );
                                                         view! {
@@ -139,9 +139,9 @@ pub fn Accounts() -> impl IntoView {
                                                                     >
                                                                         {move || {
                                                                             if app_ids_loading.get() {
-                                                                                "Loading..."
+                                                                                "加载中…"
                                                                             } else {
-                                                                                "App IDs"
+                                                                                "App ID"
                                                                             }
                                                                         }}
                                                                     </button>
@@ -164,9 +164,9 @@ pub fn Accounts() -> impl IntoView {
                                                                     >
                                                                         {move || {
                                                                             if lc_exporting.get() {
-                                                                                "Exporting..."
+                                                                                "导出中…"
                                                                             } else {
-                                                                                "Export LC Cert"
+                                                                                "导出 LC 证书"
                                                                             }
                                                                         }}
                                                                     </button>
@@ -180,7 +180,7 @@ pub fn Accounts() -> impl IntoView {
                                                                         }
                                                                     }>
                                                                         <button type="submit" class="btn btn-sm btn-warning">
-                                                                            "Revoke Certs"
+                                                                            "吊销证书"
                                                                         </button>
                                                                     </form>
                                                                     <form on:submit=move |e: leptos::ev::SubmitEvent| {
@@ -193,7 +193,7 @@ pub fn Accounts() -> impl IntoView {
                                                                         }
                                                                     }>
                                                                         <button type="submit" class="btn btn-sm btn-danger">
-                                                                            "Remove"
+                                                                            "移除"
                                                                         </button>
                                                                     </form>
                                                                 </td>
@@ -215,7 +215,7 @@ pub fn Accounts() -> impl IntoView {
                 app_ids_result.get().map(|result| match result {
                     Err(e) => {
                         view! {
-                            <div class="alert alert-error">"App ID list failed: " {e}</div>
+                            <div class="alert alert-error">"App ID 列表获取失败：" {e}</div>
                         }
                             .into_any()
                     }
@@ -234,7 +234,7 @@ pub fn Accounts() -> impl IntoView {
                                 <p class="muted" style="margin-bottom:12px">{summary}</p>
                                 {if data.entries.is_empty() {
                                     view! {
-                                        <p class="muted">"No App IDs registered."</p>
+                                        <p class="muted">"尚未注册 App ID。"</p>
                                     }
                                         .into_any()
                                 } else {
@@ -242,9 +242,9 @@ pub fn Accounts() -> impl IntoView {
                                         <table class="table">
                                             <thead>
                                                 <tr>
-                                                    <th>"Name"</th>
-                                                    <th>"Identifier"</th>
-                                                    <th>"Expires In"</th>
+                                                    <th>"名称"</th>
+                                                    <th>"标识符"</th>
+                                                    <th>"剩余有效期"</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -263,7 +263,7 @@ pub fn Accounts() -> impl IntoView {
                                                             .map(|ts| round_up_duration(ts - now_secs))
                                                             .unwrap_or_else(|| "-".to_string());
                                                         let expiry_class = if expiry_label
-                                                            == "Expired"
+                                                            == "已过期"
                                                         {
                                                             "error"
                                                         } else {
@@ -298,7 +298,7 @@ pub fn Accounts() -> impl IntoView {
                 lc_export_result.get().map(|result| match result {
                     Err(e) => {
                         view! {
-                            <div class="alert alert-error">"Certificate export failed: " {e}</div>
+                            <div class="alert alert-error">"证书导出失败：" {e}</div>
                         }
                             .into_any()
                     }
@@ -320,24 +320,24 @@ pub fn Accounts() -> impl IntoView {
                         );
                         view! {
                             <section class="card lc-cert-export">
-                                <h2>"LiveContainer Certificate"</h2>
+                                <h2>"LiveContainer 证书"</h2>
                                 <p class="muted">
-                                    "Use \"Add to LiveContainer\" to import directly, or download "
-                                    "the file and rename it from "
-                                    <code>".p"</code> " to " <code>".p12"</code>
-                                    " in the Files app before importing manually."
+                                    "点「添加到 LiveContainer」可直接导入；或下载文件后，"
+                                    "在「文件」App 里把扩展名从 "
+                                    <code>".p"</code> " 改为 " <code>".p12"</code>
+                                    " 再手动导入。"
                                 </p>
-                                <p>"Password: " <code>{cert.password.clone()}</code></p>
+                                <p>"密码：" <code>{cert.password.clone()}</code></p>
                                 <div class="lc-cert-actions">
                                     <a class="btn btn-primary" href=lc_href>
-                                        "Add to LiveContainer"
+                                        "添加到 LiveContainer"
                                     </a>
                                     <a
                                         class="btn btn-secondary"
                                         href=download_href
                                         download="ALTCertificate.p"
                                     >
-                                        "Download ALTCertificate.p"
+                                        "下载 ALTCertificate.p"
                                     </a>
                                 </div>
                             </section>
@@ -486,7 +486,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                 />
                             </label>
                             <label class="form-field">
-                                "Password"
+                                "密码"
                                 <input
                                     type="password"
                                     required
@@ -496,9 +496,9 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                 />
                             </label>
                         </div>
-                        <p class="hint">"Your password is used once and never stored."</p>
+                        <p class="hint">"密码仅使用一次，绝不存储。"</p>
                         <button type="submit" class="btn btn-primary" prop:disabled=pending>
-                            {move || if pending.get() { "Signing in..." } else { "Sign In" }}
+                            {move || if pending.get() { "登录中…" } else { "登录" }}
                         </button>
                     </form>
                 }
@@ -509,7 +509,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                     None => {
                         view! {
                             <div class="tfa-step">
-                                <p class="hint">"Contacting Apple..."</p>
+                                <p class="hint">"正在联系 Apple…"</p>
                             </div>
                         }
                             .into_any()
@@ -521,7 +521,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                         view! {
                             <div class="tfa-step">
                                 <p>
-                                    "That verification method didn't work. Choose another way to receive your code."
+                                    "该验证方式不可用，请选择其他接收验证码的方式。"
                                 </p>
                                 <TwoFactorMethods
                                     numbers=p.numbers.clone()
@@ -535,7 +535,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                     prop:disabled=pending
                                     on:click=cancel
                                 >
-                                    "Cancel"
+                                    "取消"
                                 </button>
                             </div>
                         }
@@ -554,11 +554,11 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                 <p>
                                     {if sms {
                                         match target {
-                                            Some(n) => format!("Enter the code texted to {n}."),
-                                            None => "Enter the code sent by text message.".to_string(),
+                                            Some(n) => format!("输入发送到 {n} 的验证码。"),
+                                            None => "输入短信收到的验证码。".to_string(),
                                         }
                                     } else {
-                                        "A two-factor code was sent to your trusted devices."
+                                        "双重认证验证码已发送到你的受信任设备。"
                                             .to_string()
                                     }}
                                 </p>
@@ -584,12 +584,12 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                         prop:disabled=pending
                                     >
                                         {move || {
-                                            if pending.get() { "Verifying..." } else { "Submit Code" }
+                                            if pending.get() { "验证中…" } else { "提交验证码" }
                                         }}
                                     </button>
                                 </form>
 
-                                <p class="hint tfa-alt-label">"Didn't get it?"</p>
+                                <p class="hint tfa-alt-label">"没收到？"</p>
                                 <div class="tfa-methods">
                                     <button
                                         type="button"
@@ -597,7 +597,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                         prop:disabled=pending
                                         on:click=move |_| act(TwoFactorAction::ResendCode)
                                     >
-                                        "Resend code"
+                                        "重新发送验证码"
                                     </button>
                                 </div>
                                 <TwoFactorMethods
@@ -612,7 +612,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                                     prop:disabled=pending
                                     on:click=cancel
                                 >
-                                    "Cancel"
+                                    "取消"
                                 </button>
                             </div>
                         }
@@ -654,7 +654,7 @@ where
                             prop:disabled=pending
                             on:click=move |_| act(TwoFactorAction::SendToDevices)
                         >
-                            "Send to trusted devices"
+                            "发送到受信任设备"
                         </button>
                     }
                 })}
@@ -669,7 +669,7 @@ where
                             prop:disabled=pending
                             on:click=move |_| act(TwoFactorAction::SendSms(id))
                         >
-                            {format!("Text {}", n.number)}
+                            {format!("短信 {}", n.number)}
                         </button>
                     }
                 })

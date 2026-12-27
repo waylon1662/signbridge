@@ -6,19 +6,50 @@
 /// "6d") so the counter never understates how much time is left.
 pub fn round_up_duration(remaining_secs: i64) -> String {
     if remaining_secs <= 0 {
-        return "Expired".to_string();
+        return "已过期".to_string();
     }
     if remaining_secs >= 86400 {
         let days = (remaining_secs as f64 / 86400.0).ceil() as i64;
-        format!("{days}d")
+        format!("{days}天")
     } else if remaining_secs >= 3600 {
         let hours = (remaining_secs as f64 / 3600.0).ceil() as i64;
-        format!("{hours}h")
+        format!("{hours}小时")
     } else if remaining_secs >= 60 {
         let mins = (remaining_secs as f64 / 60.0).ceil() as i64;
-        format!("{mins}m")
+        format!("{mins}分钟")
     } else {
-        format!("{remaining_secs}s")
+        format!("{remaining_secs}秒")
+    }
+}
+
+/// Chinese label for a job status stored in the DB (queued/running/done/failed).
+pub fn job_status_label(status: &str) -> String {
+    match status {
+        "queued" => "排队中".to_string(),
+        "running" => "运行中".to_string(),
+        "done" => "已完成".to_string(),
+        "failed" => "失败".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Chinese label for a job kind stored in the DB (install/refresh).
+pub fn job_kind_label(kind: &str) -> String {
+    match kind {
+        "install" => "安装".to_string(),
+        "refresh" => "续签".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Chinese label for a job progress stage (zipping/uploading/installing/refreshing).
+pub fn job_stage_label(stage: &str) -> String {
+    match stage {
+        "zipping" => "打包中".to_string(),
+        "uploading" => "上传中".to_string(),
+        "installing" => "安装中".to_string(),
+        "refreshing" => "续签中".to_string(),
+        other => other.to_string(),
     }
 }
 

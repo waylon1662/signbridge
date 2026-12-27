@@ -274,6 +274,19 @@ pub async fn build_anisette_provider(
         .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))
 }
 
+/// Discard the persisted anisette identity for `apple_id` so the next login
+/// provisions a fresh one. Apple permanently rejects most newly provisioned
+/// identities with GrandSlam -29004, so login retries with a new identity.
+pub async fn reset_anisette_identity(pool: &SqlitePool, apple_id: &str) -> anyhow::Result<()> {
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+        .await
+        .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
+    storage
+        .delete(isideload::anisette::remote_v3::ANISETTE_STATE_KEY)
+        .map_err(|e| anyhow::anyhow!("Anisette state delete failed: {e}"))?;
+    Ok(())
+}
+
 pub async fn restore_account(
     pool: &SqlitePool,
     apple_id: &str,
@@ -606,7 +619,6 @@ pub async fn install_ipa(
         .sign_app(
             PathBuf::from(ipa_path),
             Some(team),
-            true,
             None::<fn(f32) -> std::future::Ready<()>>,
             None,
             None,

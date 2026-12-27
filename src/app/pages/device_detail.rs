@@ -1,7 +1,9 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
 
-use crate::app::components::{confirm, round_up_duration};
+use crate::app::components::{
+    confirm, job_stage_label, job_status_label, round_up_duration,
+};
 use crate::app::{
     ChangeDeviceIp, DeleteApp, ExportPairing, InstallIpa, ReconcileApps, RefreshApp, RefreshDevice,
     ReimportPairing, SetRefreshEnabled, get_device_info, job_status, list_accounts, list_apps,
@@ -33,11 +35,11 @@ fn expires_in_label(installed_at: Option<i64>, last_refreshed: Option<i64>) -> S
 /// hint (mDNS never fires for VPN-only devices, so this is best-effort).
 fn connection_status(reachable_ms: Option<u64>, mdns_seen_at: Option<i64>) -> (String, &'static str) {
     if let Some(ms) = reachable_ms {
-        return (format!("Online ({ms}ms)"), "badge-online");
+        return (format!("在线（{ms}ms）"), "badge-online");
     }
 
     let Some(seen) = mdns_seen_at else {
-        return ("Not reachable".to_string(), "badge-offline");
+        return ("不可达".to_string(), "badge-offline");
     };
 
     #[cfg(target_arch = "wasm32")]
@@ -47,11 +49,11 @@ fn connection_status(reachable_ms: Option<u64>, mdns_seen_at: Option<i64>) -> (S
 
     let age = now_secs - seen;
     if age < 3600 {
-        (format!("Seen {}m ago", (age / 60).max(1)), "badge-stale")
+        (format!("{} 分钟前在线", (age / 60).max(1)), "badge-stale")
     } else if age < 86400 {
-        (format!("Seen {}h ago", age / 3600), "badge-offline")
+        (format!("{} 小时前在线", age / 3600), "badge-offline")
     } else {
-        (format!("Seen {}d ago", age / 86400), "badge-offline")
+        (format!("{} 天前在线", age / 86400), "badge-offline")
     }
 }
 
@@ -84,7 +86,7 @@ fn ConnectionBadge(device_id: Signal<String>) -> impl IntoView {
     });
 
     view! {
-        <Transition fallback=|| view! { <span class="badge badge-offline">"Pinging…"</span> }>
+        <Transition fallback=|| view! { <span class="badge badge-offline">"检测中…"</span> }>
             {move || {
                 probe
                     .get()
@@ -94,7 +96,7 @@ fn ConnectionBadge(device_id: Signal<String>) -> impl IntoView {
                             view! { <span class=format!("badge {cls}")>{label}</span> }.into_any()
                         }
                         Err(_) => {
-                            view! { <span class="badge badge-offline">"Unknown"</span> }.into_any()
+                            view! { <span class="badge badge-offline">"未知"</span> }.into_any()
                         }
                     })
             }}
@@ -159,7 +161,7 @@ fn DeviceManagementCard(
 
     view! {
         <section class="card">
-            <h2>"Device Management"</h2>
+            <h2>"设备管理"</h2>
 
             // Install IPA
             <div class="device-mgmt-row">
@@ -167,7 +169,7 @@ fn DeviceManagementCard(
                     class="btn btn-secondary"
                     on:click=move |_| show_install.update(|v| *v = !*v)
                 >
-                    "Install IPA"
+                    "安装 IPA"
                 </button>
             </div>
 
@@ -176,7 +178,7 @@ fn DeviceManagementCard(
                 <ActionForm action=export_action>
                     <input type="hidden" name="device_id" value=move || did.get() />
                     <button type="submit" class="btn btn-secondary">
-                        "Export Pairing"
+                        "导出配对文件"
                     </button>
                 </ActionForm>
                 {move || {
@@ -185,7 +187,7 @@ fn DeviceManagementCard(
                         .get()
                         .map(|r| match r {
                             Ok(_) => {
-                                view! { <span class="success">"Download started."</span> }
+                                view! { <span class="success">"下载已开始。"</span> }
                                     .into_any()
                             }
                             Err(e) => {
@@ -201,7 +203,7 @@ fn DeviceManagementCard(
                     class="btn btn-secondary"
                     on:click=move |_| show_change_ip.update(|v| *v = !*v)
                 >
-                    "Change IP"
+                    "更改 IP"
                 </button>
                 {move || {
                     change_ip_action
@@ -209,7 +211,7 @@ fn DeviceManagementCard(
                         .get()
                         .map(|r| match r {
                             Ok(()) => {
-                                view! { <span class="success">"IP updated."</span> }.into_any()
+                                view! { <span class="success">"IP 已更新。"</span> }.into_any()
                             }
                             Err(e) => {
                                 view! { <span class="error">{e.to_string()}</span> }.into_any()
@@ -221,7 +223,7 @@ fn DeviceManagementCard(
                 <div class="device-mgmt-expand">
                     <div class="device-mgmt-inline">
                         <label class="form-field" style="flex:0 1 220px;min-width:140px">
-                            "New IP"
+                            "新 IP"
                             <input
                                 type="text"
                                 prop:value=new_ip
@@ -239,7 +241,7 @@ fn DeviceManagementCard(
                                     });
                             }
                         >
-                            "Save"
+                            "保存"
                         </button>
                     </div>
                 </div>
@@ -251,7 +253,7 @@ fn DeviceManagementCard(
                     class="btn btn-secondary"
                     on:click=move |_| show_reimport.update(|v| *v = !*v)
                 >
-                    "Reimport Pairing"
+                    "重新导入配对文件"
                 </button>
                 {move || {
                     reimport_action
@@ -259,7 +261,7 @@ fn DeviceManagementCard(
                         .get()
                         .map(|r| match r {
                             Ok(()) => {
-                                view! { <span class="success">"Pairing updated."</span> }
+                                view! { <span class="success">"配对文件已更新。"</span> }
                                     .into_any()
                             }
                             Err(e) => {
@@ -272,7 +274,7 @@ fn DeviceManagementCard(
                 <div class="device-mgmt-expand">
                     <div class="device-mgmt-inline">
                         <label class="form-field" style="flex:0 1 260px;min-width:160px">
-                            "Pairing File (.plist)"
+                            "配对文件 (.plist)"
                             <input
                                 type="file"
                                 accept=".plist"
@@ -303,7 +305,7 @@ fn DeviceManagementCard(
                                 show_reimport.set(false);
                             }
                         >
-                            "Import"
+                            "导入"
                         </button>
                     </div>
                 </div>
@@ -313,7 +315,7 @@ fn DeviceManagementCard(
         // Install IPA card — revealed when the button above is toggled
         <Show when=move || show_install.get()>
             <section class="card">
-                <h2>"Install IPA"</h2>
+                <h2>"安装 IPA"</h2>
                 <InstallForm
                     device_id=device_id
                     on_install=move || {
@@ -365,14 +367,14 @@ pub fn DeviceDetail() -> impl IntoView {
         <div class="page">
             {
                 view! {
-                    <Suspense fallback=|| view! { <p class="loading">"Loading device…"</p> }>
+                    <Suspense fallback=|| view! { <p class="loading">"设备加载中…"</p> }>
                         {move || {
                             device
                                 .get()
                                 .map(|r: Result<crate::app::DeviceInfo, _>| match r {
                                     Err(e) => {
                                         view! {
-                                            <p class="error">"Device error: " {e.to_string()}</p>
+                                            <p class="error">"设备错误：" {e.to_string()}</p>
                                         }
                                             .into_any()
                                     }
@@ -399,11 +401,11 @@ pub fn DeviceDetail() -> impl IntoView {
                                                             <td>{dev.ip.clone()}</td>
                                                         </tr>
                                                         <tr>
-                                                            <th>"Port"</th>
+                                                            <th>"端口"</th>
                                                             <td>{dev.port}</td>
                                                         </tr>
                                                         <tr>
-                                                            <th>"Discovery"</th>
+                                                            <th>"设备发现"</th>
                                                             <td>{dev.discovery.clone()}</td>
                                                         </tr>
                                                     </tbody>
@@ -434,11 +436,11 @@ pub fn DeviceDetail() -> impl IntoView {
                 view! {
                     <section class="card">
                 <div class="page-header">
-                    <h2>"Installed Apps"</h2>
+                    <h2>"已安装应用"</h2>
                     <ActionForm action=reconcile_action>
                         <input type="hidden" name="device_id" value=device_id />
                         <button type="submit" class="btn btn-sm btn-secondary">
-                            "Sync from device"
+                            "从设备同步"
                         </button>
                     </ActionForm>
                     <ActionForm action=refresh_all_action>
@@ -450,9 +452,9 @@ pub fn DeviceDetail() -> impl IntoView {
                         >
                             {move || {
                                 if refresh_all_action.pending().get() {
-                                    "Queuing..."
+                                    "排队中…"
                                 } else {
-                                    "Refresh All"
+                                    "全部续签"
                                 }
                             }}
                         </button>
@@ -465,15 +467,14 @@ pub fn DeviceDetail() -> impl IntoView {
                         .map(|r| match r {
                             Ok(0) => {
                                 view! {
-                                    <div class="alert alert-success">"In sync with device."</div>
+                                    <div class="alert alert-success">"已与设备同步。"</div>
                                 }
                                     .into_any()
                             }
                             Ok(n) => {
                                 view! {
                                     <div class="alert alert-success">
-                                        "Removed " {n} " stale entr"
-                                        {if n == 1 { "y" } else { "ies" }} "."
+                                        "已移除 " {n} " 条过期记录。"
                                     </div>
                                 }
                                     .into_any()
@@ -481,7 +482,7 @@ pub fn DeviceDetail() -> impl IntoView {
                             Err(e) => {
                                 view! {
                                     <div class="alert alert-error">
-                                        "Sync error: " {e.to_string()}
+                                        "同步错误：" {e.to_string()}
                                     </div>
                                 }
                                     .into_any()
@@ -494,7 +495,7 @@ pub fn DeviceDetail() -> impl IntoView {
                         .get()
                         .map(|r| match r {
                             Ok(0) => {
-                                view! { <div class="alert alert-success">"Nothing to refresh."</div> }
+                                view! { <div class="alert alert-success">"无需续签。"</div> }
                                     .into_any()
                             }
                             Ok(n) => {
@@ -509,25 +510,25 @@ pub fn DeviceDetail() -> impl IntoView {
                             Err(e) => {
                                 view! {
                                     <div class="alert alert-error">
-                                        "Refresh error: " {e.to_string()}
+                                        "续签错误：" {e.to_string()}
                                     </div>
                                 }
                                     .into_any()
                             }
                         })
                 }}
-                <Suspense fallback=|| view! { <p class="loading">"Loading apps…"</p> }>
+                <Suspense fallback=|| view! { <p class="loading">"应用加载中…"</p> }>
                     {move || {
                         apps
                             .get()
                             .map(|r: Result<Vec<crate::app::AppInfo>, _>| match r {
                                 Err(e) => {
-                                    view! { <p class="error">"Error: " {e.to_string()}</p> }
+                                    view! { <p class="error">"错误：" {e.to_string()}</p> }
                                         .into_any()
                                 }
                                 Ok(app_list) if app_list.is_empty() => {
                                     view! {
-                                        <p class="muted">"No apps installed on this device."</p>
+                                        <p class="muted">"此设备未安装应用。"</p>
                                     }
                                         .into_any()
                                 }
@@ -536,11 +537,11 @@ pub fn DeviceDetail() -> impl IntoView {
                                         <table class="table">
                                             <thead>
                                                 <tr>
-                                                    <th>"App"</th>
+                                                    <th>"应用"</th>
                                                     <th>"Bundle ID"</th>
-                                                    <th>"Expires In"</th>
-                                                    <th>"Auto-Refresh"</th>
-                                                    <th>"Actions"</th>
+                                                    <th>"剩余有效期"</th>
+                                                    <th>"自动续签"</th>
+                                                    <th>"操作"</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -551,7 +552,7 @@ pub fn DeviceDetail() -> impl IntoView {
                                                         let toggle_id = app.id.clone();
                                                         let delete_id = app.id.clone();
                                                         let delete_msg = format!(
-                                                            "Delete \"{}\" from this device?",
+                                                            "从此设备删除 \"{}\"？",
                                                             app.display_name,
                                                         );
                                                         let expiry_label = expires_in_label(
@@ -559,7 +560,7 @@ pub fn DeviceDetail() -> impl IntoView {
                                                             app.last_refreshed,
                                                         );
                                                         let expiry_class = if expiry_label
-                                                            == "Expired"
+                                                            == "已过期"
                                                         {
                                                             "error"
                                                         } else {
@@ -617,7 +618,7 @@ pub fn DeviceDetail() -> impl IntoView {
                                                                             {if refresh_enabled {
                                                                                 "ON"
                                                                             } else {
-                                                                                "OFF"
+                                                                                "关"
                                                                             }}
                                                                         </button>
                                                                     </ActionForm>
@@ -637,7 +638,7 @@ pub fn DeviceDetail() -> impl IntoView {
                                                                                     type="submit"
                                                                                     class="btn btn-sm btn-primary"
                                                                                 >
-                                                                                    "Refresh"
+                                                                                    "续签"
                                                                                 </button>
                                                                             </ActionForm>
                                                                         }
@@ -645,7 +646,7 @@ pub fn DeviceDetail() -> impl IntoView {
                                                                     } else {
                                                                         view! {
                                                                             <span class="muted">
-                                                                                "No IPA"
+                                                                                "无 IPA"
                                                                             </span>
                                                                         }
                                                                             .into_any()
@@ -664,7 +665,7 @@ pub fn DeviceDetail() -> impl IntoView {
                                                                             type="submit"
                                                                             class="btn btn-sm btn-danger"
                                                                         >
-                                                                            "Delete"
+                                                                            "删除"
                                                                         </button>
                                                                     </form>
                                                                 </td>
@@ -689,7 +690,7 @@ pub fn DeviceDetail() -> impl IntoView {
                             Ok(job_id) => {
                                 view! {
                                     <div>
-                                        <div class="alert alert-success">"Refresh queued."</div>
+                                        <div class="alert alert-success">"续签已排队。"</div>
                                         <JobProgress
                                             job_id=job_id
                                             on_done=Callback::new(move |_| apps.refetch())
@@ -701,7 +702,7 @@ pub fn DeviceDetail() -> impl IntoView {
                             Err(e) => {
                                 view! {
                                     <div class="alert alert-error">
-                                        "Refresh error: " {e.to_string()}
+                                        "续签错误：" {e.to_string()}
                                     </div>
                                 }
                                     .into_any()
@@ -741,11 +742,11 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
         <div>
             <div class="form-row">
                 <label class="form-field">
-                    "Account"
+                    "账号"
                     <Suspense fallback=|| {
                         view! {
                             <select disabled>
-                                <option>"Loading..."</option>
+                                <option>"加载中…"</option>
                             </select>
                         }
                     }>
@@ -778,7 +779,7 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                     </Suspense>
                 </label>
                 <label class="form-field">
-                    "IPA File"
+                    "IPA 文件"
                     <input
                         type="file"
                         accept=".ipa"
@@ -817,7 +818,7 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                         });
                 }
             >
-                "Install"
+                "安装"
             </button>
         </div>
 
@@ -828,12 +829,12 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                 .map(|r| match r {
                     Err(e) => {
                         view! {
-                            <div class="alert alert-error">"Install error: " {e.to_string()}</div>
+                            <div class="alert alert-error">"安装错误：" {e.to_string()}</div>
                         }
                             .into_any()
                     }
                     Ok(_) => {
-                        view! { <div class="alert alert-success">"Install queued."</div> }
+                        view! { <div class="alert alert-success">"安装已排队。"</div> }
                             .into_any()
                     }
                 })
@@ -868,7 +869,7 @@ fn read_file_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSignal<S
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
 
-    status.set(format!("Reading {}...", file.name()));
+    status.set(format!("读取 {} 中…", file.name()));
     let reader = web_sys::FileReader::new().expect("FileReader");
     let r2 = reader.clone();
     let cb: Closure<dyn FnMut()> = Closure::once(move || {
@@ -876,7 +877,7 @@ fn read_file_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSignal<S
             if let Some(data_url) = v.as_string() {
                 if let Some(b64) = data_url.split(',').nth(1) {
                     out.set(b64.to_string());
-                    status.set("File loaded.".to_string());
+                    status.set("文件已加载。".to_string());
                 }
             }
         }
@@ -945,7 +946,7 @@ fn JobProgress(
                         .get()
                         .map(|r| match r {
                             Err(e) => {
-                                view! { <span class="error">"Job error: " {e.to_string()}</span> }
+                                view! { <span class="error">"任务错误：" {e.to_string()}</span> }
                                     .into_any()
                             }
                             Ok(j) => {
@@ -959,13 +960,13 @@ fn JobProgress(
                                 let progress = j.progress;
                                 let stage = j.stage.clone();
                                 view! {
-                                    <span class=badge_class>{j.status.clone()}</span>
+                                    <span class=badge_class>{job_status_label(&j.status)}</span>
                                     {is_running
                                         .then(|| {
                                             stage
                                                 .map(|s| {
                                                     view! {
-                                                        <span class="job-stage">" - " {s}</span>
+                                                        <span class="job-stage">" - " {job_stage_label(&s)}</span>
                                                     }
                                                 })
                                         })}

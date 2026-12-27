@@ -11,11 +11,11 @@ pub fn Dashboard() -> impl IntoView {
     view! {
         <div class="page">
             <div class="page-header">
-                <h1>"Dashboard"</h1>
+                <h1>"概览"</h1>
             </div>
 
             <Suspense fallback=|| {
-                view! { <p class="loading">"Loading devices…"</p> }
+                view! { <p class="loading">"设备加载中…"</p> }
             }>
                 {move || {
                     summaries
@@ -23,16 +23,16 @@ pub fn Dashboard() -> impl IntoView {
                         .map(|result| match result {
                             Err(e) => {
                                 view! {
-                                    <p class="error">"Failed to load devices: " {e.to_string()}</p>
+                                    <p class="error">"设备加载失败：" {e.to_string()}</p>
                                 }
                                     .into_any()
                             }
                             Ok(devs) if devs.is_empty() => {
                                 view! {
                                     <div class="empty-state">
-                                        <p>"No devices registered yet."</p>
+                                        <p>"尚未注册设备。"</p>
                                         <A href="/devices" attr:class="btn btn-primary">
-                                            "Add a Device"
+                                            "添加设备"
                                         </A>
                                     </div>
                                 }
@@ -64,6 +64,7 @@ fn DeviceCard(summary: DeviceSummary) -> impl IntoView {
     let last_seen = device.last_seen.map(|ts| {
         chrono::DateTime::from_timestamp(ts, 0)
             .unwrap_or_default()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
             .format("%Y-%m-%d %H:%M")
             .to_string()
     });
@@ -91,8 +92,8 @@ fn DeviceCard(summary: DeviceSummary) -> impl IntoView {
             </div>
             <div class="device-card-body">
                 <p class="device-ip">{device.ip.clone()}</p>
-                <p class="device-udid">"UDID: " {device.udid}</p>
-                {last_seen.map(|t| view! { <p class="device-last-seen">"Last seen: " {t}</p> })}
+                <p class="device-udid">"UDID：" {device.udid}</p>
+                {last_seen.map(|t| view! { <p class="device-last-seen">"最后在线：" {t}</p> })}
                 <div class="device-summary">
                     <p class="summary-count">
                         {app_count} " app" {if app_count == 1 { "" } else { "s" }}
@@ -105,7 +106,7 @@ fn DeviceCard(summary: DeviceSummary) -> impl IntoView {
                         .value()
                         .get()
                         .map(|r| match r {
-                            Ok(0) => view! { <p class="muted">"Nothing to refresh."</p> }.into_any(),
+                            Ok(0) => view! { <p class="muted">"无需续签。"</p> }.into_any(),
                             Ok(n) => {
                                 view! {
                                     <p class="muted">
@@ -121,7 +122,7 @@ fn DeviceCard(summary: DeviceSummary) -> impl IntoView {
             </div>
             <div class="device-card-footer">
                 <A href=href attr:class="btn btn-secondary">
-                    "Manage Apps"
+                    "管理应用"
                 </A>
                 {(app_count > 0)
                     .then(|| {
@@ -135,9 +136,9 @@ fn DeviceCard(summary: DeviceSummary) -> impl IntoView {
                                 >
                                     {move || {
                                         if refresh_action.pending().get() {
-                                            "Queuing..."
+                                            "排队中…"
                                         } else {
-                                            "Refresh All"
+                                            "全部续签"
                                         }
                                     }}
                                 </button>
@@ -156,11 +157,11 @@ fn expiry_line(
     now: i64,
 ) -> String {
     if app_count == 0 {
-        return "No apps tracked".to_string();
+        return "未跟踪应用".to_string();
     }
     match next_expires_at {
-        Some(ts) => format!("Next expires in {}", round_up_duration(ts - now)),
-        None if expired_count > 0 => "All expired".to_string(),
+        Some(ts) => format!("下个到期：{}", round_up_duration(ts - now)),
+        None if expired_count > 0 => "全部已过期".to_string(),
         None => "—".to_string(),
     }
 }

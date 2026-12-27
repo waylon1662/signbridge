@@ -32,29 +32,29 @@ pub fn App() -> impl IntoView {
 
     view! {
         <Stylesheet id="leptos" href="/pkg/jas.css" />
-        <Title text="JAS - Jackson's App Sensei" />
+        <Title text="JAS 签名门户" />
 
         <Router>
             <nav class="nav">
                 <span class="nav-brand">"JAS"</span>
                 <A href="/" attr:class="nav-link">
-                    "Dashboard"
+                    "概览"
                 </A>
                 <A href="/devices" attr:class="nav-link">
-                    "Devices"
+                    "设备"
                 </A>
                 <A href="/accounts" attr:class="nav-link">
-                    "Accounts"
+                    "账号"
                 </A>
                 <A href="/queue" attr:class="nav-link">
-                    "Queue"
+                    "队列"
                 </A>
                 <A href="/settings" attr:class="nav-link">
-                    "Settings"
+                    "设置"
                 </A>
             </nav>
             <main class="main-content">
-                <Routes fallback=|| view! { <p class="error">"Page not found."</p> }>
+                <Routes fallback=|| view! { <p class="error">"页面未找到。"</p> }>
                     <Route path=StaticSegment("") view=pages::dashboard::Dashboard />
                     <Route path=StaticSegment("devices") view=pages::devices::Devices />
                     <Route path=path!("/devices/:id") view=pages::device_detail::DeviceDetail />
@@ -63,7 +63,7 @@ pub fn App() -> impl IntoView {
                     <Route path=StaticSegment("settings") view=pages::settings::Settings />
                 </Routes>
             </main>
-            <footer class="footer">"On to eternal perfection"</footer>
+            <footer class="footer">"自动续签，省心省力"</footer>
         </Router>
     }
 }
@@ -235,7 +235,7 @@ pub async fn list_devices() -> Result<Vec<DeviceInfo>, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let rows = db::list_devices(&state.db)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -261,7 +261,7 @@ pub async fn dashboard_summary() -> Result<Vec<DeviceSummary>, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let devices = db::list_devices(&state.db)
         .await
@@ -337,16 +337,16 @@ pub async fn register_device(
     use base64::Engine;
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let pairing_bytes = base64::engine::general_purpose::STANDARD
         .decode(&pairing_blob_b64)
-        .map_err(|e| ServerFnError::new(format!("Invalid base64: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("base64 无效：{e}")))?;
 
     // Connect to the device, verify the pairing file, and auto-fetch its identity.
     let (udid, name) = sideload::fetch_device_identity(&ip, &pairing_bytes)
         .await
-        .map_err(|e| ServerFnError::new(format!("Device connection failed: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("设备连接失败：{e}")))?;
 
     let encrypted = state.crypto.encrypt(&pairing_bytes);
 
@@ -365,7 +365,7 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     db::delete_device(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
@@ -376,7 +376,7 @@ pub async fn list_accounts() -> Result<Vec<AccountInfo>, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let rows = db::list_accounts(&state.db)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -407,7 +407,7 @@ pub async fn begin_login(
     use leptos::prelude::use_context;
     use std::sync::Arc;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let session_key = uuid::Uuid::new_v4().to_string();
 
@@ -448,81 +448,127 @@ pub async fn begin_login(
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rt.block_on(async move {
                 let anisette_url = state_clone.anisette_url.read().await.clone();
-                let provider = sideload::build_anisette_provider(
-                    &state_clone.db,
-                    &apple_id_clone,
-                    &anisette_url,
-                )
-                .await
-                .map_err(|e| format!("Anisette init: {e}"))?;
 
-                let anisette_generator = isideload::anisette::AnisetteDataGenerator::new(Arc::new(
-                    tokio::sync::RwLock::new(provider),
-                ));
-
-                let mut account =
-                    AppleAccount::new(&apple_id_clone, anisette_generator, false, None, None)
-                        .await
-                        .map_err(|e| format!("Account init: {e}"))?;
-
-                // The callback is re-entered for every 2FA round trip (wrong code, a
-                // resend, switching methods), so the receiver lives behind a mutex to
-                // satisfy the `Sync` bound on the callback type.
+                // Apple permanently rejects most newly provisioned anisette
+                // identities with GrandSlam -29004; discard the identity and
+                // retry with a fresh one (up to 10 attempts). -45061 means
+                // the identity is not provisioned for this server; reset it
+                // once and retry. Other errors fail immediately.
                 let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
-
-                account
-                    .login(&password_clone, move |params: TwoFactorCallbackParams| {
-                        let action_rx = action_rx.clone();
-                        let pending_clone = pending_clone.clone();
-                        async move {
-                            // Publish what Apple wants so the UI can render the right options.
-                            *pending_clone.prompt.lock().unwrap() =
-                                Some(TwoFactorPrompt::from(params));
-
-                            // Block until the web UI answers (5-minute timeout). This runs on
-                            // the dedicated login thread's runtime, so blocking here is fine.
-                            let action = action_rx.lock().ok().and_then(|rx| {
-                                rx.recv_timeout(std::time::Duration::from_secs(300)).ok()
-                            });
-
-                            Ok(match action {
-                                Some(TwoFactorAction::SubmitCode(code)) => {
-                                    TwoFactorCallbackResponse::SubmitCode(code)
-                                }
-                                Some(TwoFactorAction::SendSms(id)) => {
-                                    TwoFactorCallbackResponse::SendSms(id)
-                                }
-                                Some(TwoFactorAction::SendToDevices) => {
-                                    TwoFactorCallbackResponse::SendToDevices
-                                }
-                                Some(TwoFactorAction::ResendCode) => {
-                                    TwoFactorCallbackResponse::ResendCode
-                                }
-                                // Explicit cancel, or the user walked away.
-                                Some(TwoFactorAction::Abort) | None => {
-                                    TwoFactorCallbackResponse::Abort
-                                }
-                            })
-                        }
-                    })
+                let mut attempt: u32 = 0;
+                let mut reset_45061_done = false;
+                let mut account = loop {
+                    attempt += 1;
+                    let provider = sideload::build_anisette_provider(
+                        &state_clone.db,
+                        &apple_id_clone,
+                        &anisette_url,
+                    )
                     .await
-                    .map_err(|e| format!("Login failed: {e}"))?;
+                    .map_err(|e| format!("Anisette 初始化失败：{e}"))?;
+
+                    let anisette_generator =
+                        isideload::anisette::AnisetteDataGenerator::new(Arc::new(
+                            tokio::sync::RwLock::new(provider),
+                        ));
+
+                    let mut account = AppleAccount::new(
+                        &apple_id_clone,
+                        anisette_generator,
+                        false,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| format!("账号初始化失败：{e}"))?;
+
+                    // The callback is re-entered for every 2FA round trip (wrong code, a
+                    // resend, switching methods), so the receiver lives behind a mutex to
+                    // satisfy the `Sync` bound on the callback type.
+                    let action_rx_cb = action_rx.clone();
+                    let pending_cb = pending_clone.clone();
+                    let login_result = account
+                        .login(&password_clone, move |params: TwoFactorCallbackParams| {
+                            let action_rx = action_rx_cb.clone();
+                            let pending_clone = pending_cb.clone();
+                            async move {
+                                // Publish what Apple wants so the UI can render the right options.
+                                *pending_clone.prompt.lock().unwrap() =
+                                    Some(TwoFactorPrompt::from(params));
+
+                                // Block until the web UI answers (5-minute timeout). This runs on
+                                // the dedicated login thread's runtime, so blocking here is fine.
+                                let action = action_rx.lock().ok().and_then(|rx| {
+                                    rx.recv_timeout(std::time::Duration::from_secs(300)).ok()
+                                });
+
+                                Ok(match action {
+                                    Some(TwoFactorAction::SubmitCode(code)) => {
+                                        TwoFactorCallbackResponse::SubmitCode(code)
+                                    }
+                                    Some(TwoFactorAction::SendSms(id)) => {
+                                        TwoFactorCallbackResponse::SendSms(id)
+                                    }
+                                    Some(TwoFactorAction::SendToDevices) => {
+                                        TwoFactorCallbackResponse::SendToDevices
+                                    }
+                                    Some(TwoFactorAction::ResendCode) => {
+                                        TwoFactorCallbackResponse::ResendCode
+                                    }
+                                    // Explicit cancel, or the user walked away.
+                                    Some(TwoFactorAction::Abort) | None => {
+                                        TwoFactorCallbackResponse::Abort
+                                    }
+                                })
+                            }
+                        })
+                        .await;
+
+                    match login_result {
+                        Ok(()) => break account,
+                        Err(e) => {
+                            let msg = format!("{e}");
+                            let is_29004 = msg.contains("-29004");
+                            let is_45061 = msg.contains("-45061");
+                            let retry = (is_29004 && attempt < 10)
+                                || (is_45061 && !reset_45061_done);
+                            if !retry {
+                                return Err(format!(
+                                    "登录失败（已尝试 {attempt} 次）：{msg}"
+                                ));
+                            }
+                            if is_45061 {
+                                reset_45061_done = true;
+                            }
+                            tracing::warn!(
+                                "Login attempt {attempt} failed ({msg}); resetting anisette identity and retrying"
+                            );
+                            *pending_clone.prompt.lock().unwrap() = None;
+                            sideload::reset_anisette_identity(
+                                &state_clone.db,
+                                &apple_id_clone,
+                            )
+                            .await
+                            .map_err(|e| format!("Anisette 身份重置失败：{e}"))?;
+                        }
+                    }
+                };
 
                 // Serialize session.
                 let spd = account
                     .spd
                     .clone()
-                    .ok_or_else(|| "No session after login".to_string())?;
+                    .ok_or_else(|| "登录后无会话".to_string())?;
                 let mut spd_bytes = Vec::new();
                 plist::to_writer_xml(&mut spd_bytes, &spd)
-                    .map_err(|e| format!("Serialize SPD: {e}"))?;
+                    .map_err(|e| format!("序列化会话失败：{e}"))?;
 
                 let xcode_token =
                     sideload::cache_xcode_token_from_account(&state_clone.db, &mut account)
                         .await
-                        .map_err(|e| format!("Cache xcode token: {e}"))?;
+                        .map_err(|e| format!("缓存 xcode 令牌失败：{e}"))?;
                 let adsid =
-                    sideload::adsid_from_spd(&spd).map_err(|e| format!("Read adsid: {e}"))?;
+                    sideload::adsid_from_spd(&spd).map_err(|e| format!("读取 adsid 失败：{e}"))?;
 
                 // Build developer session directly from the freshly-minted token.
                 let mut dev_session = DeveloperSession::new(
@@ -535,7 +581,7 @@ pub async fn begin_login(
                 let teams = dev_session
                     .list_teams()
                     .await
-                    .map_err(|e| format!("ListTeams: {e}"))?;
+                    .map_err(|e| format!("获取团队失败：{e}"))?;
                 let first_team = teams.into_iter().next();
 
                 Ok(LoginData {
@@ -551,8 +597,8 @@ pub async fn begin_login(
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            Err(format!("Login crashed: {msg}"))
+                .unwrap_or_else(|| "未知崩溃".to_string());
+            Err(format!("登录崩溃：{msg}"))
         });
 
         // Write result back. The session stays in the pending map until a caller
@@ -617,7 +663,7 @@ fn lookup_login(
     logins
         .get(session_key)
         .cloned()
-        .ok_or_else(|| ServerFnError::new("Session not found or expired"))
+        .ok_or_else(|| ServerFnError::new("会话未找到或已过期"))
 }
 
 #[cfg(feature = "ssr")]
@@ -648,7 +694,7 @@ pub async fn poll_login(session_key: String) -> Result<LoginStep, ServerFnError>
     use crate::server::state::AppState;
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let pending = {
         let logins = state.pending_logins.lock().await;
@@ -667,7 +713,7 @@ pub async fn submit_two_factor(
     use crate::server::state::AppState;
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let pending = {
         let logins = state.pending_logins.lock().await;
@@ -678,7 +724,7 @@ pub async fn submit_two_factor(
     // so a double submit can't leave a stale action buffered for the next round.
     let waiting = pending.prompt.lock().unwrap().take().is_some();
     if !waiting {
-        return Err(ServerFnError::new("No two-factor request is pending"));
+        return Err(ServerFnError::new("无待处理的双重认证请求"));
     }
 
     let aborting = action == TwoFactorAction::Abort;
@@ -686,7 +732,7 @@ pub async fn submit_two_factor(
     pending
         .action_sender
         .send(action)
-        .map_err(|_| ServerFnError::new("Login session closed"))?;
+        .map_err(|_| ServerFnError::new("登录会话已关闭"))?;
 
     // Nothing more to wait for: the login thread will unwind on its own.
     if aborting {
@@ -702,7 +748,7 @@ pub async fn delete_account(id: String) -> Result<(), ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     db::delete_account(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
@@ -722,14 +768,14 @@ pub async fn export_livecontainer_cert(
     };
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let row = db::list_accounts(&state.db)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .into_iter()
         .find(|r| r.id == account_id)
-        .ok_or_else(|| ServerFnError::new("Account not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到账号"))?;
 
     let encrypted_spd = sqlx::query_scalar!(
         "SELECT session_blob FROM apple_accounts WHERE id = ?",
@@ -738,7 +784,7 @@ pub async fn export_livecontainer_cert(
     .fetch_optional(&state.db)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?
-    .ok_or_else(|| ServerFnError::new("No session blob found for account"))?;
+    .ok_or_else(|| ServerFnError::new("未找到账号会话"))?;
 
     let anisette_url = state.anisette_url.read().await.clone();
     let mut dev_session =
@@ -759,7 +805,7 @@ pub async fn export_livecontainer_cert(
     let team = teams
         .into_iter()
         .next()
-        .ok_or_else(|| ServerFnError::new("No developer team found for this account"))?;
+        .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
     let db_storage = DbStorage::load(
         state.db.clone(),
@@ -777,12 +823,12 @@ pub async fn export_livecontainer_cert(
         &MaxCertsBehavior::<MaxCertsCallbackBox>::Revoke,
     )
     .await
-    .map_err(|e| ServerFnError::new(format!("Failed to retrieve certificate: {e}")))?;
+    .map_err(|e| ServerFnError::new(format!("获取证书失败：{e}")))?;
 
     let p12_bytes = cert
         .as_p12(&cert.machine_id)
         .await
-        .map_err(|e| ServerFnError::new(format!("Failed to export P12: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("导出 P12 失败：{e}")))?;
 
     Ok(LcCertExport {
         p12_b64: BASE64_STANDARD.encode(&p12_bytes),
@@ -797,14 +843,14 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
     use isideload::dev::{app_ids::AppIdsApi, teams::TeamsApi};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let row = db::list_accounts(&state.db)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .into_iter()
         .find(|r| r.id == account_id)
-        .ok_or_else(|| ServerFnError::new("Account not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到账号"))?;
 
     let encrypted_spd = sqlx::query_scalar!(
         "SELECT session_blob FROM apple_accounts WHERE id = ?",
@@ -813,7 +859,7 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
     .fetch_optional(&state.db)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?
-    .ok_or_else(|| ServerFnError::new("No session blob found for account"))?;
+    .ok_or_else(|| ServerFnError::new("未找到账号会话"))?;
 
     let anisette_url = state.anisette_url.read().await.clone();
     let mut dev_session =
@@ -834,7 +880,7 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
     let team = teams
         .into_iter()
         .next()
-        .ok_or_else(|| ServerFnError::new("No developer team found for this account"))?;
+        .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
     let resp = dev_session
         .list_app_ids(&team, None)
@@ -872,7 +918,7 @@ pub async fn list_apps(device_id: String) -> Result<Vec<AppInfo>, ServerFnError>
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let rows = db::list_apps_for_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -901,25 +947,25 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
     use crate::server::{db, sideload, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let device = db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Device not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
     let pairing_bytes = state
         .crypto
         .decrypt(&device.pairing_blob)
-        .map_err(|_| ServerFnError::new("Failed to decrypt pairing"))?;
+        .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
     let installed =
         sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), &pairing_bytes)
             .await
-            .map_err(|e| ServerFnError::new(format!("Device unreachable: {e}")))?;
+            .map_err(|e| ServerFnError::new(format!("设备不可达：{e}")))?;
 
     if installed.is_empty() {
-        return Err(ServerFnError::new("Device returned no apps"));
+        return Err(ServerFnError::new("设备未返回应用"));
     }
 
     let rows = db::list_apps_for_device(&state.db, &device_id)
@@ -957,7 +1003,7 @@ pub async fn install_ipa(
     use base64::Engine;
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     if device_id.is_empty() {
         return Err(ServerFnError::new(
@@ -974,13 +1020,13 @@ pub async fn install_ipa(
     let device = db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new(format!("Device '{device_id}' not found in DB")))?;
+        .ok_or_else(|| ServerFnError::new(format!("数据库中未找到设备 '{device_id}'")))?;
 
     sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref())
         .await
         .map_err(|e| {
             ServerFnError::new(format!(
-                "Device is not reachable ({e}). Make sure it is powered on and on the same network, then try again."
+                "设备不可达（{e}）。请确认设备已开机且在同一网络，然后重试。"
             ))
         })?;
 
@@ -999,21 +1045,21 @@ pub async fn install_ipa(
 
     let ipa_bytes = base64::engine::general_purpose::STANDARD
         .decode(&ipa_bytes_b64)
-        .map_err(|e| ServerFnError::new(format!("Invalid IPA data: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("IPA 数据无效：{e}")))?;
 
     if ipa_bytes.is_empty() {
         return Err(ServerFnError::new(
-            "IPA file is empty, select a valid .ipa before submitting",
+            "IPA 文件为空，请先选择有效的 .ipa",
         ));
     }
     if ipa_bytes.get(..4) != Some(&[0x50, 0x4B, 0x03, 0x04]) {
         return Err(ServerFnError::new(
-            "File does not look like a valid IPA (wrong magic bytes)",
+            "文件不是有效的 IPA（文件头不对）",
         ));
     }
 
     let info = sideload::read_ipa_info(&ipa_bytes)
-        .map_err(|e| ServerFnError::new(format!("Could not read IPA metadata: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("无法读取 IPA 信息：{e}")))?;
 
     // Optionally persist the IPA.
     let ipa_path = if store {
@@ -1046,12 +1092,12 @@ pub async fn install_ipa(
         Some(&account_id),
     )
     .await
-    .map_err(|e| ServerFnError::new(format!("upsert_app failed: {e}")))?;
+    .map_err(|e| ServerFnError::new(format!("保存应用记录失败：{e}")))?;
 
     let job_id = uuid::Uuid::new_v4().to_string();
     db::insert_job(&state.db, &job_id, &app_id, "install")
         .await
-        .map_err(|e| ServerFnError::new(format!("insert_job failed (app_id={app_id}): {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("创建任务失败 (app_id={app_id})：{e}")))?;
 
     let ipa_for_job = ipa_path.unwrap_or_default();
     let req = JobRequest {
@@ -1068,7 +1114,7 @@ pub async fn install_ipa(
         .job_tx
         .send(req)
         .await
-        .map_err(|_| ServerFnError::new("Job queue full"))?;
+        .map_err(|_| ServerFnError::new("任务队列已满"))?;
 
     Ok(job_id)
 }
@@ -1081,20 +1127,20 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
     };
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let app = db::get_app(&state.db, &app_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("App not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到应用"))?;
 
     if app.ipa_path.is_none() {
-        return Err(ServerFnError::new("No stored IPA, cannot refresh"));
+        return Err(ServerFnError::new("无已存 IPA，无法续签"));
     }
 
     let account_id = app
         .account_id
-        .ok_or_else(|| ServerFnError::new("No account linked to this app"))?;
+        .ok_or_else(|| ServerFnError::new("此应用未关联账号"))?;
 
     let job_id = uuid::Uuid::new_v4().to_string();
     db::insert_job(&state.db, &job_id, &app_id, "refresh")
@@ -1111,7 +1157,7 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
             kind: JobKind::Refresh,
         })
         .await
-        .map_err(|_| ServerFnError::new("Job queue full"))?;
+        .map_err(|_| ServerFnError::new("任务队列已满"))?;
 
     Ok(job_id)
 }
@@ -1126,7 +1172,7 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
     };
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let apps = db::list_apps_for_device(&state.db, &device_id)
         .await
@@ -1157,7 +1203,7 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
 
         match state.job_tx.send(req).await {
             Ok(()) => queued += 1,
-            Err(_) => return Err(ServerFnError::new("Job queue full")),
+            Err(_) => return Err(ServerFnError::new("任务队列已满")),
         }
     }
 
@@ -1169,7 +1215,7 @@ pub async fn list_jobs() -> Result<Vec<QueueEntry>, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let rows = db::list_jobs(&state.db, 20)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1198,11 +1244,11 @@ pub async fn job_status(job_id: String) -> Result<JobInfo, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let row = db::get_job(&state.db, &job_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Job not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到任务"))?;
 
     Ok(JobInfo {
         id: row.id,
@@ -1222,7 +1268,7 @@ pub async fn set_refresh_enabled(app_id: String, enabled: bool) -> Result<(), Se
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     db::set_app_refresh(&state.db, &app_id, enabled)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
@@ -1233,12 +1279,12 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
     use crate::server::{db, sideload, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let app = db::get_app(&state.db, &app_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("App not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到应用"))?;
 
     // Skip the device round-trip when the install never finished. There's
     // nothing on the device to remove, so just drop the DB row.
@@ -1246,12 +1292,12 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
         let device = db::get_device(&state.db, &app.device_id)
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?
-            .ok_or_else(|| ServerFnError::new("Device not found"))?;
+            .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
         let pairing_bytes = state
             .crypto
             .decrypt(&device.pairing_blob)
-            .map_err(|_| ServerFnError::new("Failed to decrypt pairing"))?;
+            .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
         sideload::uninstall_app(
             &device.ip,
@@ -1260,7 +1306,7 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
             &app.bundle_id,
         )
         .await
-        .map_err(|e| ServerFnError::new(format!("Uninstall failed: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("卸载失败：{e}")))?;
     }
 
     db::delete_app(&state.db, &app_id)
@@ -1275,16 +1321,16 @@ pub async fn export_pairing(device_id: String) -> Result<String, ServerFnError> 
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let device = db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Device not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
     let bytes = state
         .crypto
         .decrypt(&device.pairing_blob)
-        .map_err(|_| ServerFnError::new("Failed to decrypt pairing"))?;
+        .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
     Ok(BASE64_STANDARD.encode(&bytes))
 }
@@ -1299,16 +1345,16 @@ pub async fn reimport_pairing(
     use crate::server::{db, sideload, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Device not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
     let bytes = BASE64_STANDARD
         .decode(&pairing_blob_b64)
-        .map_err(|e| ServerFnError::new(format!("Invalid base64: {e}")))?;
+        .map_err(|e| ServerFnError::new(format!("base64 无效：{e}")))?;
 
     sideload::validate_pairing_bytes(&bytes).map_err(|e| ServerFnError::new(e.to_string()))?;
 
@@ -1324,10 +1370,10 @@ pub async fn change_device_ip(device_id: String, ip: String) -> Result<(), Serve
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let ip = ip.trim().to_string();
     if ip.is_empty() {
-        return Err(ServerFnError::new("IP must not be empty"));
+        return Err(ServerFnError::new("IP 不能为空"));
     }
     db::update_device_ip(&state.db, &device_id, &ip)
         .await
@@ -1342,14 +1388,14 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     use isideload::dev::{certificates::CertificatesApi, teams::TeamsApi};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let row = db::list_accounts(&state.db)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .into_iter()
         .find(|r| r.id == account_id)
-        .ok_or_else(|| ServerFnError::new("Account not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到账号"))?;
 
     let encrypted_spd = sqlx::query_scalar!(
         "SELECT session_blob FROM apple_accounts WHERE id = ?",
@@ -1358,7 +1404,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     .fetch_optional(&state.db)
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?
-    .ok_or_else(|| ServerFnError::new("No session blob found for account"))?;
+    .ok_or_else(|| ServerFnError::new("未找到账号会话"))?;
 
     let anisette_url = state.anisette_url.read().await.clone();
     let mut dev_session =
@@ -1380,7 +1426,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     let team = teams
         .into_iter()
         .next()
-        .ok_or_else(|| ServerFnError::new("No developer team found for this account"))?;
+        .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
     let certs = dev_session
         .list_ios_certs(&team)
@@ -1396,7 +1442,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
                 .revoke_development_cert(&team, &serial, None)
                 .await
             {
-                tracing::warn!("Failed to revoke cert {serial}: {e}");
+                tracing::warn!("吊销证书 {serial} 失败：{e}");
             } else {
                 revoked += 1;
             }
@@ -1404,7 +1450,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     }
 
     tracing::info!(
-        "Revoked {revoked}/{total} iOS dev certs for {}",
+        "已吊销 {} 的 {revoked}/{total} 张 iOS 开发证书",
         row.apple_id
     );
     Ok(revoked)
@@ -1415,11 +1461,11 @@ pub async fn get_device_info(id: String) -> Result<DeviceInfo, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let row = db::get_device(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Device not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
     Ok(DeviceInfo {
         id: row.id,
@@ -1450,11 +1496,11 @@ pub async fn probe_device(device_id: String) -> Result<DeviceProbe, ServerFnErro
     use crate::server::{db, sideload, state::AppState};
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let device = db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Device not found"))?;
+        .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
     let reachable_ms = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref())
         .await
@@ -1485,7 +1531,7 @@ pub async fn get_server_config() -> Result<ServerConfigInfo, ServerFnError> {
     use crate::server::state::AppState;
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     let cfg = &state.config;
     let anisette_url = state.anisette_url.read().await.clone();
     Ok(ServerConfigInfo {
@@ -1507,11 +1553,11 @@ pub async fn set_anisette_url(url: String) -> Result<(), ServerFnError> {
     use crate::server::state::AppState;
     use leptos::prelude::use_context;
 
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
     let url = url.trim().to_string();
     if url.is_empty() {
-        return Err(ServerFnError::new("URL must not be empty"));
+        return Err(ServerFnError::new("URL 不能为空"));
     }
 
     sqlx::query!(

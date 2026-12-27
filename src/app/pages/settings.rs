@@ -37,28 +37,28 @@ pub fn Settings() -> impl IntoView {
     view! {
         <div class="page">
             <div class="page-header">
-                <h1>"Settings"</h1>
+                <h1>"设置"</h1>
             </div>
 
             {COMMIT_SHA.map(|sha| {
                 view! {
                     <div class="card">
-                        <h2>"Build"</h2>
+                        <h2>"构建"</h2>
                         <table class="info-table">
                             <tbody>
                                 <tr>
-                                    <th>"Commit"</th>
+                                    <th>"提交"</th>
                                     <td class="mono">{sha}</td>
                                 </tr>
                                 {GIT_REF.map(|r| view! {
                                     <tr>
-                                        <th>"Ref"</th>
+                                        <th>"分支/标签"</th>
                                         <td class="mono">{r}</td>
                                     </tr>
                                 })}
                                 {CI_RUN_NUMBER.map(|n| view! {
                                     <tr>
-                                        <th>"CI Run"</th>
+                                        <th>"CI 构建"</th>
                                         <td class="mono">{"#"}{n}</td>
                                     </tr>
                                 })}
@@ -68,90 +68,90 @@ pub fn Settings() -> impl IntoView {
                 }
             })}
 
-            <Suspense fallback=|| view! { <p class="loading">"Loading..."</p> }>
+            <Suspense fallback=|| view! { <p class="loading">"加载中…"</p> }>
                 {move || {
                     config
                         .get()
                         .map(|r| match r {
                             Err(e) => {
                                 view! {
-                                    <p class="error">"Error loading config: " {e.to_string()}</p>
+                                    <p class="error">"配置加载失败：" {e.to_string()}</p>
                                 }
                                     .into_any()
                             }
                             Ok(cfg) => {
                                 view! {
                                     <div class="card">
-                                        <h2>"Server"</h2>
+                                        <h2>"服务器"</h2>
                                         <table class="info-table">
                                             <tbody>
                                                 <tr>
-                                                    <th>"Bind Address"</th>
+                                                    <th>"监听地址"</th>
                                                     <td class="mono">{cfg.bind}</td>
                                                 </tr>
                                                 <tr>
-                                                    <th>"Log Level"</th>
+                                                    <th>"日志级别"</th>
                                                     <td>{cfg.log_level}</td>
                                                 </tr>
                                             </tbody>
                                         </table>
                                     </div>
                                     <div class="card">
-                                        <h2>"Storage"</h2>
+                                        <h2>"存储"</h2>
                                         <table class="info-table">
                                             <tbody>
                                                 <tr>
-                                                    <th>"Database"</th>
+                                                    <th>"数据库"</th>
                                                     <td class="mono">{cfg.database_path}</td>
                                                 </tr>
                                                 <tr>
-                                                    <th>"IPA Directory"</th>
+                                                    <th>"IPA 目录"</th>
                                                     <td class="mono">{cfg.ipa_dir}</td>
                                                 </tr>
                                             </tbody>
                                         </table>
                                     </div>
                                     <div class="card">
-                                        <h2>"Refresh Scheduler"</h2>
+                                        <h2>"续签调度"</h2>
                                         <table class="info-table">
                                             <tbody>
                                                 <tr>
-                                                    <th>"Check Interval"</th>
+                                                    <th>"检查间隔"</th>
                                                     <td>
-                                                        {format!("Every {} hours", cfg.interval_hours)}
+                                                        {format!("每 {} 小时", cfg.interval_hours)}
                                                     </td>
                                                 </tr>
                                                 <tr>
-                                                    <th>"Refresh Window"</th>
+                                                    <th>"续签窗口"</th>
                                                     <td>
                                                         {format!(
-                                                            "{} days before expiry",
+                                                            "到期前 {} 天",
                                                             cfg.refresh_window_days,
                                                         )}
                                                     </td>
                                                 </tr>
                                                 <tr>
-                                                    <th>"Worker Threads"</th>
+                                                    <th>"工作线程"</th>
                                                     <td>{cfg.worker_threads}</td>
                                                 </tr>
                                             </tbody>
                                         </table>
                                     </div>
                                     <div class="card">
-                                        <h2>"mDNS Discovery"</h2>
+                                        <h2>"mDNS 发现"</h2>
                                         <table class="info-table">
                                             <tbody>
                                                 <tr>
-                                                    <th>"Enabled"</th>
+                                                    <th>"已启用"</th>
                                                     <td>
-                                                        {if cfg.mdns_enabled { "Yes" } else { "No" }}
+                                                        {if cfg.mdns_enabled { "是" } else { "否" }}
                                                     </td>
                                                 </tr>
                                                 {(!cfg.mdns_interface.is_empty())
                                                     .then(|| {
                                                         view! {
                                                             <tr>
-                                                                <th>"Interface"</th>
+                                                                <th>"网卡"</th>
                                                                 <td class="mono">{cfg.mdns_interface}</td>
                                                             </tr>
                                                         }
@@ -160,16 +160,16 @@ pub fn Settings() -> impl IntoView {
                                         </table>
                                     </div>
                                     <p class="hint">
-                                        "To change settings, edit " <code>"jas.toml"</code>
-                                        " (or set " <code>"JAS_CONFIG"</code>
-                                        " to a custom path) and restart JAS."
+                                        "修改设置请编辑 " <code>"jas.toml"</code>
+                                        "（或用 " <code>"JAS_CONFIG"</code>
+                                        " 指定自定义路径），然后重启 JAS。"
                                     </p>
                                     <div class="card">
-                                        <h2>"Anisette Server"</h2>
+                                        <h2>"Anisette 服务器"</h2>
                                         <form on:submit=on_anisette_save>
                                             <div class="form-row">
                                                 <label class="form-field">
-                                                    "Server URL"
+                                                    "服务器地址"
                                                     <input
                                                         type="url"
                                                         required
@@ -187,14 +187,14 @@ pub fn Settings() -> impl IntoView {
                                                 prop:disabled=anisette_saving
                                             >
                                                 {move || {
-                                                    if anisette_saving.get() { "Saving..." } else { "Save" }
+                                                    if anisette_saving.get() { "保存中…" } else { "保存" }
                                                 }}
                                             </button>
                                         </form>
                                         {move || {
                                             anisette_msg.get().map(|r| match r {
                                                 Ok(()) => view! {
-                                                    <p class="success form-msg">"Saved."</p>
+                                                    <p class="success form-msg">"已保存。"</p>
                                                 }
                                                     .into_any(),
                                                 Err(e) => view! {

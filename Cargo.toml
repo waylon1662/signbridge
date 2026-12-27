@@ -42,7 +42,7 @@ thiserror = { version = "2" }
 base64 = { version = "0.22" }
 
 # SSR-only
-isideload = { git = "https://github.com/nab138/isideload", optional = true, default-features = false, features = [
+isideload = { git = "https://github.com/nab138/isideload", rev = "3ee31ce51ce703f3b128aae4a5021902ffd41d46", optional = true, default-features = false, features = [
   "install",
   "tokio-mt",
 ] }
