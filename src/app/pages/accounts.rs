@@ -2,9 +2,9 @@ use leptos::prelude::*;
 
 use crate::app::components::{confirm, round_up_duration};
 use crate::app::{
-    begin_login, export_livecontainer_cert, list_account_app_ids, list_accounts, poll_login,
-    submit_two_factor, AppIdsResult, DeleteAccount, LcCertExport, LoginStep, RevokeAllCerts,
-    TrustedNumberInfo, TwoFactorAction, TwoFactorPrompt,
+    begin_login, list_account_app_ids, list_accounts, poll_login, submit_two_factor,
+    AppIdsResult, DeleteAccount, LoginStep, RevokeAllCerts, TrustedNumberInfo, TwoFactorAction,
+    TwoFactorPrompt,
 };
 
 #[component]
@@ -12,9 +12,6 @@ pub fn Accounts() -> impl IntoView {
     let accounts = Resource::new(|| (), |_| list_accounts());
     let delete_action = ServerAction::<DeleteAccount>::new();
     let revoke_action = ServerAction::<RevokeAllCerts>::new();
-
-    let lc_exporting = RwSignal::new(false);
-    let lc_export_result = RwSignal::<Option<Result<LcCertExport, String>>>::new(None);
 
     let app_ids_loading = RwSignal::new(false);
     let app_ids_result = RwSignal::<Option<Result<AppIdsResult, String>>>::new(None);
@@ -95,7 +92,6 @@ pub fn Accounts() -> impl IntoView {
                                                     .map(|a| {
                                                         let delete_id = a.id.clone();
                                                         let revoke_id = a.id.clone();
-                                                        let export_id = a.id.clone();
                                                         let appids_id = a.id.clone();
                                                         let appids_email = a.apple_id.clone();
                                                         let delete_msg = format!(
@@ -142,31 +138,6 @@ pub fn Accounts() -> impl IntoView {
                                                                                 "加载中…"
                                                                             } else {
                                                                                 "App ID"
-                                                                            }
-                                                                        }}
-                                                                    </button>
-                                                                    <button
-                                                                        type="button"
-                                                                        class="btn btn-sm btn-secondary"
-                                                                        prop:disabled=lc_exporting
-                                                                        on:click=move |_| {
-                                                                            lc_exporting.set(true);
-                                                                            lc_export_result.set(None);
-                                                                            let id = export_id.clone();
-                                                                            leptos::task::spawn_local(async move {
-                                                                                let result = export_livecontainer_cert(id)
-                                                                                    .await
-                                                                                    .map_err(|e| e.to_string());
-                                                                                lc_export_result.set(Some(result));
-                                                                                lc_exporting.set(false);
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        {move || {
-                                                                            if lc_exporting.get() {
-                                                                                "导出中…"
-                                                                            } else {
-                                                                                "导出 LC 证书"
                                                                             }
                                                                         }}
                                                                     </button>
@@ -294,58 +265,6 @@ pub fn Accounts() -> impl IntoView {
                 })
             }}
 
-            {move || {
-                lc_export_result.get().map(|result| match result {
-                    Err(e) => {
-                        view! {
-                            <div class="alert alert-error">"证书导出失败：" {e}</div>
-                        }
-                            .into_any()
-                    }
-                    Ok(cert) => {
-                        let download_href = format!(
-                            "data:application/octet-stream;base64,{}",
-                            cert.p12_b64,
-                        );
-                        // livecontainer://certificate?cert=<BASE64>&password=<PW>
-                        // Base64 uses +, /, = which must be percent-encoded in a query string.
-                        let lc_cert_encoded = cert.p12_b64
-                            .replace('+', "%2B")
-                            .replace('/', "%2F")
-                            .replace('=', "%3D");
-                        let lc_href = format!(
-                            "livecontainer://certificate?cert={}&password={}",
-                            lc_cert_encoded,
-                            cert.password,
-                        );
-                        view! {
-                            <section class="card lc-cert-export">
-                                <h2>"LiveContainer 证书"</h2>
-                                <p class="muted">
-                                    "点「添加到 LiveContainer」可直接导入；或下载文件后，"
-                                    "在「文件」App 里把扩展名从 "
-                                    <code>".p"</code> " 改为 " <code>".p12"</code>
-                                    " 再手动导入。"
-                                </p>
-                                <p>"密码：" <code>{cert.password.clone()}</code></p>
-                                <div class="lc-cert-actions">
-                                    <a class="btn btn-primary" href=lc_href>
-                                        "添加到 LiveContainer"
-                                    </a>
-                                    <a
-                                        class="btn btn-secondary"
-                                        href=download_href
-                                        download="ALTCertificate.p"
-                                    >
-                                        "下载 ALTCertificate.p"
-                                    </a>
-                                </div>
-                            </section>
-                        }
-                            .into_any()
-                    }
-                })
-            }}
         </div>
     }
 }

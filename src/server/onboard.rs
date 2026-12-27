@@ -726,6 +726,13 @@ async fn session_state(
         Ok(a) => a.map(|(row, _)| row.apple_id),
         Err(_) => None,
     };
+    // The Apple ID itself is only shown to a portal-logged-in caller;
+    // the boolean is enough for the wizard to guide the next step.
+    let apple_id = if auth::portal_logged_in(&headers) {
+        account.clone()
+    } else {
+        None
+    };
     let pairing_types: Vec<String> = match &session.udid {
         Some(udid) => sqlx::query_scalar(
             "SELECT pairing_type FROM device_pairings WHERE udid = ? ORDER BY pairing_type",
@@ -746,7 +753,7 @@ async fn session_state(
         "pairingUploaded": session.pairing_uploaded_at.is_some(),
         "pairingTypes": pairing_types,
         "appleIdLoggedIn": account.is_some(),
-        "appleId": account,
+        "appleId": apple_id,
         "deviceName": session.device_name,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
         "deviceTokenIssued": token_issued,
@@ -765,6 +772,9 @@ async fn register_team(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -792,6 +802,7 @@ async fn register_team(
         Err(resp) => return resp,
     };
     let (row, encrypted_spd) = account;
+    let _portal_guard = auth::portal_lock().lock().await;
     let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -808,6 +819,9 @@ async fn register_team(
         set_step(&state, &session.id, "identified", Some(&message)).await;
         return api_error(StatusCode::BAD_GATEWAY, "team_register_failed", message);
     }
+    // A newly registered device is not covered by profiles or signed
+    // packages cached before it joined the team.
+    api::clear_portal_caches(&state);
     set_step(&state, &session.id, "team_registered", None).await;
     info!(
         "Onboard session {} device {} registered on team {}",
@@ -825,6 +839,9 @@ async fn issue_token(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -857,6 +874,9 @@ async fn cert_status(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
     let _session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -869,6 +889,7 @@ async fn cert_status(
         Err(resp) => return resp,
     };
     let (row, encrypted_spd) = account;
+    let _portal_guard = auth::portal_lock().lock().await;
     let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -911,6 +932,9 @@ async fn sign_sb(
     Query(q): Query<TokenQuery>,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -941,17 +965,17 @@ async fn sign_sb(
         );
     }
     set_step(&state, &session.id, "signing", None).await;
-    tokio::spawn(run_sign_sb(state, session, ipa_path));
+    tokio::spawn(run_sign_sb(state, session, ipa_path, req.confirm_cert_risk));
     Json(json!({ "ok": true, "step": "signing" })).into_response()
 }
 
-async fn run_sign_sb(state: AppState, session: Session, ipa_path: PathBuf) {
+async fn run_sign_sb(state: AppState, session: Session, ipa_path: PathBuf, confirm_cert_risk: bool) {
     let dir = session_dir(&state, &session.id);
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         set_step(&state, &session.id, "team_registered", Some(&format!("创建目录失败：{e}"))).await;
         return;
     }
-    match api::sign_ipa(&state, &ipa_path, &dir).await {
+    match api::sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk).await {
         Ok(bundle_id) => {
             let _ = sqlx::query(
                 "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ? WHERE id = ?",

@@ -49,7 +49,7 @@ isideload = { git = "https://github.com/nab138/isideload", rev = "3ee31ce51ce703
 rustls = { version = "0.23", optional = true, default-features = false, features = [
   "ring",
 ] }
-idevice = { version = "0.1.61", optional = true, features = [
+idevice = { version = "=0.1.68", optional = true, features = [
   "tcp",
   "tunnel_tcp_stack",
   "afc",

@@ -28,8 +28,9 @@ use axum::{
 use base64::prelude::*;
 use isideload::{
     dev::{
-        app_groups::AppGroupsApi, app_ids::AppIdsApi, developer_session::DeveloperSession,
-        device_type::DeveloperDeviceType, teams::{DeveloperTeam, TeamsApi},
+        app_groups::AppGroupsApi, app_ids::AppIdsApi, certificates::CertificatesApi,
+        developer_session::DeveloperSession, device_type::DeveloperDeviceType,
+        teams::{DeveloperTeam, TeamsApi},
     },
     sideload::{builder::MaxCertsBehavior, sideloader::Sideloader, SideloaderBuilder, TeamSelection},
     util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
@@ -97,6 +98,10 @@ fn map_portal_error(message: &str) -> (StatusCode, &'static str) {
         && (m.contains("maximum") || m.contains("limit") || m.contains("too many"))
     {
         (StatusCode::CONFLICT, "app_id_limit")
+    } else if m.contains("maximum number of certificates") || m.contains("7460") {
+        // Signing needed a new certificate but the team is at its limit
+        // and the caller did not confirm revoking an old one.
+        (StatusCode::BAD_REQUEST, "cert_risk_not_confirmed")
     } else if m.contains("certificate") && m.contains("revok") {
         (StatusCode::CONFLICT, "certificate_revoked")
     } else if m.contains("device") && (m.contains("not registered") || m.contains("register")) {
@@ -199,7 +204,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Err(resp) => return resp,
     };
     let device_auth = if device_udid.is_some() { "token" } else { "management" };
-    let sidebridge = sidebridge_status(&state).await;
+    let sidebridge = sidebridge_status(&state, device_udid.as_deref()).await;
     let account = match first_account(&state).await {
         Ok(a) => a,
         Err(resp) => return resp,
@@ -241,17 +246,21 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         };
         Some((team, ty))
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(30), enrich).await {
-        Ok(Some((team, ty))) => {
-            session_valid = Some(true);
-            team_id = Some(team.team_id);
-            if team.name.is_some() {
-                team_name = team.name;
+    // Portal operations run one at a time; /status never queues behind
+    // a signing job, it just skips the live enrichment while one runs.
+    if let Ok(_portal_guard) = auth::portal_lock().try_lock() {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), enrich).await {
+            Ok(Some((team, ty))) => {
+                session_valid = Some(true);
+                team_id = Some(team.team_id);
+                if team.name.is_some() {
+                    team_name = team.name;
+                }
+                team_type = ty;
             }
-            team_type = ty;
-        }
-        _ => {
-            session_valid = Some(false);
+            _ => {
+                session_valid = Some(false);
+            }
         }
     }
 
@@ -302,6 +311,87 @@ struct RefreshItem {
     is_extension: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Profile cache: a downloaded profile is reused while it is still valid
+// (expiry parsed from the profile itself, one hour of margin), keyed by
+// account + bundle id + app groups + entitlement keys. It is dropped
+// when a device registers on the team (cached profiles do not cover the
+// new device) and on restart. Signing-result cache invalidation is
+// documented at sign_ipa.
+// ---------------------------------------------------------------------------
+
+struct CachedProfile {
+    profile_b64: String,
+    expires_at: i64,
+}
+
+fn profile_cache() -> &'static Mutex<HashMap<String, CachedProfile>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedProfile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn profile_cache_key(apple_id: &str, item: &RefreshItem) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        apple_id,
+        item.bundle_identifier,
+        item.app_groups.join(","),
+        item.entitlement_keys.join(",")
+    )
+}
+
+fn cached_profile(key: &str) -> Option<String> {
+    let mut cache = profile_cache().lock().unwrap_or_else(|p| p.into_inner());
+    match cache.get(key) {
+        Some(entry) if entry.expires_at > auth::now() + 3600 => Some(entry.profile_b64.clone()),
+        Some(_) => {
+            cache.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+/// ExpirationDate inside a .mobileprovision (the signed plist keeps the
+/// XML readable). None when it cannot be parsed.
+fn profile_expiry_unix(bytes: &[u8]) -> Option<i64> {
+    let text = String::from_utf8_lossy(bytes);
+    let after_key = text.split("<key>ExpirationDate</key>").nth(1)?;
+    let date = after_key.split("<date>").nth(1)?.split("</date>").next()?;
+    chrono::DateTime::parse_from_rfc3339(date.trim())
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+fn store_cached_profile(key: String, profile_b64: String, profile_bytes: &[u8]) {
+    // Unparseable expiry: only trust the cache for an hour.
+    let expires_at = profile_expiry_unix(profile_bytes).unwrap_or_else(|| auth::now() + 3600);
+    profile_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            key,
+            CachedProfile {
+                profile_b64,
+                expires_at,
+            },
+        );
+}
+
+/// Drop cached profiles and signed packages. Called after a device
+/// registers on the team: earlier profiles do not cover it.
+pub(crate) fn clear_portal_caches(state: &AppState) {
+    profile_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    let _ = std::fs::remove_dir_all(sign_cache_dir(state));
+}
+
+fn sign_cache_dir(state: &AppState) -> PathBuf {
+    PathBuf::from(&state.config.storage.ipa_dir).join("sign-cache")
+}
+
 async fn refresh_profiles(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -336,6 +426,25 @@ async fn refresh_profiles(
         return not_logged_in();
     };
 
+    // Serve still-valid profiles from cache; only misses touch Apple.
+    let mut profiles: Vec<Option<Value>> = req
+        .items
+        .iter()
+        .map(|item| {
+            cached_profile(&profile_cache_key(&row.apple_id, item)).map(|profile_b64| {
+                json!({
+                    "bundleIdentifier": item.bundle_identifier,
+                    "profileDataBase64": profile_b64,
+                })
+            })
+        })
+        .collect();
+    if profiles.iter().all(|p| p.is_some()) {
+        let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
+        return Json(json!({ "profiles": profiles })).into_response();
+    }
+
+    let _portal_guard = auth::portal_lock().lock().await;
     let mut session = match dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -350,8 +459,10 @@ async fn refresh_profiles(
         Err(e) => return portal_error("list app ids", e),
     };
 
-    let mut profiles = Vec::with_capacity(req.items.len());
-    for item in &req.items {
+    for (index, item) in req.items.iter().enumerate() {
+        if profiles[index].is_some() {
+            continue;
+        }
         let mut app_id = match existing
             .iter()
             .find(|a| a.identifier == item.bundle_identifier)
@@ -427,12 +538,19 @@ async fn refresh_profiles(
             profile.uuid,
             profile.encoded_profile.as_ref().len()
         );
-        profiles.push(json!({
+        let profile_b64 = BASE64_STANDARD.encode(profile.encoded_profile.as_ref());
+        store_cached_profile(
+            profile_cache_key(&row.apple_id, item),
+            profile_b64.clone(),
+            profile.encoded_profile.as_ref(),
+        );
+        profiles[index] = Some(json!({
             "bundleIdentifier": item.bundle_identifier,
-            "profileDataBase64": BASE64_STANDARD.encode(profile.encoded_profile.as_ref()),
+            "profileDataBase64": profile_b64,
         }));
     }
 
+    let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
     Json(json!({ "profiles": profiles })).into_response()
 }
 
@@ -449,6 +567,7 @@ struct SignJob {
     dir: PathBuf,
     kind: &'static str, // "upload" | "sidebridge"
     udid: Option<String>,
+    confirm_cert_risk: bool,
 }
 
 fn sign_jobs() -> &'static Arc<Mutex<HashMap<String, SignJob>>> {
@@ -511,6 +630,7 @@ async fn sign(
     }
 
     let mut ipa_path: Option<PathBuf> = None;
+    let mut confirm_cert_risk = false;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
@@ -567,6 +687,17 @@ async fn sign(
                 }
                 Err(e) => return bad_request(format!("profiles read error: {e}")),
             },
+            // Explicit confirmation that revoking an old certificate is
+            // acceptable if the team is at its certificate limit.
+            "confirmCertRisk" | "confirm_cert_risk" => match field.text().await {
+                Ok(text) => {
+                    confirm_cert_risk = matches!(
+                        text.trim().to_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    );
+                }
+                Err(e) => return bad_request(format!("confirmCertRisk read error: {e}")),
+            },
             _ => {
                 // Ignore unknown fields (drain them).
                 let _ = field.bytes().await;
@@ -586,6 +717,19 @@ async fn sign(
         }
     }
 
+    // Without explicit confirmation signing never revokes a certificate.
+    // When the team is already at its limit and this server has no
+    // certificate of its own to reuse, say so now (400) instead of
+    // failing the async job later.
+    if !confirm_cert_risk && cert_full_without_own_cert(&state).await {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "cert_risk_not_confirmed",
+            "证书已满，签名需要吊销一张旧证书；确认后带 confirmCertRisk=true 重新提交",
+        );
+    }
+
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.insert(
@@ -598,6 +742,7 @@ async fn sign(
                 dir: dir.clone(),
                 kind: "upload",
                 udid: None,
+                confirm_cert_risk,
             },
         );
     }
@@ -613,7 +758,8 @@ async fn sign(
 
 async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: PathBuf) {
     set_job(&job_id, |j| j.status = "running");
-    match sign_ipa(&state, &ipa_path, &dir).await {
+    let confirm_cert_risk = get_job(&job_id).map(|j| j.confirm_cert_risk).unwrap_or(false);
+    match sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk).await {
         Ok(bundle_id) => {
             info!(
                 "API sign job {} done: {bundle_id}",
@@ -636,13 +782,113 @@ async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: P
     }
 }
 
+/// True when a free team is at its certificate limit (3) and this
+/// server holds no certificate of its own (machine name "jas") to
+/// reuse, so signing would have to revoke someone else's. Any doubt
+/// (paid team, portal error) returns false: the signing itself still
+/// refuses to revoke without confirmation, this is only the early 400.
+async fn cert_full_without_own_cert(state: &AppState) -> bool {
+    let _portal_guard = auth::portal_lock().lock().await;
+    let Ok(Some((row, encrypted_spd))) = first_account(state).await else {
+        return false;
+    };
+    let Ok(mut session) = dev_session(state, &row, &encrypted_spd).await else {
+        return false;
+    };
+    let Ok(team) = fetch_team(&mut session, &row).await else {
+        return false;
+    };
+    if let Some(team_type) = team.r#type.as_deref() {
+        if !team_type.to_lowercase().contains("free") {
+            return false;
+        }
+    }
+    match session.list_ios_certs(&team).await {
+        Ok(certs) => {
+            certs.len() >= 3
+                && !certs
+                    .iter()
+                    .any(|c| c.machine_name.as_deref() == Some("jas"))
+        }
+        Err(_) => false,
+    }
+}
+
+const SIGN_CACHE_TTL_SECS: i64 = 24 * 3600;
+
+/// sha256 of account + IPA bytes: the signing-result cache key.
+async fn ipa_cache_key(apple_id: &str, ipa_path: &PathBuf) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(ipa_path).await.ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(apple_id.as_bytes());
+    hasher.update([0u8]);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let read = file.read(&mut buf).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Copy a still-fresh cached signed package into the job directory.
+/// Cache invalidation: 24-hour TTL (well inside the ~7-day profile
+/// life), dropped when a device registers on the team, keyed by IPA
+/// hash so a changed package never hits.
+async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<String> {
+    let cache_dir = sign_cache_dir(state).join(key);
+    let signed_at: i64 = tokio::fs::read_to_string(cache_dir.join("signed_at.txt"))
+        .await
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if auth::now() - signed_at > SIGN_CACHE_TTL_SECS {
+        return None;
+    }
+    let bundle_id = tokio::fs::read_to_string(cache_dir.join("bundle_id.txt"))
+        .await
+        .ok()?;
+    tokio::fs::copy(cache_dir.join("signed.ipa"), dir.join("signed.ipa"))
+        .await
+        .ok()?;
+    info!("API sign cache hit {}", auth::mask_tail(key));
+    Some(bundle_id.trim().to_string())
+}
+
 /// Sign an uploaded IPA with the stored account and write `signed.ipa`
 /// into the job directory. Returns the signed bundle identifier.
-pub(crate) async fn sign_ipa(state: &AppState, ipa_path: &PathBuf, dir: &PathBuf) -> Result<String, String> {
+/// Revoking an old certificate at the team limit only happens when
+/// `confirm_cert_risk` is true; otherwise signing fails instead.
+pub(crate) async fn sign_ipa(
+    state: &AppState,
+    ipa_path: &PathBuf,
+    dir: &PathBuf,
+    confirm_cert_risk: bool,
+) -> Result<String, String> {
     let (row, encrypted_spd) = first_account(state)
         .await
         .map_err(|_| "failed to load account".to_string())?
         .ok_or_else(|| "not_logged_in: no Apple ID account stored".to_string())?;
+
+    let cache_key = ipa_cache_key(&row.apple_id, ipa_path).await;
+    if let Some(key) = &cache_key {
+        if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+            return Ok(bundle_id);
+        }
+    }
+
+    // One portal operation at a time (signing included).
+    let _portal_guard = auth::portal_lock().lock().await;
+    if let Some(key) = &cache_key {
+        if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+            return Ok(bundle_id);
+        }
+    }
 
     let anisette_url = state.anisette_url.read().await.clone();
     let dev_session = sideload::get_dev_session(
@@ -665,7 +911,11 @@ pub(crate) async fn sign_ipa(state: &AppState, ipa_path: &PathBuf, dir: &PathBuf
     let mut sideloader: Sideloader<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox> =
         SideloaderBuilder::new(dev_session, row.apple_id.clone())
             .team_selection(TeamSelection::First)
-            .max_certs_behavior(MaxCertsBehavior::Revoke)
+            .max_certs_behavior(if confirm_cert_risk {
+                MaxCertsBehavior::Revoke
+            } else {
+                MaxCertsBehavior::Error
+            })
             .storage(Box::new(db_storage))
             .machine_name("jas".to_string())
             .build();
@@ -695,6 +945,19 @@ pub(crate) async fn sign_ipa(state: &AppState, ipa_path: &PathBuf, dir: &PathBuf
     tokio::fs::write(dir.join("signed.ipa"), &ipa_bytes)
         .await
         .map_err(|e| format!("write signed IPA: {e}"))?;
+
+    if let Some(key) = &cache_key {
+        let cache_dir = sign_cache_dir(state).join(key);
+        if tokio::fs::create_dir_all(&cache_dir).await.is_ok() {
+            let _ = tokio::fs::write(cache_dir.join("signed.ipa"), &ipa_bytes).await;
+            let _ = tokio::fs::write(cache_dir.join("bundle_id.txt"), &bundle_id).await;
+            let _ = tokio::fs::write(
+                cache_dir.join("signed_at.txt"),
+                auth::now().to_string(),
+            )
+            .await;
+        }
+    }
 
     Ok(bundle_id)
 }
@@ -789,14 +1052,22 @@ pub(crate) fn sidebridge_ipa_path(state: &AppState) -> PathBuf {
     PathBuf::from(&state.config.storage.ipa_dir).join("sidebridge.ipa")
 }
 
-async fn sidebridge_status(state: &AppState) -> Value {
-    let last_signed_at: Option<i64> =
-        sqlx::query_scalar("SELECT MAX(last_signed_at) FROM sb_resign")
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .filter(|t| *t > 0);
+async fn sidebridge_status(state: &AppState, udid: Option<&str>) -> Value {
+    // Expiry is per device: only the token's own UDID counts, never
+    // another device's signing time. No UDID (management channel
+    // without a token) means unknown, not the global maximum.
+    let last_signed_at: Option<i64> = match udid {
+        Some(udid) => sqlx::query_scalar(
+            "SELECT last_signed_at FROM sb_resign WHERE udid = ?",
+        )
+        .bind(udid)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .filter(|t| *t > 0),
+        None => None,
+    };
     json!({
         "ipaPresent": tokio::fs::metadata(sidebridge_ipa_path(state)).await.is_ok(),
         "lastSignedAt": last_signed_at,
@@ -888,6 +1159,8 @@ async fn resign_sb(
                 dir: dir.clone(),
                 kind: "sidebridge",
                 udid,
+                // resign-sb already required confirmCertRisk=true above.
+                confirm_cert_risk: true,
             },
         );
     }

@@ -758,83 +758,12 @@ pub async fn delete_account(id: String) -> Result<(), ServerFnError> {
 pub async fn export_livecontainer_cert(
     account_id: String,
 ) -> Result<LcCertExport, ServerFnError> {
-    use base64::prelude::*;
-    use crate::server::{db, sideload, state::AppState};
-    use crate::server::db::storage::DbStorage;
-    use isideload::{
-        dev::teams::TeamsApi,
-        sideload::{builder::MaxCertsBehavior, cert_identity::CertificateIdentity},
-        util::callbacks::MaxCertsCallbackBox,
-    };
-    use leptos::prelude::use_context;
-
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-
-    let row = db::list_accounts(&state.db)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?
-        .into_iter()
-        .find(|r| r.id == account_id)
-        .ok_or_else(|| ServerFnError::new("未找到账号"))?;
-
-    let encrypted_spd = sqlx::query_scalar!(
-        "SELECT session_blob FROM apple_accounts WHERE id = ?",
-        account_id
-    )
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| ServerFnError::new(e.to_string()))?
-    .ok_or_else(|| ServerFnError::new("未找到账号会话"))?;
-
-    let anisette_url = state.anisette_url.read().await.clone();
-    let mut dev_session =
-        sideload::get_dev_session(
-            &state.db,
-            &row.apple_id,
-            &encrypted_spd,
-            &state.crypto,
-            &anisette_url,
-        )
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    let teams = dev_session
-        .list_teams()
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-    let team = teams
-        .into_iter()
-        .next()
-        .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
-
-    let db_storage = DbStorage::load(
-        state.db.clone(),
-        &sideload::account_storage_prefix(&row.apple_id),
-    )
-    .await
-    .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    let cert = CertificateIdentity::retrieve(
-        "jas",
-        &row.apple_id,
-        &mut dev_session,
-        &team,
-        &db_storage,
-        &MaxCertsBehavior::<MaxCertsCallbackBox>::Revoke,
-    )
-    .await
-    .map_err(|e| ServerFnError::new(format!("获取证书失败：{e}")))?;
-
-    let p12_bytes = cert
-        .as_p12(&cert.machine_id)
-        .await
-        .map_err(|e| ServerFnError::new(format!("导出 P12 失败：{e}")))?;
-
-    Ok(LcCertExport {
-        p12_b64: BASE64_STANDARD.encode(&p12_bytes),
-        serial: cert.get_serial_number(),
-        password: cert.machine_id.clone(),
-    })
+    // Signing keys stay on the server: p12 export is disabled, so the
+    // certificate is never handed out to a browser or phone.
+    let _ = account_id;
+    Err(ServerFnError::new(
+        "p12 导出已禁用：签名私钥只留在服务器上",
+    ))
 }
 
 #[server]
@@ -844,6 +773,7 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    let _portal_guard = crate::server::auth::portal_lock().lock().await;
 
     let row = db::list_accounts(&state.db)
         .await
@@ -1389,6 +1319,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    let _portal_guard = crate::server::auth::portal_lock().lock().await;
 
     let row = db::list_accounts(&state.db)
         .await

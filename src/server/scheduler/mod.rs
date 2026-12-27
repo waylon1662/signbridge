@@ -272,6 +272,8 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         &device.pairing_blob,
         &ipa_path,
         &anisette_url,
+        // Scheduled installs/refreshes never revoke a certificate.
+        false,
         move |progress, stage| {
             let db = db.clone();
             let job_id = job_id.clone();

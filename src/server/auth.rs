@@ -87,6 +87,56 @@ pub fn is_public_request(headers: &HeaderMap) -> bool {
         || host.ends_with(".ts.net"))
 }
 
+/// Portal-login check for wizard steps that act on the stored Apple
+/// account. On the public reverse proxy the login layer (e.g. Authelia
+/// via Caddy forward_auth) injects the identity as Remote-* headers;
+/// requests that bypassed that layer carry none and are rejected. The
+/// management channel (localhost / Tailscale Serve) is already
+/// authenticated by the channel itself, matching `token_required`.
+/// The proxy must strip client-supplied Remote-* headers on any path
+/// that bypasses its login layer, so only it can set them.
+pub fn portal_logged_in(headers: &HeaderMap) -> bool {
+    if !is_public_request(headers) {
+        return true;
+    }
+    [
+        "remote-user",
+        "remote-email",
+        "remote-name",
+        "x-forwarded-user",
+        "x-auth-request-user",
+        "x-auth-request-email",
+    ]
+    .iter()
+    .any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+pub fn require_portal_login(headers: &HeaderMap) -> Result<(), Response> {
+    if portal_logged_in(headers) {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "portal_login_required",
+            "请先登录门户再继续这一步",
+        ))
+    }
+}
+
+/// Serial queue for Apple-portal operations: one at a time across the
+/// API, wizard, scheduler and portal pages, so concurrent requests do
+/// not collide with each other or with Apple's rate limits.
+pub fn portal_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub fn token_required(headers: &HeaderMap) -> bool {
     matches!(
         std::env::var("JAS_REQUIRE_DEVICE_TOKEN").ok().as_deref(),

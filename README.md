@@ -31,6 +31,13 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   `POST /device/resign-sb` 存包重签 SideBridge 自己（含到期提示）。
 - 安全与隔离：日志标识脱敏只留后四位；容器限内存/CPU/进程数、只读根文件系统、
   只写自己数据目录，不碰同机其他服务；不在 VPS 编译，Actions 构建镜像部署。
+- 向导的注册 team、发设备令牌、查证书、签名四步需先过反代门户登录
+  （管理通道除外）；签名默认不吊销证书，请求带 `confirmCertRisk=true` 才允许，
+  p12 导出已禁用。门户操作串行执行，profile 与签名结果有缓存
+  （失效条件见代码注释）。
+- 部署：默认只绑 `127.0.0.1:3000`；`compose.yaml` 拉 GHCR 镜像，
+  在 `.env` 里把 `JAS_IMAGE_TAG` 设为要部署的 commit sha 标签，
+  并强制设备令牌。`idevice` 精确锁定 `=0.1.68`。
 
 ### 未实测
 
@@ -82,6 +89,15 @@ in the wizard → install. Everyone self-hosts; do not share someone else's serv
   container memory/CPU/process limits, read-only root filesystem, writes only to
   its own data directory, no interference with other services on the same host;
   built by GitHub Actions, never compiled on the VPS.
+- Wizard team registration, device-token issue, certificate status and signing
+  require the reverse-proxy portal login first (management channel excepted);
+  signing never revokes a certificate unless the request carries
+  `confirmCertRisk=true`, and p12 export is disabled. Portal operations run
+  serially; profiles and signing results are cached (see code comments for
+  invalidation).
+- Deployment: binds `127.0.0.1:3000` by default; `compose.yaml` pulls the GHCR
+  image — set `JAS_IMAGE_TAG` in `.env` to the commit-sha tag to deploy —
+  and requires device tokens. `idevice` is pinned to `=0.1.68`.
 
 ### Not yet tested on a real device
 

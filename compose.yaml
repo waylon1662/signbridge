@@ -1,10 +1,12 @@
 services:
   jas:
-    build: .
-    image: jas
+    # Pull the GHCR image built by Actions; pin the commit-sha tag of
+    # the release you deploy (JAS_IMAGE_TAG in .env), never build here.
+    image: ghcr.io/waylon1662/jas-fork:${JAS_IMAGE_TAG:?set JAS_IMAGE_TAG to a commit sha tag}
     network_mode: host
     environment:
       JAS_SECRET_KEY: ${JAS_SECRET_KEY:?generate one with `openssl rand -hex 32`}
+      JAS_REQUIRE_DEVICE_TOKEN: "1"
     volumes:
       # JAS only ever writes inside its own data directory.
       - ./data:/var/lib/jas

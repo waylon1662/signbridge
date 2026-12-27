@@ -48,7 +48,7 @@ pub struct DiscoveryConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind: "0.0.0.0:3000".into(),
+            bind: "127.0.0.1:3000".into(),
             log_level: "info".into(),
         }
     }
