@@ -5,6 +5,10 @@
 //!   POST /helper/api/login            {password} -> {token, expiresAt}
 //!   POST /helper/api/logout           revoke the presented token
 //!   GET  /helper/api/status           account / devices / certs summary
+//!                                     （含 transport 传输模式，未设 null）
+//!   POST /helper/api/backup/ack       {lastBackupAt}「我已备份」
+//!   POST /helper/api/settings/transport {transport: auto|direct|loopback}
+//!                                     下发传输模式，手机读 /status 生效
 //!   POST /helper/api/onboard/sessions -> {sessionToken, code,
 //!                                         helperToken, expiresAt}
 //!   POST /helper/api/apple-login      {appleId, password}
@@ -58,6 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/logout", post(logout))
         .route("/helper/api/status", get(status))
         .route("/helper/api/backup/ack", post(backup_ack))
+        .route("/helper/api/settings/transport", post(set_transport))
         .route("/helper/api/onboard/sessions", post(onboard_session))
         .route("/helper/api/apple-login", post(apple_login_begin))
         .route("/helper/api/apple-login/2fa", post(apple_login_2fa))
@@ -295,6 +300,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         (Value::Null, Value::Null, None)
     };
     let notices = ops::notices(&state, None).await;
+    let transport = ops::transport_mode(&state.db).await;
     Json(json!({
         "appleIdLoggedIn": account.is_some(),
         "appleId": account.as_deref().map(auth::mask_email),
@@ -302,6 +308,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "certCount": cert_count,
         "certLimit": cert_limit,
         "certError": cert_error,
+        "transport": transport,
         "version": ops::version_info(),
         "appIdUsage": notices["appIdUsage"].clone(),
         "backup": notices["backup"].clone(),
@@ -418,11 +425,15 @@ fn progress_json(progress: &crate::app::LoginProgress) -> Value {
     })
 }
 
-async fn backup_ack(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn backup_ack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     if let Err(resp) = require_helper_admin(&state, &headers).await {
         return resp;
     }
-    ops::record_backup_ack(&state.db).await;
+    ops::record_backup_ack_at(&state.db, ops::backup_ack_time(&body)).await;
     let notices = ops::notices(&state, None).await;
     Json(json!({
         "ok": true,
@@ -430,6 +441,42 @@ async fn backup_ack(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "notices": notices["messages"].clone(),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct TransportRequest {
+    #[serde(default)]
+    transport: Option<String>,
+    // 兼容字段名 transportMode / transport_mode，主字段是 transport。
+    #[serde(default, alias = "transportMode")]
+    transport_mode: Option<String>,
+}
+
+/// 传输模式下发：全局存 ops_state，手机端读 /status 的 transport
+/// 生效，小助手 status 也回同一字段对齐显示。
+async fn set_transport(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let req: TransportRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let raw = req.transport.or(req.transport_mode).unwrap_or_default();
+    let Some(mode) = ops::normalize_transport(&raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "传输模式不对，只能是 auto、direct 或 loopback",
+        );
+    };
+    ops::set_transport_mode(&state.db, mode).await;
+    info!("Transport mode set to {mode} via helper");
+    Json(json!({ "ok": true, "transport": mode })).into_response()
 }
 
 fn step_response(step: &LoginStep) -> Response {

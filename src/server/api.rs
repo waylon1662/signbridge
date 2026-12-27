@@ -3,7 +3,10 @@
 //! Routes (served on the same listener as the Leptos portal; clients reach
 //! them over public HTTPS with a device token, or over Tailscale Serve
 //! 8443 as the management channel — see auth.rs for the exact policy):
-//!   GET  /status              -> {loggedIn, account, team, sidebridge}
+//!   GET  /status              -> {loggedIn, account, team, sidebridge,
+//!                                 transport}（transport 为小助手下发的
+//!                                 传输模式 auto/direct/loopback，未设 null）
+//!   POST /device/backup/ack   {lastBackupAt}「我已备份」（旧 /backup/ack 同通）
 //!   POST /refresh-profiles    -> {profiles: [{bundleIdentifier, profileDataBase64}]}
 //!   POST /sign                -> 202 {jobId}   (multipart: ipa file + profiles JSON)
 //!   GET  /sign/{jobId}        -> {jobId, status, error, bundleId, createdAt}
@@ -54,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/status", get(status))
         .route("/version", get(version))
         .route("/backup/ack", post(backup_ack))
+        .route("/device/backup/ack", post(backup_ack))
         .route("/refresh-profiles", post(refresh_profiles))
         .route(
             "/sign",
@@ -205,11 +209,15 @@ async fn version() -> Response {
 }
 
 /// "我已备份": record the acknowledgement server-side (30-day cycle).
-async fn backup_ack(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn backup_ack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     if let Err(resp) = auth::require_device_auth(&state, &headers).await {
         return resp;
     }
-    ops::record_backup_ack(&state.db).await;
+    ops::record_backup_ack_at(&state.db, ops::backup_ack_time(&body)).await;
     let notices = ops::notices(&state, None).await;
     Json(json!({
         "ok": true,
@@ -226,6 +234,8 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     };
     let device_auth = if device_udid.is_some() { "token" } else { "management" };
     let sidebridge = sidebridge_status(&state, device_udid.as_deref()).await;
+    // 小助手下发的传输模式，手机端读此字段生效；未设过为 null。
+    let transport = ops::transport_mode(&state.db).await;
     let account = match first_account(&state).await {
         Ok(a) => a,
         Err(resp) => return resp,
@@ -237,6 +247,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
             "deviceAuth": device_auth,
             "deviceTokenRequired": true,
             "sidebridge": sidebridge,
+            "transport": transport,
             "version": ops::version_info(),
             "appIdUsage": notices["appIdUsage"].clone(),
             "backup": notices["backup"].clone(),
@@ -326,6 +337,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "deviceAuth": device_auth,
         "deviceTokenRequired": true,
         "sidebridge": sidebridge,
+        "transport": transport,
         "version": ops::version_info(),
         "appIdUsage": notices["appIdUsage"].clone(),
         "backup": notices["backup"].clone(),

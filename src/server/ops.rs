@@ -59,8 +59,53 @@ pub async fn record_backup_export(pool: &SqlitePool) {
 
 /// "我已备份" acknowledgement from a client: counts like an export for
 /// the 30-day reminder, recorded server-side so every client agrees.
+/// Clients send `{lastBackupAt}` (unix seconds); honour it when sane
+/// (not in the future), otherwise stamp receipt time.
+pub fn backup_ack_time(body: &[u8]) -> Option<i64> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    ["lastBackupAt", "last_backup_at", "lastAckAt"]
+        .iter()
+        .find_map(|k| {
+            v.get(k).and_then(|x| {
+                x.as_i64()
+                    .or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+        })
+        .filter(|t| *t > 0)
+}
+
+pub async fn record_backup_ack_at(pool: &SqlitePool, at: Option<i64>) {
+    let t = at.filter(|t| *t > 0 && *t <= now()).unwrap_or_else(now);
+    ops_set(pool, "last_backup_ack_at", &t.to_string()).await;
+}
+
 pub async fn record_backup_ack(pool: &SqlitePool) {
-    ops_set(pool, "last_backup_ack_at", &now().to_string()).await;
+    record_backup_ack_at(pool, None).await;
+}
+
+/// 传输模式（小助手下发、手机读 /status 生效）：全局一份存
+/// ops_state（下发请求不带设备标识）。取值与客户端约定一致：
+/// auto（直连优先失败回退）/ direct（只直连）/ loopback（只回环）；
+/// 手机本地枚举名 directOnly/loopbackOnly 也认，统一存短名。
+/// 未设置过返回 None，status 回 null，客户端保留本地设置。
+pub fn normalize_transport(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "direct" | "directonly" | "direct_only" => Some("direct"),
+        "loopback" | "loopbackonly" | "loopback_only" => Some("loopback"),
+        _ => None,
+    }
+}
+
+pub async fn transport_mode(pool: &SqlitePool) -> Option<String> {
+    ops_get(pool, "transport_mode")
+        .await
+        .and_then(|v| normalize_transport(&v))
+        .map(|m| m.to_string())
+}
+
+pub async fn set_transport_mode(pool: &SqlitePool, mode: &str) {
+    ops_set(pool, "transport_mode", mode).await;
 }
 
 /// Client-side refresh (/refresh-profiles) failures create no job row,
@@ -271,6 +316,26 @@ mod tests {
         assert_eq!(app_id_usage_value(Some(8), Some(10), Some(2), None)["warning"], json!(true));
         assert_eq!(app_id_usage_value(Some(10), Some(10), Some(0), None)["warning"], json!(true));
         assert_eq!(app_id_usage_value(None, None, None, None)["warning"], json!(false));
+    }
+
+    #[test]
+    fn transport_normalizes_client_values() {
+        assert_eq!(normalize_transport("auto"), Some("auto"));
+        assert_eq!(normalize_transport("direct"), Some("direct"));
+        assert_eq!(normalize_transport("loopback"), Some("loopback"));
+        assert_eq!(normalize_transport("directOnly"), Some("direct"));
+        assert_eq!(normalize_transport(" LoopbackOnly "), Some("loopback"));
+        assert_eq!(normalize_transport(""), None);
+        assert_eq!(normalize_transport("wifi"), None);
+    }
+
+    #[test]
+    fn backup_ack_time_reads_client_field() {
+        assert_eq!(backup_ack_time(br#"{"lastBackupAt": 123}"#), Some(123));
+        assert_eq!(backup_ack_time(br#"{"last_backup_at": "456"}"#), Some(456));
+        assert_eq!(backup_ack_time(b""), None);
+        assert_eq!(backup_ack_time(br#"{"lastBackupAt": 0}"#), None);
+        assert_eq!(backup_ack_time(b"not json"), None);
     }
 
     #[test]
