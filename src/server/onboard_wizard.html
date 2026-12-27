@@ -26,6 +26,7 @@
 </head>
 <body>
 <h1>SideBridge 首次接入向导</h1>
+<p><button id="btn-lang" type="button">English</button></p>
 
 <div class="warn">
   <b>先看清再继续</b>
@@ -259,6 +260,93 @@ document.getElementById('btn-sign').addEventListener('click', async () => {
   }
   refresh(); loadCert();
   setInterval(refresh, 2500);
+})();
+</script>
+
+<script>
+// 语言选择：只中文和英文，记住选择（localStorage sb-lang，与门户共用）。
+(function () {
+  const dict = {
+    "SideBridge 首次接入向导": "SideBridge First-Time Setup",
+    "先看清再继续": "Read this first",
+    "这是自建服务器方案：Apple ID 登录态、配对文件、签名私钥只存在你自己的服务器上，不要把服务器给别人共用。": "Self-hosted: your Apple ID session, pairing files and signing key live only on your own server. Do not share the server.",
+    "免费 Apple ID 上限：同时最多 3 个 App、10 个 App ID、最多 2 张证书、签名 7 天过期需续签。": "Free Apple ID limits: 3 apps at once, 10 App IDs, 2 certificates, signatures expire after 7 days.",
+    "证书已满（2 张）时签名会吊销旧证书，用旧证书签的 App 会失效。向导签名之前会让你再确认一次。": "When both certificates are used, signing revokes an old one and its apps stop working. You will confirm before signing.",
+    "设备需要 iOS / iPadOS 17.4 以上。直连与回环双留，不用装 Tailscale 识别设备。": "Requires iOS / iPadOS 17.4+. Direct and loopback both supported; no Tailscale needed to identify the device.",
+    "1. 配对上传": "1. Upload pairing",
+    "一次性配对码（15 分钟内有效）：": "One-time pairing code (valid 15 minutes):",
+    "重新生成配对码": "Generate a new code",
+    "没有小助手？手动上传已有配对文件": "No helper? Upload pairing files manually",
+    "lockdown 配对文件：": "lockdown pairing file:",
+    "RPPairing 配对文件：": "RPPairing pairing file:",
+    "2. 登录 Apple ID": "2. Sign in with Apple ID",
+    "检测中…": "Checking…",
+    "打开账号页登录": "Open account page to sign in",
+    "建议用专门的 Apple ID，不要用主力账号。登录含双重认证，在账号页完成，回来这里会自动检测。": "Use a dedicated Apple ID, not your main one. Finish two-factor sign-in on the account page; this page detects it automatically.",
+    "3. 注册到开发者 team": "3. Register with the developer team",
+    "配对上传锁定 UDID 后，把这台设备注册进 Apple ID 的 team，签出的包才认这台机。": "After pairing locks the UDID, register this device with the Apple ID team so signed apps recognize it.",
+    "注册设备": "Register device",
+    "4. 设备令牌（公网直连用）": "4. Device token (public access)",
+    "生成后填进 SideBridge，公网 HTTPS 访问服务器时用它鉴权。令牌只显示一次，服务器只存哈希。": "Put it in SideBridge to authenticate public HTTPS access. Shown once; the server stores only a hash.",
+    "生成设备令牌": "Generate device token",
+    "重新生成会让旧令牌失效，SideBridge 里要同步更换。走 Tailscale 管理通道时可以不填。": "Regenerating invalidates the old token; update SideBridge too. Optional over Tailscale.",
+    "5. 签名 SideBridge": "5. Sign SideBridge",
+    "证书状态检测中…": "Checking certificates…",
+    "我知道证书满时旧证书会被吊销，确认签名": "I understand a full certificate quota revokes an old certificate; sign anyway",
+    "签名": "Sign",
+    "6. 安装到手机": "6. Install on the phone",
+    "签好后这里会出现安装链接，用手机浏览器打开本页点安装；也可以等小助手数据线安装。": "An install link appears here after signing; open this page on the phone, or let the helper install by cable.",
+    "装完去 设置 → 通用 → VPN 与设备管理，信任开发者。之后刷新续签在 SideBridge 里完成，不用再连电脑。": "After installing, trust the developer in Settings → General → VPN & Device Management. Refresh later inside SideBridge, no computer needed.",
+    "安装 SideBridge": "Install SideBridge",
+    "上传完成 ✓ 设备 UDID ": "Upload complete ✓ Device UDID ",
+    "，已存配对：": ", pairing saved: ",
+    "旧版单份": "legacy single file",
+    "。下一步：登录 Apple ID 并注册 team。": ". Next: sign in and register the team.",
+    "。还差一份配对，小助手会继续上传。": ". One pairing file still missing; the helper will continue.",
+    "配对码已核对 ✓ 完成请上传：小助手生成配对后会自动上传，本页会自己变。": "Code verified ✓ The helper uploads automatically; this page updates itself.",
+    "配对中：数据线连电脑运行小助手，手机点「信任此电脑」；配对码和小助手显示的一致再继续。": "Pairing: run the helper with the cable connected and tap Trust on the phone.",
+    "已登录：": "Signed in: ",
+    "服务器还没登录 Apple ID，点上面按钮去登录。": "The server is not signed in yet; use the button above.",
+    "设备已注册到 team ✓": "Device registered with the team ✓",
+    "已锁定设备 UDID ": "Device UDID locked ",
+    "，点按钮注册。": "; tap the button to register.",
+    "已生成过令牌。忘了就重新生成（旧的失效），填进 SideBridge。": "A token was already generated. Regenerate if lost (old one dies) and put it in SideBridge.",
+    "签名中，稍等…": "Signing, please wait…",
+    "签名完成 ✓": "Signing complete ✓",
+    "在手机上点下面按钮安装 SideBridge：": "Tap below on the phone to install SideBridge:",
+    "登录 Apple ID 后显示证书状态。": "Certificate status shows after sign-in.",
+    "当前 team 证书数量：": "Team certificates: ",
+    "先填设备 UDID 再选文件。": "Enter the device UDID before choosing a file.",
+    "注册中…": "Registering…",
+    "设备令牌（复制填进 SideBridge）：": "Device token (copy into SideBridge):",
+    "请求失败 ": "Request failed "
+  };
+  let lang = localStorage.getItem("sb-lang") || ((navigator.language || "").startsWith("zh") ? "zh" : "en");
+  const btn = document.getElementById("btn-lang");
+  function translate(node) {
+    if (lang !== "en") return;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    while (walker.nextNode()) texts.push(walker.currentNode);
+    for (const t of texts) {
+      let v = t.nodeValue;
+      for (const [zh, en] of Object.entries(dict)) v = v.split(zh).join(en);
+      if (v !== t.nodeValue) t.nodeValue = v;
+    }
+    document.title = "SideBridge First-Time Setup";
+    document.documentElement.lang = "en";
+  }
+  function apply() {
+    btn.textContent = lang === "en" ? "中文" : "English";
+    if (lang === "en") translate(document.body);
+  }
+  btn.addEventListener("click", () => {
+    lang = lang === "en" ? "zh" : "en";
+    localStorage.setItem("sb-lang", lang);
+    location.reload();
+  });
+  apply();
+  new MutationObserver(() => translate(document.body)).observe(document.body, { childList: true, subtree: true, characterData: true });
 })();
 </script>
 </body>
