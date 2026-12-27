@@ -1344,14 +1344,14 @@ pub async fn set_anisette_url(url: String) -> Result<(), ServerFnError> {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
-pub struct OpsNotices {
+pub struct PortalNotices {
     pub messages: Vec<String>,
     pub version_label: String,
 }
 
 /// 门户概览页提醒：续签失败 / AppID 用量 / 备份周期 + 版本信息。
 #[server]
-pub async fn ops_notices() -> Result<OpsNotices, ServerFnError> {
+pub async fn ops_notices() -> Result<PortalNotices, ServerFnError> {
     use crate::server::{ops, state::AppState};
     use leptos::prelude::use_context;
 
@@ -1368,7 +1368,7 @@ pub async fn ops_notices() -> Result<OpsNotices, ServerFnError> {
     let version = ops::version_info();
     let sha = version["gitSha"].as_str().unwrap_or("unknown");
     let sha_short: String = sha.chars().take(7).collect();
-    Ok(OpsNotices {
+    Ok(PortalNotices {
         messages,
         version_label: format!(
             "SignBridge {} ({}) · {}",
