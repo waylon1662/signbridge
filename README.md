@@ -1,4 +1,4 @@
-# SignBridge（原 jas-fork，仓库待改名）
+# SignBridge
 
 ## 中文
 
@@ -8,7 +8,7 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
 | 组件 | 仓库 | 作用 |
 | --- | --- | --- |
 | 手机端 SideBridge | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge)（develop 分支） | 刷新/安装走本服务器签名 |
-| 服务器端 SignBridge | 本仓库（master 分支，待改名 SignBridge） | 签名、向导、配对与设备令牌 |
+| 服务器端 SignBridge | 本仓库（master 分支） | 签名、向导、配对与设备令牌 |
 | 电脑小助手 | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 首次接入连线生成双配对并上传本服务器 |
 
 首次接入：部署本仓库 → 打开网页向导看配对码 → 电脑跑小助手上传 →
@@ -49,7 +49,7 @@ stay on the server; the phone never logs in with an Apple ID.
 | Part | Repository | Role |
 | --- | --- | --- |
 | SideBridge client | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge) (`develop` branch) | Refresh/install via this server's signing |
-| SignBridge server | This repo (`master` branch, rename to SignBridge pending) | Signing, wizard, pairings and device tokens |
+| SignBridge server | This repo (`master` branch) | Signing, wizard, pairings and device tokens |
 | Desktop helper | [`tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) in the sidebridge repo | First setup over cable: generates both pairing files and uploads them here |
 
 First setup: deploy this repo → open the web wizard for the pairing code →
