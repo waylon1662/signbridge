@@ -171,6 +171,15 @@ fn ensure_password() {
     }
 }
 
+/// Fingerprint of the admin password hash currently in force.
+/// Helper admin tokens record it at issue time and stop validating
+/// when it changes, so changing (or regenerating) the admin password
+/// revokes every outstanding helper token, like login cookies.
+pub fn password_fingerprint() -> String {
+    let line = read_hash_line().unwrap_or_default();
+    hex::encode(Sha256::digest(line.as_bytes()))
+}
+
 pub fn verify_password(password: &str) -> bool {
     let Some(line) = read_hash_line() else {
         return false;
@@ -261,8 +270,8 @@ pub fn admin_logged_in(headers: &HeaderMap) -> bool {
     cookie_valid(headers) || basic_or_header_valid(headers)
 }
 
-fn is_exempt(path: &str) -> bool {
-    matches!(
+fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
+    if matches!(
         path,
         "/login" | "/logout" | "/favicon.svg" | "/favicon.ico"
     ) || path == "/status"
@@ -274,16 +283,63 @@ fn is_exempt(path: &str) -> bool {
         || path == "/onboard/api/pairing"
         || path.starts_with("/onboard/api/helper/")
         || path.starts_with("/onboard/install/")
+        // Helper login checks the admin password itself (rate-limited).
+        || path == "/helper/api/login"
+    {
+        return true;
+    }
+    // Desktop-helper admin token: the gate has no DB state, so it only
+    // checks the header is present and lets the handler verify the
+    // token (helper handlers always require a valid one; the wizard
+    // steps below accept it in place of the portal login). A bogus
+    // header therefore still ends at the handler's 401, and paths
+    // outside this list stay gated even with the header.
+    // Scoped onboard helper token polling wizard state: the handler
+    // validates it and only ever returns the scoped view (an invalid
+    // token is a plain 401, never the wizard view). Without this the
+    // documented GET /onboard/api/state + X-Helper-Token poll was
+    // gated out on the public channel.
+    let scoped_helper_present = headers
+        .get("x-helper-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("Bearer ") && !s[7..].trim().is_empty())
+            .unwrap_or(false);
+    if path == "/onboard/api/state" && scoped_helper_present {
+        return true;
+    }
+    let helper_admin_present = headers
+        .get("x-helper-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    helper_admin_present
+        && (path.starts_with("/helper/api/")
+            || matches!(
+                path,
+                "/onboard/api/state"
+                    | "/onboard/api/register-team"
+                    | "/onboard/api/device-token"
+                    | "/onboard/api/cert-status"
+                    | "/onboard/api/sign-sb"
+            ))
 }
 
 /// Gate portal pages, the wizard, and Leptos server functions.
 /// Exempt paths keep their own scoped credentials.
 pub async fn gate(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    if is_exempt(&path) || auth::portal_logged_in(req.headers()) {
+    if is_exempt(&path, req.headers()) || auth::portal_logged_in(req.headers()) {
         return next.run(req).await;
     }
-    if path.starts_with("/onboard/api/") || path.starts_with("/api/") {
+    if path.starts_with("/onboard/api/")
+        || path.starts_with("/api/")
+        || path.starts_with("/helper/api/")
+    {
         return auth::api_error(
             StatusCode::UNAUTHORIZED,
             "portal_login_required",

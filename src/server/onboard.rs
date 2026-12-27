@@ -46,11 +46,11 @@ use base64::prelude::*;
 use isideload::dev::{certificates::CertificatesApi, devices::DevicesApi};
 use rand::Rng;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::Row;
 use tracing::{info, warn};
 
-use crate::server::{api, auth, sideload, state::AppState};
+use crate::server::{api, auth, helper, sideload, state::AppState};
 
 const SESSION_TTL_SECS: i64 = 2 * 3600;
 const PAIRING_UPLOAD_WINDOW_SECS: i64 = 15 * 60;
@@ -216,8 +216,10 @@ fn normalize_udid(raw: &str) -> Option<String> {
 
 async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
     // Sessions are created from the wizard page, which sits behind the
-    // portal login; the helper never creates one (it only enters the
-    // code the wizard shows). Management channel passes as before.
+    // portal login. The desktop helper creates its own through
+    // POST /helper/api/onboard/sessions (helper admin token); both go
+    // through create_onboard_session. Management channel passes as
+    // before.
     if let Err(resp) = auth::require_portal_login(&headers) {
         return resp;
     }
@@ -229,6 +231,37 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
             "创建向导会话太频繁，稍后再试",
         );
     }
+    let created = match create_onboard_session(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "sessionId": created.id,
+        "token": created.token,
+        "code": created.code,
+        "pairingStatus": "waiting",
+        "wizardPath": format!("/onboard?token={}&code={}", created.token, created.code),
+        "pairingUploadPath": "/device/pairing",
+        "expiresInSecs": SESSION_TTL_SECS,
+        "pairingWindowSecs": PAIRING_UPLOAD_WINDOW_SECS,
+    }))
+    .into_response()
+}
+
+/// A freshly created wizard session. `token` is the wizard session
+/// token (X-Onboard-Token); `code` is the one-time pairing code.
+pub(crate) struct CreatedSession {
+    pub id: String,
+    pub token: String,
+    pub code: String,
+    pub expires_at: i64,
+}
+
+/// Create a wizard session (shared by the portal wizard page and the
+/// desktop-helper API). Callers do their own auth + rate limiting.
+pub(crate) async fn create_onboard_session(
+    state: &AppState,
+) -> Result<CreatedSession, Response> {
     let _ = sqlx::query("DELETE FROM onboard_sessions WHERE expires_at <= ?")
         .bind(auth::now())
         .execute(&state.db)
@@ -277,20 +310,19 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
     .execute(&state.db)
     .await;
     if let Err(e) = result {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            e.to_string(),
+        ));
     }
     info!("Onboard session {} created", auth::mask_tail(&id));
-    Json(json!({
-        "sessionId": id,
-        "token": token,
-        "code": code,
-        "pairingStatus": "waiting",
-        "wizardPath": format!("/onboard?token={token}&code={code}"),
-        "pairingUploadPath": "/device/pairing",
-        "expiresInSecs": SESSION_TTL_SECS,
-        "pairingWindowSecs": PAIRING_UPLOAD_WINDOW_SECS,
-    }))
-    .into_response()
+    Ok(CreatedSession {
+        id,
+        token,
+        code,
+        expires_at: created + SESSION_TTL_SECS,
+    })
 }
 
 #[derive(Deserialize)]
@@ -305,7 +337,7 @@ struct CodeVerifyRequest {
 /// keeps the first one it sees, so rotating on upload would strand
 /// it. Only the hash is stored; it expires with the session and is
 /// rejected everywhere except the helper state/download handlers.
-async fn issue_helper_token(state: &AppState, session_id: &str) -> String {
+pub(crate) async fn issue_helper_token(state: &AppState, session_id: &str) -> String {
     let token = state.crypto.derive_token("onboard-helper", session_id);
     let _ = sqlx::query(
         "UPDATE onboard_sessions SET helper_token_hash = ?, \
@@ -906,9 +938,9 @@ async fn session_state(
     if helper_token_from(&headers).is_some() {
         return helper_state(State(state), headers).await;
     }
-    // Wizard state sits behind the portal login like the other wizard
-    // steps.
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    // Full wizard state: portal login (web wizard) or helper admin
+    // token (desktop helper), like the other wizard steps.
+    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
@@ -919,13 +951,10 @@ async fn session_state(
         Ok(a) => a.map(|(row, _)| row.apple_id),
         Err(_) => None,
     };
-    // The Apple ID itself is only shown to a portal-logged-in caller;
-    // the boolean is enough for the wizard to guide the next step.
-    let apple_id = if auth::portal_logged_in(&headers) {
-        account.clone()
-    } else {
-        None
-    };
+    // Reaching here means portal login or a valid helper admin token
+    // (the scoped helper-token view returned above), so the Apple ID
+    // itself may be shown.
+    let apple_id = account.clone();
     let pairing_types: Vec<String> = match &session.udid {
         Some(udid) => sqlx::query_scalar(
             "SELECT pairing_type FROM device_pairings WHERE udid = ? ORDER BY pairing_type",
@@ -974,7 +1003,7 @@ async fn register_team(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
@@ -1044,7 +1073,7 @@ async fn issue_token(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
@@ -1079,32 +1108,41 @@ async fn cert_status(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let _session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let account = match api::first_account(&state).await {
+    match cert_status_value(&state).await {
+        Ok(value) => Json(value).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// Certificate count/limit for the stored Apple account (shared by
+/// the wizard cert-status step and GET /helper/api/status). Hits
+/// Apple's portal under the serial portal lock; callers that only
+/// need a summary should treat Err as "unknown", not fatal.
+pub(crate) async fn cert_status_value(state: &AppState) -> Result<Value, Response> {
+    let account = match api::first_account(state).await {
         Ok(Some(a)) => a,
-        Ok(None) => {
-            return Json(json!({ "loggedIn": false, "certCount": null })).into_response()
-        }
-        Err(resp) => return resp,
+        Ok(None) => return Ok(json!({ "loggedIn": false, "certCount": null })),
+        Err(resp) => return Err(resp),
     };
     let (row, encrypted_spd) = account;
     let _portal_guard = match auth::acquire_portal_lock().await {
         Ok(guard) => guard,
-        Err(_) => return auth::portal_busy_response(),
+        Err(_) => return Err(auth::portal_busy_response()),
     };
-    let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
+    let mut dev_session = match api::dev_session(state, &row, &encrypted_spd).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return Err(resp),
     };
     let team = match api::fetch_team(&mut dev_session, &row).await {
         Ok(t) => t,
-        Err(resp) => return resp,
+        Err(resp) => return Err(resp),
     };
     // Free (personal) teams hold at most 2 active development
     // certificates; paid teams get no number here.
@@ -1113,18 +1151,17 @@ async fn cert_status(
         _ => None,
     };
     match dev_session.list_ios_certs(&team).await {
-        Ok(certs) => Json(json!({
+        Ok(certs) => Ok(json!({
             "loggedIn": true,
             "certCount": certs.len(),
             "certLimit": cert_limit,
             "warning": "免费账号最多 2 张证书；签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。",
-        }))
-        .into_response(),
-        Err(e) => api_error(
+        })),
+        Err(e) => Err(api_error(
             StatusCode::BAD_GATEWAY,
             "internal",
             format!("查询证书失败：{e}"),
-        ),
+        )),
     }
 }
 
@@ -1147,7 +1184,7 @@ async fn sign_sb(
     Query(q): Query<TokenQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {

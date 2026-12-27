@@ -105,6 +105,7 @@ async fn main() {
         // listener with the portal; clients reach it via Tailscale Serve.
         let api_router = jas::server::api::router(app_state.clone())
             .merge(jas::server::onboard::router(app_state.clone()))
+            .merge(jas::server::helper::router(app_state.clone()))
             .merge(jas::server::admin::router());
         let leptos_router = Router::new()
             .leptos_routes_with_context(

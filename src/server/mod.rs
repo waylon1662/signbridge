@@ -1,9 +1,11 @@
 pub mod admin;
 pub mod api;
+pub mod apple_login;
 pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod helper;
 pub mod mdns;
 pub mod onboard;
 pub mod scheduler;

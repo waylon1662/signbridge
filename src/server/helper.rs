@@ -1,0 +1,548 @@
+//! Desktop-helper （小助手） API: the helper is the user's front door,
+//! so it logs in with the portal admin password once and then drives
+//! everything itself — no web wizard, no pairing code typed by hand.
+//!
+//!   POST /helper/api/login            {password} -> {token, expiresAt}
+//!   POST /helper/api/logout           revoke the presented token
+//!   GET  /helper/api/status           account / devices / certs summary
+//!   POST /helper/api/onboard/sessions -> {sessionToken, code,
+//!                                         helperToken, expiresAt}
+//!   POST /helper/api/apple-login      {appleId, password}
+//!                                     -> {loginKey, needs2fa, prompt, done}
+//!   POST /helper/api/apple-login/2fa  {loginKey, code} |
+//!                                     {loginKey, action:"abort"}
+//!                                     -> {done, needs2fa, prompt, error}
+//!   GET  /helper/api/apple-login/status?loginKey=
+//!                                     -> {done, needs2fa, prompt, error}
+//!
+//! Auth: `X-Helper-Admin-Token`, issued at login, hash-only in
+//! `helper_admin_tokens`, 30-day expiry, revocable, and bound to the
+//! admin password hash in force at issue time (changing the admin
+//! password revokes all helper tokens). Scope is this API plus the
+//! wizard steps the helper drives (state / register-team /
+//! device-token / cert-status / sign-sb, still with X-Onboard-Token;
+//! pairing upload keeps its session-token/code credential). It cannot
+//! change the admin password, delete devices/accounts, or reach the
+//! portal pages and Leptos server functions — the admin gate only
+//! lets the header through on the paths listed in `admin::is_exempt`,
+//! and every handler here verifies the token itself.
+//!
+//! `expiresAt` values are Unix epoch seconds. Errors are uniformly
+//! `{error: {code, message}}` (Chinese message), except Apple-login
+//! flow failures after a loginKey exists, which come back in the
+//! `error` field of the 200 response as the contract specifies.
+//! Passwords and 2FA codes are never stored or logged.
+
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+use tracing::info;
+
+use crate::app::{LoginStep, TwoFactorAction, TwoFactorPrompt};
+use crate::server::{admin, api, apple_login, auth, onboard, state::AppState};
+
+const TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/helper/api/login", post(login))
+        .route("/helper/api/logout", post(logout))
+        .route("/helper/api/status", get(status))
+        .route("/helper/api/onboard/sessions", post(onboard_session))
+        .route("/helper/api/apple-login", post(apple_login_begin))
+        .route("/helper/api/apple-login/2fa", post(apple_login_2fa))
+        .route("/helper/api/apple-login/status", get(apple_login_status))
+        .with_state(state)
+}
+
+fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    auth::api_error(status, code, message)
+}
+
+fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(body)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "bad_request", "请求格式不对"))
+}
+
+// ---------------------------------------------------------------------------
+// Helper admin token issue / verify / revoke
+// ---------------------------------------------------------------------------
+
+fn presented_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-helper-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Verify the presented helper admin token; returns its row id.
+/// Missing, unknown, expired, revoked, or issued under a previous
+/// admin password all fail closed with 401.
+pub(crate) async fn require_helper_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let Some(token) = presented_token(headers) else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "helper_admin_token_missing",
+            "缺少小助手登录令牌，请先在小助手里登录",
+        ));
+    };
+    let row = sqlx::query(
+        "SELECT id, admin_hash_fp FROM helper_admin_tokens \
+         WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+    )
+    .bind(auth::hash_hex(&token))
+    .bind(auth::now())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "helper_admin_token_invalid",
+            "小助手登录已失效，请重新登录",
+        ));
+    };
+    let id: String = row.get("id");
+    let issued_under: String = row.get("admin_hash_fp");
+    if issued_under != admin::password_fingerprint() {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "helper_admin_token_invalid",
+            "管理员密码已变更，小助手登录已失效，请重新登录",
+        ));
+    }
+    // Throttled last-used stamp (status polling must not write per call).
+    let _ = sqlx::query(
+        "UPDATE helper_admin_tokens SET last_used_at = ? \
+         WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)",
+    )
+    .bind(auth::now())
+    .bind(&id)
+    .bind(auth::now() - 60)
+    .execute(&state.db)
+    .await;
+    Ok(id)
+}
+
+/// Wizard-step gate: portal login (web wizard, unchanged) or a valid
+/// helper admin token (desktop helper). With no helper header the
+/// error is exactly the old portal-login one.
+pub(crate) async fn require_portal_or_helper_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if auth::portal_logged_in(headers) {
+        return Ok(());
+    }
+    if presented_token(headers).is_none() {
+        return auth::require_portal_login(headers);
+    }
+    require_helper_admin(state, headers).await.map(|_| ())
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("helper-login:{ip}"), 10, 600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "尝试太多次，请稍后再试",
+        );
+    }
+    let req: LoginRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if req.password.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "请输入管理员密码");
+    }
+    if !admin::verify_password(&req.password) {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "admin_password_wrong",
+            "管理员密码不对",
+        );
+    }
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let token = hex::encode(raw);
+    let now = auth::now();
+    let expires_at = now + TOKEN_TTL_SECS;
+    // Opportunistic cleanup so the table cannot grow without bound.
+    let _ = sqlx::query("DELETE FROM helper_admin_tokens WHERE expires_at <= ?")
+        .bind(now)
+        .execute(&state.db)
+        .await;
+    let inserted = sqlx::query(
+        "INSERT INTO helper_admin_tokens \
+         (id, token_hash, admin_hash_fp, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(auth::hash_hex(&token))
+    .bind(admin::password_fingerprint())
+    .bind(now)
+    .bind(expires_at)
+    .execute(&state.db)
+    .await;
+    if let Err(e) = inserted {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
+    }
+    info!("Helper admin token issued (expires in 30 days)");
+    Json(json!({
+        "token": token,
+        "expiresAt": expires_at,
+        "expiresInSecs": TOKEN_TTL_SECS,
+    }))
+    .into_response()
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let id = match require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let _ = sqlx::query("UPDATE helper_admin_tokens SET revoked_at = ? WHERE id = ?")
+        .bind(auth::now())
+        .bind(&id)
+        .execute(&state.db)
+        .await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Status summary
+// ---------------------------------------------------------------------------
+
+async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let account = match api::first_account(&state).await {
+        Ok(a) => a.map(|(row, _)| row.apple_id),
+        Err(resp) => return resp,
+    };
+
+    // Devices from the devices table, unioned with pairing-only UDIDs
+    // (lockdown uploaded, no rppairing row yet).
+    let mut pairing_types: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let pairing_rows = sqlx::query(
+        "SELECT udid, pairing_type FROM device_pairings ORDER BY udid, pairing_type",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for row in &pairing_rows {
+        let udid: String = row.get("udid");
+        let pairing_type: String = row.get("pairing_type");
+        pairing_types.entry(udid).or_default().push(pairing_type);
+    }
+    let device_rows = sqlx::query("SELECT udid, name FROM devices ORDER BY name")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    let mut devices: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for row in &device_rows {
+        let udid: String = row.get("udid");
+        let name: String = row.get("name");
+        seen.insert(udid.clone());
+        devices.push(json!({
+            "udidTail": auth::mask_tail(&udid),
+            "name": name,
+            "pairingTypes": pairing_types.get(&udid).cloned().unwrap_or_default(),
+        }));
+    }
+    let mut pairing_only: Vec<&String> =
+        pairing_types.keys().filter(|u| !seen.contains(*u)).collect();
+    pairing_only.sort();
+    for udid in pairing_only {
+        devices.push(json!({
+            "udidTail": auth::mask_tail(udid),
+            "name": format!("设备 {}", auth::mask_tail(udid)),
+            "pairingTypes": pairing_types.get(udid).cloned().unwrap_or_default(),
+        }));
+    }
+
+    let (cert_count, cert_limit, cert_error) = if account.is_some() {
+        cert_summary(&state).await
+    } else {
+        (Value::Null, Value::Null, None)
+    };
+    Json(json!({
+        "appleIdLoggedIn": account.is_some(),
+        "appleId": account,
+        "devices": devices,
+        "certCount": cert_count,
+        "certLimit": cert_limit,
+        "certError": cert_error,
+    }))
+    .into_response()
+}
+
+/// Cert count/limit via the wizard's cert-status logic. A busy portal
+/// queue or an Apple-side failure degrades to nulls + certError
+/// instead of failing the whole status (and never stalls status
+/// polling behind a signing job for the full queue wait).
+async fn cert_summary(state: &AppState) -> (Value, Value, Option<String>) {
+    // Probe only: the guard drops at the semicolon, before the query.
+    let portal_busy = auth::portal_lock().try_lock().is_err();
+    if portal_busy {
+        return (
+            Value::Null,
+            Value::Null,
+            Some(auth::PORTAL_BUSY_MESSAGE.to_string()),
+        );
+    }
+    match onboard::cert_status_value(state).await {
+        Ok(value) => (
+            value.get("certCount").cloned().unwrap_or(Value::Null),
+            value.get("certLimit").cloned().unwrap_or(Value::Null),
+            None,
+        ),
+        Err(_) => (
+            Value::Null,
+            Value::Null,
+            Some("证书状态查询失败，稍后重试".to_string()),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Onboard session for the helper-driven wizard flow
+// ---------------------------------------------------------------------------
+
+async fn onboard_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    // Same budget as wizard-page session creation.
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("session:{ip}"), 30, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "创建向导会话太频繁，稍后再试",
+        );
+    }
+    let created = match onboard::create_onboard_session(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    // The existing scoped onboard helper credential (state poll +
+    // package download), same token code-verify / pairing upload
+    // would hand out. `code` is for internal pairing-upload use; the
+    // helper does not display it.
+    let helper_token = onboard::issue_helper_token(&state, &created.id).await;
+    Json(json!({
+        "sessionId": created.id,
+        "sessionToken": created.token,
+        "code": created.code,
+        "helperToken": helper_token,
+        "expiresAt": created.expires_at,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Apple ID login (shared core with the portal account page)
+// ---------------------------------------------------------------------------
+
+fn prompt_json(prompt: &TwoFactorPrompt) -> Value {
+    json!({
+        "unknown": prompt.unknown,
+        "sms": prompt.sms,
+        "numbers": prompt.numbers.iter().map(|n| json!({
+            "id": n.id,
+            "number": n.number,
+            "lastTwoDigits": n.last_two_digits,
+        })).collect::<Vec<_>>(),
+        "selectedNumberId": prompt.selected_number_id,
+    })
+}
+
+fn step_fields(step: &LoginStep) -> (bool, bool, Value) {
+    match step {
+        LoginStep::Complete => (true, false, Value::Null),
+        LoginStep::TwoFactor { prompt } => (false, true, prompt_json(prompt)),
+        LoginStep::Pending => (false, false, Value::Null),
+    }
+}
+
+fn step_response(step: &LoginStep) -> Response {
+    let (done, needs_2fa, prompt) = step_fields(step);
+    Json(json!({
+        "done": done,
+        "needs2fa": needs_2fa,
+        "prompt": prompt,
+        "error": Value::Null,
+    }))
+    .into_response()
+}
+
+fn step_error(message: String) -> Response {
+    Json(json!({
+        "done": false,
+        "needs2fa": false,
+        "prompt": Value::Null,
+        "error": message,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppleLoginRequest {
+    apple_id: String,
+    password: String,
+}
+
+async fn apple_login_begin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("apple-login:{ip}"), 10, 600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Apple ID 登录尝试太频繁，稍后再试",
+        );
+    }
+    let req: AppleLoginRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let apple_id = req.apple_id.trim().to_string();
+    if apple_id.is_empty() || req.password.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "请填写 Apple ID 和密码",
+        );
+    }
+    // Password goes straight into the login core; never stored/logged.
+    match apple_login::begin_login(&state, apple_id, req.password).await {
+        Ok((login_key, step)) => {
+            let (done, needs_2fa, prompt) = step_fields(&step);
+            Json(json!({
+                "loginKey": login_key,
+                "needs2fa": needs_2fa,
+                "prompt": prompt,
+                "done": done,
+            }))
+            .into_response()
+        }
+        Err(message) => api_error(StatusCode::BAD_GATEWAY, "apple_login_failed", message),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppleLogin2faRequest {
+    login_key: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    number_id: Option<u32>,
+}
+
+async fn apple_login_2fa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let req: AppleLogin2faRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let action = match req.action.as_deref() {
+        Some("abort") => TwoFactorAction::Abort,
+        Some("resend") => TwoFactorAction::ResendCode,
+        Some("sendToDevices") => TwoFactorAction::SendToDevices,
+        Some("sendSms") => match req.number_id {
+            Some(id) => TwoFactorAction::SendSms(id),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "短信发送需要 numberId",
+                )
+            }
+        },
+        Some("submit") | None => match req.code.as_deref().map(str::trim) {
+            Some(code) if !code.is_empty() => TwoFactorAction::SubmitCode(code.to_string()),
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "请提供验证码，或 action:\"abort\" 取消",
+                )
+            }
+        },
+        Some(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "action 不支持")
+        }
+    };
+    let aborting = action == TwoFactorAction::Abort;
+    match apple_login::submit_two_factor(&state, req.login_key, action).await {
+        Ok(_) if aborting => step_error("已取消登录".to_string()),
+        Ok(step) => step_response(&step),
+        Err(message) => step_error(message),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppleLoginStatusQuery {
+    login_key: Option<String>,
+}
+
+async fn apple_login_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AppleLoginStatusQuery>,
+) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let Some(login_key) = q.login_key.filter(|s| !s.trim().is_empty()) else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 loginKey");
+    };
+    match apple_login::poll_login(&state, login_key).await {
+        Ok(step) => step_response(&step),
+        Err(message) => step_error(message),
+    }
+}

@@ -487,310 +487,25 @@ pub async fn begin_login(
     apple_id: String,
     password: String,
 ) -> Result<(String, LoginStep), ServerFnError> {
-    use crate::server::sideload;
-    use crate::server::state::{AppState, LoginData, PendingLogin};
-    use isideload::{
-        auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
-        dev::{developer_session::DeveloperSession, teams::TeamsApi},
-    };
+    use crate::server::{apple_login, state::AppState};
     use leptos::prelude::use_context;
-    use std::sync::Arc;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-
-    let session_key = uuid::Uuid::new_v4().to_string();
-
-    // Carries the user's chosen action to the login thread blocked in the 2FA callback.
-    let (action_tx, action_rx) = std::sync::mpsc::sync_channel::<TwoFactorAction>(1);
-    let result_cell: Arc<tokio::sync::Mutex<Option<Result<LoginData, String>>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-
-    let pending = Arc::new(PendingLogin {
-        action_sender: action_tx,
-        prompt: std::sync::Mutex::new(None),
-        result: result_cell.clone(),
-        finalized: std::sync::atomic::AtomicBool::new(false),
-    });
-
-    {
-        let mut logins = state.pending_logins.lock().await;
-        // Drop sessions that already reached a result but were never collected
-        // (the user closed the tab mid-2FA), so the map can't grow without bound.
-        logins.retain(|_, p| p.result.try_lock().map(|r| r.is_none()).unwrap_or(true));
-        logins.insert(session_key.clone(), pending.clone());
-    }
-
-    let apple_id_clone = apple_id.clone();
-    let password_clone = password.clone();
-    let state_clone = state.clone();
-    let result_clone = result_cell.clone();
-    let pending_clone = pending.clone();
-
-    // Spawn a thread with its own runtime so the sync 2FA callback doesn't block tokio threads.
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-
-        // Catch panics so the UI gets an error instead of polling forever.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(async move {
-                let anisette_url = state_clone.anisette_url.read().await.clone();
-
-                // Apple permanently rejects most newly provisioned anisette
-                // identities with GrandSlam -29004; discard the identity and
-                // retry with a fresh one (up to 10 attempts). -45061 means
-                // the identity is not provisioned for this server; reset it
-                // once and retry. Other errors fail immediately.
-                let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
-                let mut attempt: u32 = 0;
-                let mut reset_45061_done = false;
-                let mut account = loop {
-                    attempt += 1;
-                    let provider = sideload::build_anisette_provider(
-                        &state_clone.db,
-                        &apple_id_clone,
-                        &anisette_url,
-                    )
-                    .await
-                    .map_err(|e| format!("Anisette 初始化失败：{e}"))?;
-
-                    let anisette_generator =
-                        isideload::anisette::AnisetteDataGenerator::new(Arc::new(
-                            tokio::sync::RwLock::new(provider),
-                        ));
-
-                    let mut account = AppleAccount::new(
-                        &apple_id_clone,
-                        anisette_generator,
-                        false,
-                        None,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| format!("账号初始化失败：{e}"))?;
-
-                    // The callback is re-entered for every 2FA round trip (wrong code, a
-                    // resend, switching methods), so the receiver lives behind a mutex to
-                    // satisfy the `Sync` bound on the callback type.
-                    let action_rx_cb = action_rx.clone();
-                    let pending_cb = pending_clone.clone();
-                    let login_result = account
-                        .login(&password_clone, move |params: TwoFactorCallbackParams| {
-                            let action_rx = action_rx_cb.clone();
-                            let pending_clone = pending_cb.clone();
-                            async move {
-                                // Publish what Apple wants so the UI can render the right options.
-                                *pending_clone.prompt.lock().unwrap() =
-                                    Some(TwoFactorPrompt::from(params));
-
-                                // Block until the web UI answers (5-minute timeout). This runs on
-                                // the dedicated login thread's runtime, so blocking here is fine.
-                                let action = action_rx.lock().ok().and_then(|rx| {
-                                    rx.recv_timeout(std::time::Duration::from_secs(300)).ok()
-                                });
-
-                                Ok(match action {
-                                    Some(TwoFactorAction::SubmitCode(code)) => {
-                                        TwoFactorCallbackResponse::SubmitCode(code)
-                                    }
-                                    Some(TwoFactorAction::SendSms(id)) => {
-                                        TwoFactorCallbackResponse::SendSms(id)
-                                    }
-                                    Some(TwoFactorAction::SendToDevices) => {
-                                        TwoFactorCallbackResponse::SendToDevices
-                                    }
-                                    Some(TwoFactorAction::ResendCode) => {
-                                        TwoFactorCallbackResponse::ResendCode
-                                    }
-                                    // Explicit cancel, or the user walked away.
-                                    Some(TwoFactorAction::Abort) | None => {
-                                        TwoFactorCallbackResponse::Abort
-                                    }
-                                })
-                            }
-                        })
-                        .await;
-
-                    match login_result {
-                        Ok(()) => break account,
-                        Err(e) => {
-                            let msg = format!("{e}");
-                            let is_29004 = msg.contains("-29004");
-                            let is_45061 = msg.contains("-45061");
-                            let retry = (is_29004 && attempt < 10)
-                                || (is_45061 && !reset_45061_done);
-                            if !retry {
-                                return Err(format!(
-                                    "登录失败（已尝试 {attempt} 次）：{msg}"
-                                ));
-                            }
-                            if is_45061 {
-                                reset_45061_done = true;
-                            }
-                            tracing::warn!(
-                                "Login attempt {attempt} failed ({msg}); resetting anisette identity and retrying"
-                            );
-                            *pending_clone.prompt.lock().unwrap() = None;
-                            sideload::reset_anisette_identity(
-                                &state_clone.db,
-                                &apple_id_clone,
-                            )
-                            .await
-                            .map_err(|e| format!("Anisette 身份重置失败：{e}"))?;
-                        }
-                    }
-                };
-
-                // Serialize session.
-                let spd = account
-                    .spd
-                    .clone()
-                    .ok_or_else(|| "登录后无会话".to_string())?;
-                let mut spd_bytes = Vec::new();
-                plist::to_writer_xml(&mut spd_bytes, &spd)
-                    .map_err(|e| format!("序列化会话失败：{e}"))?;
-
-                let xcode_token =
-                    sideload::cache_xcode_token_from_account(&state_clone.db, &mut account)
-                        .await
-                        .map_err(|e| format!("缓存 xcode 令牌失败：{e}"))?;
-                let adsid =
-                    sideload::adsid_from_spd(&spd).map_err(|e| format!("读取 adsid 失败：{e}"))?;
-
-                // Build developer session directly from the freshly-minted token.
-                let mut dev_session = DeveloperSession::new(
-                    xcode_token,
-                    adsid,
-                    account.grandslam_client.clone(),
-                    account.anisette_generator.clone(),
-                );
-
-                let teams = dev_session
-                    .list_teams()
-                    .await
-                    .map_err(|e| format!("获取团队失败：{e}"))?;
-                let first_team = teams.into_iter().next();
-
-                Ok(LoginData {
-                    apple_id: apple_id_clone,
-                    session_plist: spd_bytes,
-                    team_id: first_team.as_ref().map(|t| t.team_id.clone()),
-                    team_name: first_team.as_ref().and_then(|t| t.name.clone()),
-                })
-            })
-        }));
-        let outcome: Result<LoginData, String> = outcome.unwrap_or_else(|panic| {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "未知崩溃".to_string());
-            Err(format!("登录崩溃：{msg}"))
-        });
-
-        // Write result back. The session stays in the pending map until a caller
-        // observes this result, otherwise a successful login could be dropped.
-        rt.block_on(async {
-            *result_clone.lock().await = Some(outcome);
-        });
-    });
-
-    // Wait to see if it resolves without 2FA, or asks for a code.
-    let step = await_login_step(&state, &session_key, &pending).await?;
-    Ok((session_key, step))
-}
-
-/// Polls a login for its next step, returning [`LoginStep::Pending`] if it is
-/// still working after `WAIT`. Finalizes (and cleans up) a login that finished.
-#[cfg(feature = "ssr")]
-async fn await_login_step(
-    state: &crate::server::state::AppState,
-    session_key: &str,
-    pending: &std::sync::Arc<crate::server::state::PendingLogin>,
-) -> Result<LoginStep, ServerFnError> {
-    use std::sync::atomic::Ordering;
-
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-    const TICK: std::time::Duration = std::time::Duration::from_millis(150);
-
-    let deadline = std::time::Instant::now() + WAIT;
-
-    loop {
-        let outcome = pending.result.lock().await.clone();
-        if let Some(outcome) = outcome {
-            state.pending_logins.lock().await.remove(session_key);
-            let data = outcome.map_err(ServerFnError::new)?;
-            // Guard against two in-flight pollers both inserting the account.
-            if !pending.finalized.swap(true, Ordering::SeqCst) {
-                finalize_login(state, &data).await?;
-            }
-            return Ok(LoginStep::Complete);
-        }
-
-        let prompt = pending.prompt.lock().unwrap().clone();
-        if let Some(prompt) = prompt {
-            return Ok(LoginStep::TwoFactor { prompt });
-        }
-
-        if std::time::Instant::now() >= deadline {
-            return Ok(LoginStep::Pending);
-        }
-        tokio::time::sleep(TICK).await;
-    }
-}
-
-#[cfg(feature = "ssr")]
-fn lookup_login(
-    logins: &std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::server::state::PendingLogin>,
-    >,
-    session_key: &str,
-) -> Result<std::sync::Arc<crate::server::state::PendingLogin>, ServerFnError> {
-    logins
-        .get(session_key)
-        .cloned()
-        .ok_or_else(|| ServerFnError::new("会话未找到或已过期"))
-}
-
-#[cfg(feature = "ssr")]
-async fn finalize_login(
-    state: &crate::server::state::AppState,
-    data: &crate::server::state::LoginData,
-) -> Result<(), ServerFnError> {
-    use crate::server::db;
-
-    let encrypted = state.crypto.encrypt(&data.session_plist);
-    let id = uuid::Uuid::new_v4().to_string();
-
-    db::insert_account(
-        &state.db,
-        &id,
-        &data.apple_id,
-        &encrypted,
-        data.team_id.as_deref(),
-        data.team_name.as_deref(),
-    )
-    .await
-    .map_err(|e| ServerFnError::new(e.to_string()))
+    apple_login::begin_login(&state, apple_id, password)
+        .await
+        .map_err(ServerFnError::new)
 }
 
 /// Check on a login that reported [`LoginStep::Pending`].
 #[server]
 pub async fn poll_login(session_key: String) -> Result<LoginStep, ServerFnError> {
-    use crate::server::state::AppState;
+    use crate::server::{apple_login, state::AppState};
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-
-    let pending = {
-        let logins = state.pending_logins.lock().await;
-        lookup_login(&logins, &session_key)?
-    };
-
-    await_login_step(&state, &session_key, &pending).await
+    apple_login::poll_login(&state, session_key)
+        .await
+        .map_err(ServerFnError::new)
 }
 
 /// Answer the outstanding [`TwoFactorPrompt`] and wait for whatever comes next.
@@ -799,37 +514,13 @@ pub async fn submit_two_factor(
     session_key: String,
     action: TwoFactorAction,
 ) -> Result<LoginStep, ServerFnError> {
-    use crate::server::state::AppState;
+    use crate::server::{apple_login, state::AppState};
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-
-    let pending = {
-        let logins = state.pending_logins.lock().await;
-        lookup_login(&logins, &session_key)?
-    };
-
-    // Taking the prompt both clears it and proves a callback is actually waiting,
-    // so a double submit can't leave a stale action buffered for the next round.
-    let waiting = pending.prompt.lock().unwrap().take().is_some();
-    if !waiting {
-        return Err(ServerFnError::new("无待处理的双重认证请求"));
-    }
-
-    let aborting = action == TwoFactorAction::Abort;
-
-    pending
-        .action_sender
-        .send(action)
-        .map_err(|_| ServerFnError::new("登录会话已关闭"))?;
-
-    // Nothing more to wait for: the login thread will unwind on its own.
-    if aborting {
-        state.pending_logins.lock().await.remove(&session_key);
-        return Ok(LoginStep::Pending);
-    }
-
-    await_login_step(&state, &session_key, &pending).await
+    apple_login::submit_two_factor(&state, session_key, action)
+        .await
+        .map_err(ServerFnError::new)
 }
 
 #[server]
