@@ -241,6 +241,11 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
                 let _ = db::update_job_progress(&state.db, &job_id, 100, "refreshing").await;
                 return Ok(app.bundle_id);
             }
+            Err(e) if e.to_string().contains("portal_busy") => {
+                // Queue was busy; a full install would just queue
+                // again. Fail this run, the next schedule retries.
+                return Err(e);
+            }
             Err(e) => {
                 warn!("Job {job_id}: profile refresh failed, falling back to full install: {e}");
             }

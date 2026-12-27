@@ -90,7 +90,9 @@ fn not_logged_in() -> Response {
 /// Map a portal / sideload error message onto the agreed error codes.
 fn map_portal_error(message: &str) -> (StatusCode, &'static str) {
     let m = message.to_lowercase();
-    if m.contains("rate") && (m.contains("limit") || m.contains("429"))
+    if m.contains("portal_busy") {
+        (StatusCode::SERVICE_UNAVAILABLE, "portal_busy")
+    } else if m.contains("rate") && (m.contains("limit") || m.contains("429"))
         || m.contains("too many requests")
     {
         (StatusCode::TOO_MANY_REQUESTS, "portal_rate_limited")
@@ -465,7 +467,10 @@ async fn refresh_profiles(
         return Json(json!({ "profiles": profiles })).into_response();
     }
 
-    let _portal_guard = auth::portal_lock().lock().await;
+    let _portal_guard = match auth::acquire_portal_lock().await {
+        Ok(guard) => guard,
+        Err(_) => return auth::portal_busy_response(),
+    };
     let mut session = match dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -742,13 +747,24 @@ async fn sign(
     // When the team is already at its limit and this server has no
     // certificate of its own to reuse, say so now (400) instead of
     // failing the async job later.
-    if !confirm_cert_risk && cert_full_without_own_cert(&state).await {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "cert_risk_not_confirmed",
-            "证书已满，签名需要吊销一张旧证书；确认后带 confirmCertRisk=true 重新提交",
-        );
+    if !confirm_cert_risk {
+        match cert_full_without_own_cert(&state).await {
+            Ok(true) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "cert_risk_not_confirmed",
+                    "证书已满，签名需要吊销一张旧证书；确认后带 confirmCertRisk=true 重新提交",
+                );
+            }
+            Ok(false) => {}
+            // Queue wait timed out: 503 now, do not queue a second
+            // time inside the sign job.
+            Err(resp) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return resp;
+            }
+        }
     }
 
     {
@@ -814,25 +830,29 @@ pub(crate) const FREE_TEAM_CERT_LIMIT: usize = 2;
 /// True when a free team is at its certificate limit (2) and this
 /// server holds no certificate of its own (machine name "jas") to
 /// reuse, so signing would have to revoke someone else's. Any doubt
-/// (paid team, portal error) returns false: the signing itself still
-/// refuses to revoke without confirmation, this is only the early 400.
-async fn cert_full_without_own_cert(state: &AppState) -> bool {
-    let _portal_guard = auth::portal_lock().lock().await;
+/// (paid team, portal error) returns Ok(false): the signing itself
+/// still refuses to revoke without confirmation, this is only the
+/// early 400. A queue-wait timeout is Err(503) so the caller answers
+/// immediately instead of queueing again in the sign job.
+async fn cert_full_without_own_cert(state: &AppState) -> Result<bool, Response> {
+    let _portal_guard = auth::acquire_portal_lock()
+        .await
+        .map_err(|_| auth::portal_busy_response())?;
     let Ok(Some((row, encrypted_spd))) = first_account(state).await else {
-        return false;
+        return Ok(false);
     };
     let Ok(mut session) = dev_session(state, &row, &encrypted_spd).await else {
-        return false;
+        return Ok(false);
     };
     let Ok(team) = fetch_team(&mut session, &row).await else {
-        return false;
+        return Ok(false);
     };
     if let Some(team_type) = team.r#type.as_deref() {
         if !team_type.to_lowercase().contains("free") {
-            return false;
+            return Ok(false);
         }
     }
-    match session.list_ios_certs(&team).await {
+    Ok(match session.list_ios_certs(&team).await {
         Ok(certs) => {
             certs.len() >= FREE_TEAM_CERT_LIMIT
                 && !certs
@@ -840,7 +860,7 @@ async fn cert_full_without_own_cert(state: &AppState) -> bool {
                     .any(|c| c.machine_name.as_deref() == Some("jas"))
         }
         Err(_) => false,
-    }
+    })
 }
 
 const SIGN_CACHE_TTL_SECS: i64 = 24 * 3600;
@@ -922,8 +942,11 @@ pub(crate) async fn sign_ipa(
         }
     }
 
-    // One portal operation at a time (signing included).
-    let _portal_guard = auth::portal_lock().lock().await;
+    // One portal operation at a time (signing included). Queue wait
+    // is capped (portal_busy, retry later); signing itself is not.
+    let _portal_guard = auth::acquire_portal_lock()
+        .await
+        .map_err(|e| e.to_string())?;
     if use_cache {
         if let Some(key) = &cache_key {
             if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {

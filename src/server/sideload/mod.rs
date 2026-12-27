@@ -35,7 +35,7 @@ use isideload::{
 use std::io::Write;
 
 use crate::server::{
-    auth::{mask_tail, portal_lock},
+    auth::{acquire_portal_lock, mask_tail},
     crypto::Crypto,
     db::storage::DbStorage,
 };
@@ -608,8 +608,9 @@ pub async fn install_ipa(
     confirm_cert_risk: bool,
     progress_cb: impl Fn(u64, &'static str) + Send + 'static,
 ) -> anyhow::Result<String> {
-    // One portal operation at a time (signing included).
-    let _portal_guard = portal_lock().lock().await;
+    // One portal operation at a time (signing included). Queue wait
+    // is capped (portal_busy, retry later); the install itself is not.
+    let _portal_guard = acquire_portal_lock().await?;
     let db_storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
@@ -769,7 +770,7 @@ pub async fn refresh_provisioning_profile(
     bundle_id: &str,
     anisette_url: &str,
 ) -> anyhow::Result<()> {
-    let _portal_guard = portal_lock().lock().await;
+    let _portal_guard = acquire_portal_lock().await?;
     let mut dev_session = get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
 
     let teams = dev_session

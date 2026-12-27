@@ -141,6 +141,48 @@ pub fn portal_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// How long a portal operation may wait in the serial queue before it
+/// gives up with 503 `portal_busy` instead of hanging (e.g. past the
+/// ~27s Shortcut window). This bounds queueing only: once the lock is
+/// acquired, the operation itself has no time limit here, however
+/// long Apple takes to answer.
+pub const PORTAL_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub const PORTAL_BUSY_CODE: &str = "portal_busy";
+pub const PORTAL_BUSY_MESSAGE: &str =
+    "服务器正忙：其他签名/刷新任务排队中，请稍后重试";
+
+/// Queue wait exceeded `PORTAL_QUEUE_WAIT`; the operation never
+/// started, so retrying later is always safe.
+#[derive(Debug)]
+pub struct PortalBusy;
+
+impl std::fmt::Display for PortalBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{PORTAL_BUSY_CODE}: {PORTAL_BUSY_MESSAGE}")
+    }
+}
+
+impl std::error::Error for PortalBusy {}
+
+/// Acquire the portal serial queue, waiting at most
+/// `PORTAL_QUEUE_WAIT`. Holding the returned guard is unbounded.
+pub async fn acquire_portal_lock(
+) -> Result<tokio::sync::MutexGuard<'static, ()>, PortalBusy> {
+    tokio::time::timeout(PORTAL_QUEUE_WAIT, portal_lock().lock())
+        .await
+        .map_err(|_| PortalBusy)
+}
+
+/// 503 response for a queue-wait timeout.
+pub fn portal_busy_response() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        PORTAL_BUSY_CODE,
+        PORTAL_BUSY_MESSAGE,
+    )
+}
+
 pub fn token_required(headers: &HeaderMap) -> bool {
     matches!(
         std::env::var("JAS_REQUIRE_DEVICE_TOKEN").ok().as_deref(),

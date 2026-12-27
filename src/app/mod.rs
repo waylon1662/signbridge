@@ -773,7 +773,11 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    let _portal_guard = crate::server::auth::portal_lock().lock().await;
+    let _portal_guard = crate::server::auth::acquire_portal_lock()
+        .await
+        .map_err(|_| {
+            ServerFnError::new(crate::server::auth::PORTAL_BUSY_MESSAGE)
+        })?;
 
     let row = db::list_accounts(&state.db)
         .await
@@ -1319,7 +1323,11 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    let _portal_guard = crate::server::auth::portal_lock().lock().await;
+    let _portal_guard = crate::server::auth::acquire_portal_lock()
+        .await
+        .map_err(|_| {
+            ServerFnError::new(crate::server::auth::PORTAL_BUSY_MESSAGE)
+        })?;
 
     let row = db::list_accounts(&state.db)
         .await

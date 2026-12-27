@@ -1004,7 +1004,10 @@ async fn register_team(
         Err(resp) => return resp,
     };
     let (row, encrypted_spd) = account;
-    let _portal_guard = auth::portal_lock().lock().await;
+    let _portal_guard = match auth::acquire_portal_lock().await {
+        Ok(guard) => guard,
+        Err(_) => return auth::portal_busy_response(),
+    };
     let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -1091,7 +1094,10 @@ async fn cert_status(
         Err(resp) => return resp,
     };
     let (row, encrypted_spd) = account;
-    let _portal_guard = auth::portal_lock().lock().await;
+    let _portal_guard = match auth::acquire_portal_lock().await {
+        Ok(guard) => guard,
+        Err(_) => return auth::portal_busy_response(),
+    };
     let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
