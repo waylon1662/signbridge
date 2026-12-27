@@ -1,0 +1,467 @@
+//! Built-in single-password portal login (SR-style, hardened).
+//!
+//! - First start with no password file: generate a long random
+//!   password, store only its salted iterated hash in the data
+//!   volume, and print the plaintext to the log exactly once with a
+//!   "save it now" prompt. There is no default/weak password.
+//! - Change it at `/admin/password` (current password required);
+//!   only the new hash is stored, never plaintext. Changing it
+//!   invalidates existing login cookies.
+//! - Forgot it: delete the password file
+//!   (`admin-password.hash` next to the database, override with
+//!   `SIGNBRIDGE_ADMIN_PASSWORD_FILE`) and restart — a fresh one is
+//!   generated and printed once; all other data is untouched.
+//!
+//! The management channel (localhost / Tailscale Serve) and a
+//! reverse-proxy login (Authelia Remote-* headers) still count as
+//! logged in, matching `auth::portal_logged_in`; the built-in
+//! password protects public access when no proxy login is set up.
+//! Client API and helper/install bypass paths keep their own
+//! scoped credentials and are not gated here.
+
+use std::{
+    path::PathBuf,
+    sync::OnceLock,
+};
+
+use axum::{
+    extract::{Form, Query, Request},
+    http::{header, HeaderMap, StatusCode},
+    middleware::Next,
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Router,
+};
+use base64::prelude::*;
+use rand::RngCore;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use crate::server::{auth, config::Config};
+
+const COOKIE_NAME: &str = "sb_admin";
+const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+const HASH_ITERATIONS: u32 = 210_000;
+const MIN_NEW_PASSWORD_LEN: usize = 12;
+
+/// Call once at startup, after logging is up: resolve the password
+/// file inside the data volume and generate + print the first
+/// password if there is none yet.
+pub fn init(config: &Config) {
+    let path = std::env::var("SIGNBRIDGE_ADMIN_PASSWORD_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let db = PathBuf::from(&config.storage.database_path);
+            match db.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.join("admin-password.hash"),
+                _ => PathBuf::from("admin-password.hash"),
+            }
+        });
+    // OnceLock set is first-writer-wins; init runs once at startup.
+    let _ = ADMIN_FILE.set(path);
+    let _ = ADMIN_SECRET.set(hex::encode(config.secret_key_bytes()));
+    ensure_password();
+}
+
+static ADMIN_FILE: OnceLock<PathBuf> = OnceLock::new();
+static ADMIN_SECRET: OnceLock<String> = OnceLock::new();
+
+fn file_path() -> PathBuf {
+    ADMIN_FILE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("admin-password.hash"))
+}
+
+fn secret() -> String {
+    ADMIN_SECRET.get().cloned().unwrap_or_default()
+}
+
+fn hash_password(password: &str, salt_hex: &str, iterations: u32) -> String {
+    let mut state = Sha256::digest(format!("{salt_hex}:{password}").as_bytes()).to_vec();
+    for _ in 1..iterations {
+        let mut h = Sha256::new();
+        h.update(&state);
+        h.update(salt_hex.as_bytes());
+        state = h.finalize().to_vec();
+    }
+    hex::encode(state)
+}
+
+fn make_hash_line(password: &str) -> String {
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let salt_hex = hex::encode(salt);
+    format!(
+        "v1${HASH_ITERATIONS}${salt_hex}${}",
+        hash_password(password, &salt_hex, HASH_ITERATIONS)
+    )
+}
+
+fn read_hash_line() -> Option<String> {
+    let line = std::fs::read_to_string(file_path()).ok()?;
+    let line = line.trim().to_string();
+    let parts: Vec<&str> = line.split('$').collect();
+    if parts.len() == 4 && parts[0] == "v1" && parts[1].parse::<u32>().is_ok() {
+        Some(line)
+    } else {
+        None
+    }
+}
+
+fn write_hash_line(line: &str) -> std::io::Result<()> {
+    let path = file_path();
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let tmp = path.with_extension("hash.tmp");
+    std::fs::write(&tmp, format!("{line}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)
+}
+
+fn generate_password() -> String {
+    let mut raw = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let hex = hex::encode(raw);
+    hex.as_bytes()
+        .chunks(6)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn ensure_password() {
+    if read_hash_line().is_some() {
+        return;
+    }
+    if file_path().exists() {
+        warn!(
+            "Admin password file {:?} is unreadable/invalid; generating a fresh password",
+            file_path()
+        );
+    }
+    let password = generate_password();
+    match write_hash_line(&make_hash_line(&password)) {
+        Ok(()) => {
+            // Printed exactly once, SR-style. Only the hash is stored.
+            info!("============================================================");
+            info!("SignBridge 门户管理员密码（首次生成，只显示这一次，请立刻保存）:");
+            info!("  {password}");
+            info!("Portal admin password (generated once, save it now): {password}");
+            info!("改密: 登录后打开 /admin/password");
+            info!(
+                "忘记密码: 删除 {:?} 后重启，会重新生成，数据不动",
+                file_path()
+            );
+            info!("============================================================");
+        }
+        Err(e) => {
+            // Never fall back to a default password: without a stored
+            // hash nobody can log in with the built-in password.
+            warn!("Could not write admin password file {:?}: {e}", file_path());
+        }
+    }
+}
+
+pub fn verify_password(password: &str) -> bool {
+    let Some(line) = read_hash_line() else {
+        return false;
+    };
+    let parts: Vec<&str> = line.split('$').collect();
+    let iterations: u32 = parts[1].parse().unwrap_or(HASH_ITERATIONS);
+    let candidate = hash_password(password.trim(), parts[2], iterations);
+    constant_time_eq(candidate.as_bytes(), parts[3].as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn session_mac(expiry: i64) -> String {
+    let hash_line = read_hash_line().unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(secret().as_bytes());
+    h.update(expiry.to_string().as_bytes());
+    h.update(hash_line.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn make_cookie() -> String {
+    let expiry = auth::now() + SESSION_TTL_SECS;
+    format!(
+        "{COOKIE_NAME}={expiry}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}",
+        session_mac(expiry)
+    )
+}
+
+fn cookie_valid(headers: &HeaderMap) -> bool {
+    let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix(&format!("{COOKIE_NAME}=")) {
+            if let Some((expiry, mac)) = value.split_once('.') {
+                if let Ok(expiry) = expiry.parse::<i64>() {
+                    if expiry > auth::now()
+                        && constant_time_eq(mac.as_bytes(), session_mac(expiry).as_bytes())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn basic_or_header_valid(headers: &HeaderMap) -> bool {
+    if let Some(pw) = headers
+        .get("x-admin-password")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return verify_password(pw);
+    }
+    if let Some(authz) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(b64) = authz.strip_prefix("Basic ") {
+            if let Ok(decoded) = BASE64_STANDARD.decode(b64.trim()) {
+                if let Ok(text) = String::from_utf8(decoded) {
+                    // Single password: username is ignored.
+                    if let Some((_, pw)) = text.split_once(':') {
+                        return verify_password(pw);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Built-in-password login via cookie, Basic auth, or header.
+pub fn admin_logged_in(headers: &HeaderMap) -> bool {
+    cookie_valid(headers) || basic_or_header_valid(headers)
+}
+
+fn is_exempt(path: &str) -> bool {
+    matches!(
+        path,
+        "/login" | "/logout" | "/favicon.svg" | "/favicon.ico"
+    ) || path == "/status"
+        || path == "/refresh-profiles"
+        || path == "/sign"
+        || path.starts_with("/sign/")
+        || path.starts_with("/device/")
+        || path == "/onboard/api/code-verify"
+        || path == "/onboard/api/pairing"
+        || path.starts_with("/onboard/api/helper/")
+        || path.starts_with("/onboard/install/")
+}
+
+/// Gate portal pages, the wizard, and Leptos server functions.
+/// Exempt paths keep their own scoped credentials.
+pub async fn gate(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if is_exempt(&path) || auth::portal_logged_in(req.headers()) {
+        return next.run(req).await;
+    }
+    if path.starts_with("/onboard/api/") || path.starts_with("/api/") {
+        return auth::api_error(
+            StatusCode::UNAUTHORIZED,
+            "portal_login_required",
+            "请先登录门户再继续这一步",
+        );
+    }
+    let next_path = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    Redirect::to(&format!("/login?next={}", url_encode(&next_path))).into_response()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn safe_next(next: Option<String>) -> String {
+    match next {
+        Some(n) if n.starts_with('/') && !n.starts_with("//") => n,
+        _ => "/".to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    next: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    password: String,
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChangeForm {
+    current: String,
+    new_password: String,
+    confirm: String,
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title}</title><link rel=\"icon\" href=\"/favicon.svg\">\
+         <style>body{{font-family:system-ui,sans-serif;max-width:360px;margin:12vh auto;padding:0 16px}}\
+         input{{width:100%;box-sizing:border-box;padding:10px;margin:6px 0 14px}}\
+         button{{width:100%;padding:11px;cursor:pointer}}.err{{color:#c0392b}}.ok{{color:#1e8449}}\
+         .muted{{color:#888;font-size:13px}}</style></head><body>{body}</body></html>"
+    ))
+}
+
+async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response {
+    if auth::portal_logged_in(&headers) {
+        return Redirect::to(&safe_next(q.next)).into_response();
+    }
+    let error = if q.error.is_some() {
+        "<p class=\"err\">密码不对 / Wrong password</p>"
+    } else {
+        ""
+    };
+    let next = safe_next(q.next).replace('"', "%22").replace('<', "%3C");
+    page(
+        "SignBridge-签名门户",
+        &format!(
+            "<h2>SignBridge-签名门户</h2><p class=\"muted\">SignBridge - Signing Portal</p>{error}\
+             <form method=\"post\" action=\"/login\">\
+             <input type=\"hidden\" name=\"next\" value=\"{next}\">\
+             <label>管理员密码 / Admin password\
+             <input type=\"password\" name=\"password\" autocomplete=\"current-password\" autofocus required></label>\
+             <button type=\"submit\">登录 / Log in</button></form>\
+             <p class=\"muted\">首次密码在容器日志里，只显示一次。忘记了删数据卷里的 \
+             admin-password.hash 后重启重新生成。</p>"
+        ),
+    )
+    .into_response()
+}
+
+async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("admin-login:{ip}"), 10, 600) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            page("SignBridge-签名门户", "<p class=\"err\">尝试太多次，请稍后再试 / Too many attempts</p>"),
+        )
+            .into_response();
+    }
+    if !verify_password(&form.password) {
+        return Redirect::to("/login?error=1").into_response();
+    }
+    let mut resp = Redirect::to(&safe_next(form.next)).into_response();
+    if let Ok(value) = make_cookie().parse() {
+        resp.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    resp
+}
+
+async fn logout() -> Response {
+    let mut resp = Redirect::to("/login").into_response();
+    if let Ok(value) = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0").parse()
+    {
+        resp.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    resp
+}
+
+async fn change_page(Query(q): Query<LoginQuery>) -> Response {
+    let done = if q.error.as_deref() == Some("done") {
+        "<p class=\"ok\">密码已修改 / Password changed</p>"
+    } else if q.error.is_some() {
+        "<p class=\"err\">改密失败：当前密码不对、新密码太短（至少 12 位）或两次不一致</p>"
+    } else {
+        ""
+    };
+    page(
+        "SignBridge-修改管理员密码",
+        &format!(
+            "<h2>修改管理员密码</h2><p class=\"muted\">Change admin password</p>{done}\
+             <form method=\"post\" action=\"/admin/password\">\
+             <label>当前密码 / Current password\
+             <input type=\"password\" name=\"current\" autocomplete=\"current-password\" required></label>\
+             <label>新密码（至少 12 位）/ New password\
+             <input type=\"password\" name=\"new_password\" autocomplete=\"new-password\" required></label>\
+             <label>再输一次 / Confirm\
+             <input type=\"password\" name=\"confirm\" autocomplete=\"new-password\" required></label>\
+             <button type=\"submit\">修改 / Change</button></form>\
+             <p class=\"muted\">只存哈希不存明文；改完旧登录失效。忘记密码删数据卷里的 \
+             admin-password.hash 后重启重新生成，数据不动。</p>"
+        ),
+    )
+    .into_response()
+}
+
+async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Response {
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("admin-change:{ip}"), 10, 600) {
+        return Redirect::to("/admin/password?error=1").into_response();
+    }
+    let new = form.new_password.trim();
+    if !verify_password(&form.current)
+        || new.chars().count() < MIN_NEW_PASSWORD_LEN
+        || new != form.confirm.trim()
+        || new == form.current.trim()
+    {
+        return Redirect::to("/admin/password?error=1").into_response();
+    }
+    match write_hash_line(&make_hash_line(new)) {
+        Ok(()) => {
+            info!("Portal admin password changed");
+            let mut resp = Redirect::to("/admin/password?error=done").into_response();
+            if let Ok(value) = make_cookie().parse() {
+                resp.headers_mut().insert(header::SET_COOKIE, value);
+            }
+            resp
+        }
+        Err(e) => {
+            warn!("Could not write admin password file: {e}");
+            Redirect::to("/admin/password?error=1").into_response()
+        }
+    }
+}
+
+pub fn router() -> Router {
+    Router::new()
+        .route("/login", get(login_page).post(login_submit))
+        .route("/logout", post(logout))
+        .route("/admin/password", get(change_page).post(change_submit))
+}

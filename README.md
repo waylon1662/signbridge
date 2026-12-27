@@ -36,6 +36,11 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   才允许，p12 导出已禁用。门户操作串行执行。profile 缓存只防重复请求
   （3 分钟），刷新必须向 Apple 取新 profile 续期；签名结果按包哈希缓存，
   自续签不走缓存，吊销证书后清缓存。免费 team 最多 2 张证书。
+- 门户单密码（照 SideRelay 做法补短板）：容器首次启动自动生成长随机管理员
+  密码，只存加盐哈希到数据卷 `admin-password.hash`，日志只打印一次请立刻保存，
+  无默认弱口令；`/login` 登录、`/admin/password` 改密（只存哈希，改完旧登录
+  失效）；忘记密码删数据卷里 `admin-password.hash` 后重启重新生成，数据不动。
+  反代登录（Authelia）与管理通道（本机/Tailscale）仍可直接进。
 - BridgeHelper-桥助手凭证：输配对码核对后服务端发一个只查签名状态、下载已签包的
   凭证（`X-Helper-Token`，只存哈希、随会话过期），不能注册、发令牌或触发
   签名；安装链接用只能下载的 token，不是向导会话令牌。反代免登录路径
@@ -48,7 +53,7 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
 
 - 真实注册 team/签名/装机未实测，等机主在场试运行。
 - 公网令牌鉴权与直连全链未联调实测；识别正例（正确设备+正确配对）待试运行验证。
-- 向导登录保护靠会话令牌与反代鉴权，链接即凭证，不要泄露。
+- 向导登录保护靠门户单密码/反代鉴权与会话令牌，链接即凭证，不要泄露。
 
 下方为上游 JAS 原 README，保留不改。
 
@@ -103,6 +108,15 @@ in the wizard → install. Everyone self-hosts; do not share someone else's serv
   renew; signing results are cached by package hash, self-resign bypasses
   that cache, and any certificate revocation clears the caches. Free teams
   hold at most 2 certificates.
+- Built-in single-password portal login (SideRelay-style, hardened): on
+  first start the container generates a long random admin password, stores
+  only its salted hash in the data volume (`admin-password.hash`), and
+  prints it to the log exactly once — save it immediately; there is no
+  default weak password. Log in at `/login`, change it at
+  `/admin/password` (hash only, old logins invalidated). Forgot it:
+  delete `admin-password.hash` from the data volume and restart to
+  regenerate; other data is untouched. Reverse-proxy login (Authelia)
+  and the management channel (localhost/Tailscale) still pass directly.
 - Helper credential: after pairing-code verification the server issues a
   token (`X-Helper-Token`, hash-only, expires with the session) that may
   only poll sign state and download the signed package — it cannot register,
@@ -119,8 +133,8 @@ in the wizard → install. Everyone self-hosts; do not share someone else's serv
 - Real team registration/signing/install not yet tested; waiting for an attended trial.
 - Public token auth and the full direct-transport chain not yet integration-tested;
   the positive pairing-identification case awaits the trial.
-- Wizard access relies on the session token and reverse-proxy auth;
-  the link itself is a credential — do not leak it.
+- Wizard access relies on the portal password / reverse-proxy auth and
+  the session token; the link itself is a credential — do not leak it.
 
 The original upstream JAS README follows below, unchanged.
 

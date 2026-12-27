@@ -103,6 +103,11 @@ pub fn portal_logged_in(headers: &HeaderMap) -> bool {
     if !is_public_request(headers) {
         return true;
     }
+    // Built-in single-password login (cookie / Basic / header), for
+    // public access without a reverse-proxy login layer.
+    if crate::server::admin::admin_logged_in(headers) {
+        return true;
+    }
     [
         "remote-user",
         "remote-email",

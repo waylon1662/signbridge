@@ -8,6 +8,10 @@ services:
       JAS_SECRET_KEY: ${JAS_SECRET_KEY:?generate one with `openssl rand -hex 32`}
       JAS_REQUIRE_DEVICE_TOKEN: "1"
     volumes:
+      # First start generates the portal admin password, prints it to
+      # the container log exactly once (save it), and stores only its
+      # hash as data/admin-password.hash. Forgot it: delete that file
+      # and restart to regenerate; other data is untouched.
       # JAS only ever writes inside its own data directory.
       - ./data:/var/lib/jas
     restart: unless-stopped

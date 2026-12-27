@@ -38,6 +38,11 @@ async fn main() {
 
     info!("JAS starting");
 
+    // Built-in portal admin password: first start generates a long
+    // random one, stores only its hash in the data volume, and
+    // prints it to the log exactly once.
+    jas::server::admin::init(&config);
+
     // Create DB pool and run migrations.
     let pool = create_pool(&config).await.expect("Database init failed");
     info!("Database ready at {}", config.storage.database_path);
@@ -99,7 +104,8 @@ async fn main() {
         // SideBridge REST API (/status, /refresh-profiles, /sign) shares the
         // listener with the portal; clients reach it via Tailscale Serve.
         let api_router = jas::server::api::router(app_state.clone())
-            .merge(jas::server::onboard::router(app_state.clone()));
+            .merge(jas::server::onboard::router(app_state.clone()))
+            .merge(jas::server::admin::router());
         let leptos_router = Router::new()
             .leptos_routes_with_context(
                 &leptos_options,
@@ -114,7 +120,9 @@ async fn main() {
             )
             .fallback(leptos_axum::file_and_error_handler(jas::app::shell))
             .with_state(leptos_options);
-        let app = api_router.merge(leptos_router);
+        let app = api_router
+            .merge(leptos_router)
+            .layer(axum::middleware::from_fn(jas::server::admin::gate));
 
         info!("Listening on http://{addr}");
         let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
