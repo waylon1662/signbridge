@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- SignBridge 图标：桥拱 + 签名勾 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#312e81"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <!-- 桥面 -->
+  <path d="M8 44 H56" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <!-- 桥拱 -->
+  <path d="M14 44 C14 28 24 18 32 18 C40 18 50 28 50 44" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <!-- 吊索 -->
+  <path d="M22 44 V30 M32 44 V22 M42 44 V30" stroke="#c7d2fe" stroke-width="3" stroke-linecap="round"/>
+  <!-- 签名勾 -->
+  <path d="M20 52 L28 58 L46 46" fill="none" stroke="#fbbf24" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
