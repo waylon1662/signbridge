@@ -1,3 +1,21 @@
+# JAS（SideBridge 服务器端）
+
+服务器端签名服务。SideBridge 是一套三件套，本仓库是服务器端：
+
+| 组件 | 仓库 | 作用 |
+| --- | --- | --- |
+| 手机端 SideBridge | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge)（develop 分支） | iOS/iPadOS App，JAS 模式下刷新/安装走本服务器签名 |
+| 服务器端 JAS 签名 | 本仓库（waylon1662/jas-fork，master 分支） | 自建在自己 VPS 上，Apple ID 登录态与签名私钥只在服务器；首次接入网页向导在 `/onboard` |
+| 电脑小助手 | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 第一次接入时数据线连电脑，生成 RPPairing 配对文件并 HTTPS 上传本服务器 |
+
+首次接入顺序：先在 VPS 部署本仓库生成网页 → 网页引导服务器加入 Tailscale →
+电脑跑小助手配对上传 → 网页向导登录 Apple ID、识别设备、注册 team、签名、安装。
+服务器必须每人自建，不要共用别人的服务器。
+
+下方为上游 JAS 原 README。
+
+---
+
 # JAS
 
 **Jackson's App Sensei**: a self-hosted alternative to AltServer that runs on a
