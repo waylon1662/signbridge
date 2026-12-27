@@ -61,20 +61,31 @@ fn record_terminal(key: &str, progress: LoginProgress, error: Option<String>, do
 }
 
 pub fn login_terminal(session_key: &str) -> Option<TerminalLogin> {
-    terminal_logins()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(session_key)
-        .map(|(_, t)| t.clone())
+    let mut map = terminal_logins().lock().unwrap_or_else(|p| p.into_inner());
+    let cutoff = crate::server::auth::now() - 3600;
+    map.retain(|_, (at, _)| *at > cutoff);
+    map.get(session_key).map(|(_, t)| t.clone())
 }
 
 pub fn latest_terminal() -> Option<TerminalLogin> {
-    terminal_logins()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
+    let mut map = terminal_logins().lock().unwrap_or_else(|p| p.into_inner());
+    let cutoff = crate::server::auth::now() - 3600;
+    map.retain(|_, (at, _)| *at > cutoff);
+    map.values()
         .max_by_key(|(at, _)| *at)
         .map(|(_, t)| t.clone())
+}
+
+/// Monotonic login generation. Every begin_login bumps it; writes
+/// from an older generation (identity, xcode token, account row)
+/// are refused.
+fn login_generation() -> &'static std::sync::atomic::AtomicU64 {
+    static GEN: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    GEN.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
+fn generation_current(generation: u64) -> bool {
+    login_generation().load(std::sync::atomic::Ordering::SeqCst) == generation
 }
 
 /// Login-thread executor cap: a superseded login may still be
@@ -107,12 +118,36 @@ pub async fn begin_login(
     };
     use std::sync::Arc;
 
-    if active_login_threads()
-        .load(std::sync::atomic::Ordering::SeqCst)
-        >= MAX_LOGIN_THREADS
-    {
+    let apple_id = apple_id.trim().to_lowercase();
+    // CAS-reserve a thread slot up front: check-then-add let racing
+    // begins overshoot the cap.
+    let reserved = active_login_threads().try_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |n| {
+            if n >= MAX_LOGIN_THREADS {
+                None
+            } else {
+                Some(n + 1)
+            }
+        },
+    );
+    if reserved.is_err() {
         return Err("已有登录正在进行，请等它结束或先取消再重试".to_string());
     }
+    struct SlotGuard(bool);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                active_login_threads()
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let mut slot = SlotGuard(true);
+    let generation = login_generation()
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let session_key = uuid::Uuid::new_v4().to_string();
 
     // Carries the user's chosen action to the login thread blocked in the 2FA callback.
@@ -136,14 +171,17 @@ pub async fn begin_login(
         cancelled: std::sync::atomic::AtomicBool::new(false),
         finalize_lock: tokio::sync::Mutex::new(()),
         two_factor_actions: std::sync::atomic::AtomicUsize::new(0),
+        generation,
+        apple_id: apple_id.clone(),
     });
 
-    {
+    let superseded: Vec<std::sync::Arc<PendingLogin>> = {
         let mut logins = state.pending_logins.lock().await;
         // A new login supersedes any old one: abort it (2FA callback
         // wakes with Abort; otherwise the cancelled flag stops it
         // between attempts / before finalizing) instead of letting
         // two logins race the same identity.
+        let mut old_logins = Vec::new();
         for (old_key, old) in logins.drain() {
             old.cancelled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -152,8 +190,28 @@ pub async fn begin_login(
             progress.retrying = false;
             progress.message = "已取消登录（已开始新的登录）".to_string();
             record_terminal(&old_key, progress, Some("已取消登录（已开始新的登录）".to_string()), false);
+            old_logins.push(old);
         }
         logins.insert(session_key.clone(), pending.clone());
+        old_logins
+    };
+    // Serialize against the superseded thread for the same Apple ID:
+    // give it a bounded window to unwind (its generation is already
+    // stale, so any late write is refused even if it outlives this).
+    if superseded.iter().any(|o| o.apple_id == apple_id) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let mut all_done = true;
+            for old in &superseded {
+                if old.result.lock().await.is_none() {
+                    all_done = false;
+                }
+            }
+            if all_done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     let apple_id_clone = apple_id.clone();
@@ -162,7 +220,6 @@ pub async fn begin_login(
     let result_clone = result_cell.clone();
     let pending_clone = pending.clone();
 
-    active_login_threads().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Spawn a thread with its own runtime so the sync 2FA callback doesn't block tokio threads.
     let spawn_result = std::thread::Builder::new()
         .name("apple-login".to_string())
@@ -369,13 +426,21 @@ pub async fn begin_login(
                     match login_result {
                         Ok(()) => {
                             // 保存这次成功的身份，后续会话沿用同一套。
-                            let _ = sideload::save_login_identity(
-                                &state_clone.db,
-                                &apple_id_clone,
-                                &identity,
-                                &state_clone.crypto,
-                            )
-                            .await;
+                            // A superseded/aborted login must not
+                            // overwrite its successor's identity.
+                            if !pending_clone
+                                .cancelled
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                                && generation_current(pending_clone.generation)
+                            {
+                                let _ = sideload::save_login_identity(
+                                    &state_clone.db,
+                                    &apple_id_clone,
+                                    &identity,
+                                    &state_clone.crypto,
+                                )
+                                .await;
+                            }
                             {
                                 let mut prog = pending_clone.progress.lock().unwrap();
                                 prog.retrying = false;
@@ -480,6 +545,22 @@ pub async fn begin_login(
                     sideload::cache_xcode_token_from_account(&state_clone.db, &mut account, &state_clone.crypto)
                         .await
                         .map_err(|e| format!("缓存 xcode 令牌失败：{e}"))?;
+                if pending_clone
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || !generation_current(pending_clone.generation)
+                {
+                    // Aborted/superseded while minting: remove the
+                    // token just cached so it cannot clobber the
+                    // successor login's cache.
+                    let _ = sideload::delete_cached_xcode_token(
+                        &state_clone.db,
+                        &apple_id_clone,
+                        &state_clone.crypto,
+                    )
+                    .await;
+                    return Err("已取消登录".to_string());
+                }
                 let adsid =
                     sideload::adsid_from_spd(&spd).map_err(|e| format!("读取 adsid 失败：{e}"))?;
 
@@ -533,10 +614,11 @@ pub async fn begin_login(
         });
         });
     if let Err(e) = spawn_result {
-        active_login_threads().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         state.pending_logins.lock().await.remove(&session_key);
         return Err(format!("登录线程启动失败：{e}"));
     }
+    // Thread owns the reserved slot now (its ThreadGuard releases).
+    slot.0 = false;
 
     // Wait to see if it resolves without 2FA, or asks for a code.
     let step = await_login_step(state, &session_key, &pending).await?;
@@ -561,19 +643,23 @@ async fn await_login_step(
     loop {
         let outcome = pending.result.lock().await.clone();
         if let Some(outcome) = outcome {
-            state.pending_logins.lock().await.remove(session_key);
+            // Record the terminal state BEFORE dropping the pending
+            // entry, so a poll racing this collection always finds
+            // one or the other (never not-found).
             let data = match outcome {
                 Ok(data) => data,
                 Err(message) => {
                     let mut progress = pending.progress.lock().unwrap().clone();
                     progress.retrying = false;
-                    progress.message = message.clone();
+                    progress.message =
+                        crate::server::auth::redact_sensitive(&message);
                     record_terminal(
                         session_key,
                         progress.clone(),
                         Some(message.clone()),
                         false,
                     );
+                    state.pending_logins.lock().await.remove(session_key);
                     return Ok(LoginStep::Failed {
                         message: crate::server::auth::redact_sensitive(&message),
                         progress,
@@ -585,7 +671,9 @@ async fn await_login_step(
             // that starts after an abort observes it and inserts
             // nothing.
             let _finalize_guard = pending.finalize_lock.lock().await;
-            if pending.cancelled.load(Ordering::SeqCst) {
+            if pending.cancelled.load(Ordering::SeqCst)
+                || !generation_current(pending.generation)
+            {
                 let progress = pending.progress.lock().unwrap().clone();
                 record_terminal(
                     session_key,
@@ -593,6 +681,7 @@ async fn await_login_step(
                     Some("已取消登录".to_string()),
                     false,
                 );
+                state.pending_logins.lock().await.remove(session_key);
                 return Ok(LoginStep::Failed {
                     message: "已取消登录".to_string(),
                     progress,
@@ -609,6 +698,7 @@ async fn await_login_step(
                         Some(message.clone()),
                         false,
                     );
+                    state.pending_logins.lock().await.remove(session_key);
                     return Ok(LoginStep::Failed { message, progress });
                 }
                 // New session/team: cached profiles, packages and
@@ -617,6 +707,7 @@ async fn await_login_step(
             }
             let progress = pending.progress.lock().unwrap().clone();
             record_terminal(session_key, progress.clone(), None, true);
+            state.pending_logins.lock().await.remove(session_key);
             return Ok(LoginStep::Complete { progress });
         }
 
@@ -640,7 +731,10 @@ async fn finalize_login(
 ) -> Result<(), String> {
     use crate::server::db;
 
-    let encrypted = state.crypto.encrypt(&data.session_plist);
+    let encrypted = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_account_session(&data.apple_id),
+        &data.session_plist,
+    );
     let id = uuid::Uuid::new_v4().to_string();
 
     db::insert_account(
@@ -751,24 +845,29 @@ pub async fn submit_two_factor(
     {
         return Err("登录已取消".to_string());
     }
-    // 2FA action cap: resend/submit spam must not hammer Apple.
+    // Taking the prompt both clears it and proves a callback is actually waiting,
+    // so a double submit can't leave a stale action buffered for the next round.
+    // Count only actions that actually consume a prompt: a stray
+    // click with nothing pending must not burn the cap.
+    let prompt = pending.prompt.lock().unwrap().take();
+    let Some(prompt) = prompt else {
+        return Err("无待处理的双重认证请求".to_string());
+    };
     let actions = pending
         .two_factor_actions
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
     if actions > MAX_TWO_FACTOR_ACTIONS {
+        *pending.prompt.lock().unwrap() = Some(prompt);
         return Err("双重认证尝试太多次，请取消后重新登录".to_string());
     }
 
-    // Taking the prompt both clears it and proves a callback is actually waiting,
-    // so a double submit can't leave a stale action buffered for the next round.
-    let prompt = pending.prompt.lock().unwrap().take();
-    let Some(prompt) = prompt else {
-        return Err("无待处理的双重认证请求".to_string());
-    };
-
     if pending.action_sender.send(action).is_err() {
-        // Restore the prompt so the state stays truthful.
+        // Restore the prompt so the state stays truthful, and refund
+        // the action count.
+        pending
+            .two_factor_actions
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         *pending.prompt.lock().unwrap() = Some(prompt);
         return Err("登录会话已关闭".to_string());
     }
@@ -779,6 +878,31 @@ pub async fn submit_two_factor(
 
 /// 实时登录进度（状态接口用）：不等待、不推进登录，直接读当前
 /// 第几次与已换身份列表（脱敏）。会话不存在返回 None。
+/// Shared login-progress JSON shape (helper API + /status).
+/// camelCase and snake_case keys are both emitted so phone/helper
+/// decoders written against either convention work; identity
+/// strings are the masked forms only, message is redacted.
+pub(crate) fn login_progress_json(progress: &LoginProgress) -> serde_json::Value {
+    serde_json::json!({
+        "attempt": progress.attempt,
+        "maxAttempts": progress.max_attempts,
+        "max_attempts": progress.max_attempts,
+        "retrying": progress.retrying,
+        "message": crate::server::auth::redact_sensitive(&progress.message),
+        "identities": progress.identities.iter().map(|i| serde_json::json!({
+            "attempt": i.attempt,
+            "clientInfo": i.client_info_masked,
+            "client_info": i.client_info_masked,
+            "clientInfoMasked": i.client_info_masked,
+            "client_info_masked": i.client_info_masked,
+            "userAgent": i.user_agent_masked,
+            "user_agent": i.user_agent_masked,
+            "userAgentMasked": i.user_agent_masked,
+            "user_agent_masked": i.user_agent_masked,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 pub async fn login_progress(state: &AppState, session_key: &str) -> Option<LoginProgress> {
     let logins = state.pending_logins.lock().await;
     logins

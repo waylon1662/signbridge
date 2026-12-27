@@ -41,7 +41,16 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use crate::server::{auth, config::Config};
+use crate::server::{auth, config::Config, state::AppState};
+
+static GATE_STATE: OnceLock<AppState> = OnceLock::new();
+
+/// The gate runs outside the stateful routers; main registers the
+/// app state once so CSRF exemption can verify presented credentials
+/// against the DB instead of trusting header presence.
+pub fn set_gate_state(state: AppState) {
+    let _ = GATE_STATE.set(state);
+}
 
 const COOKIE_NAME: &str = "sb_admin";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
@@ -106,15 +115,31 @@ fn make_hash_line(password: &str) -> String {
     format!("v2${HASH_ITERATIONS}${salt_hex}${}", hex::encode(dk))
 }
 
+fn valid_hash_line(line: &str) -> bool {
+    let parts: Vec<&str> = line.split('$').collect();
+    if parts.len() != 4 || !matches!(parts[0], "v1" | "v2") {
+        return false;
+    }
+    // Bound the work a tampered hash file can make verify do, and
+    // require real hex salt/hash of sane length.
+    let iterations: u32 = match parts[1].parse() {
+        Ok(n) if (50_000..=2_000_000).contains(&n) => n,
+        _ => return false,
+    };
+    let _ = iterations;
+    let is_hex = |s: &str, min: usize, max: usize| {
+        s.len() >= min
+            && s.len() <= max
+            && s.len() % 2 == 0
+            && s.chars().all(|c| c.is_ascii_hexdigit())
+    };
+    is_hex(parts[2], 32, 128) && is_hex(parts[3], 64, 64)
+}
+
 fn read_hash_line() -> Option<String> {
     let line = std::fs::read_to_string(file_path()).ok()?;
     let line = line.trim().to_string();
-    let parts: Vec<&str> = line.split('$').collect();
-    if parts.len() == 4 && (parts[0] == "v1" || parts[0] == "v2") && parts[1].parse::<u32>().is_ok() {
-        Some(line)
-    } else {
-        None
-    }
+    valid_hash_line(&line).then_some(line)
 }
 
 fn write_hash_line(line: &str) -> std::io::Result<()> {
@@ -262,13 +287,22 @@ fn bump_session_epoch() {
 }
 
 fn session_mac(expiry: i64) -> String {
+    // HMAC-SHA256 with a domain label and length-prefixed fields, so
+    // field boundaries can never be shifted (the old plain
+    // concatenation had none). Existing cookies are invalidated.
     let hash_line = read_hash_line().unwrap_or_default();
-    let mut h = Sha256::new();
-    h.update(secret().as_bytes());
-    h.update(expiry.to_string().as_bytes());
-    h.update(hash_line.as_bytes());
-    h.update(session_epoch().to_string().as_bytes());
-    hex::encode(h.finalize())
+    let key = hex::decode(secret()).unwrap_or_else(|_| secret().into_bytes());
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"signbridge-admin-session-v1");
+    for field in [
+        expiry.to_string(),
+        hash_line,
+        session_epoch().to_string(),
+    ] {
+        msg.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        msg.extend_from_slice(field.as_bytes());
+    }
+    hex::encode(crate::server::crypto::hmac_sha256(&key, &msg))
 }
 
 fn make_cookie(headers: &HeaderMap) -> String {
@@ -415,33 +449,63 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
             ))
 }
 
+async fn verified_own_credential(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-admin-password")
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("Basic "))
+            .unwrap_or(false)
+    {
+        return basic_or_header_valid(headers);
+    }
+    let Some(state) = GATE_STATE.get() else {
+        return false;
+    };
+    if let Some(token) = headers.get("x-device-token").and_then(|v| v.to_str().ok()) {
+        if auth::verify_device_token(state, token.trim()).await.is_some() {
+            return true;
+        }
+    }
+    if headers.contains_key("x-helper-admin-token")
+        && crate::server::helper::require_helper_admin(state, headers)
+            .await
+            .is_ok()
+    {
+        return true;
+    }
+    if headers.contains_key("x-helper-token")
+        || headers.contains_key("x-onboard-token")
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("Bearer "))
+            .unwrap_or(false)
+    {
+        return crate::server::onboard::verify_scoped_credential(state, headers).await;
+    }
+    false
+}
+
 /// Mutating requests that rely on ambient auth (admin cookie,
 /// management channel, proxy identity) must carry a same-site
 /// Origin/Referer: browsers always send Origin on POST, so a
 /// cross-site form/fetch is rejected even though no cookie check
 /// would catch the management channel. Requests carrying their own
 /// token/password headers are not ambient and are exempt.
-fn csrf_ok(req: &Request) -> bool {
+async fn csrf_ok(
+    method: axum::http::Method,
+    headers: HeaderMap,
+    path: String,
+) -> bool {
     use axum::http::Method;
-    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
-    let headers = req.headers();
-    let own_credential = [
-        "x-device-token",
-        "x-helper-admin-token",
-        "x-helper-token",
-        "x-onboard-token",
-        "x-admin-password",
-    ]
-    .iter()
-    .any(|h| headers.contains_key(*h))
-        || headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.starts_with("Bearer ") || s.starts_with("Basic "))
-            .unwrap_or(false);
-    if own_credential {
+    // Own-credential exemption only for a credential that actually
+    // verifies; a bogus header must not disable the origin check.
+    // (Owned headers/method: &Request is not Send across the await.)
+    if verified_own_credential(&headers).await {
         return true;
     }
     let expected_host = headers
@@ -461,7 +525,7 @@ fn csrf_ok(req: &Request) -> bool {
         // No Origin/Referer: only the login form itself is allowed
         // (login CSRF is bounded by the failure rate limit); every
         // other ambient-auth mutation must prove same-site origin.
-        None => req.uri().path() == "/login",
+        None => path == "/login",
     }
 }
 
@@ -489,7 +553,38 @@ fn add_security_headers(resp: &mut Response, path: &str) {
 /// Gate portal pages, the wizard, and Leptos server functions.
 /// Exempt paths keep their own scoped credentials. Also the single
 /// place the request channel is classified from the peer IP.
-pub async fn gate(mut req: Request, next: Next) -> Response {
+/// Wrapped in a global concurrency cap + overall timeout so a
+/// flood of slow requests cannot exhaust the process (15 minutes
+/// leaves room for a 512MB upload on a slow link).
+pub async fn gate(req: Request, next: Next) -> Response {
+    static SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let semaphore = SEMAPHORE
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(128)))
+        .clone();
+    let Ok(_permit) = semaphore.try_acquire_owned() else {
+        return auth::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_busy",
+            "服务器忙，请稍后再试",
+        );
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15 * 60),
+        gate_inner(req, next),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => auth::api_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "request_timeout",
+            "请求超时",
+        ),
+    }
+}
+
+async fn gate_inner(mut req: Request, next: Next) -> Response {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -497,7 +592,7 @@ pub async fn gate(mut req: Request, next: Next) -> Response {
     auth::normalize_channel(req.headers_mut(), peer);
     let path = req.uri().path().to_string();
     if is_exempt(&path, req.headers()) || auth::portal_logged_in(req.headers()) {
-        if !csrf_ok(&req) {
+        if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
             return auth::api_error(
                 StatusCode::FORBIDDEN,
                 "csrf_check_failed",
@@ -540,8 +635,20 @@ fn url_encode(s: &str) -> String {
 }
 
 fn safe_next(next: Option<String>) -> String {
+    let ok = |n: &str| {
+        // Same-site absolute path only: no scheme-relative //, no
+        // backslash (browsers normalize /\ to //), no encoded
+        // separators, no controls/whitespace.
+        n.starts_with('/')
+            && !n.starts_with("//")
+            && !n.contains('\\')
+            && !n.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !n.to_ascii_lowercase().starts_with("/%2f")
+            && !n.to_ascii_lowercase().starts_with("/%5c")
+            && !n.contains(':')
+    };
     match next {
-        Some(n) if n.starts_with('/') && !n.starts_with("//") => n,
+        Some(n) if ok(&n) => n,
         _ => "/".to_string(),
     }
 }
@@ -625,8 +732,13 @@ async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Respon
 }
 
 async fn logout(headers: HeaderMap) -> Response {
-    // Revoke every outstanding session cookie, not just this one.
-    bump_session_epoch();
+    // Only an authenticated logout revokes every outstanding session
+    // cookie. /logout is gate-exempt, so an unauthenticated cross-site
+    // POST must not be able to kick the admin out globally; it just
+    // clears the caller's own (absent/invalid) cookie.
+    if admin_logged_in(&headers) || auth::portal_logged_in(&headers) {
+        bump_session_epoch();
+    }
     let secure = if auth::is_https_request(&headers) { "; Secure" } else { "" };
     let mut resp = Redirect::to("/login").into_response();
     if let Ok(value) =
@@ -704,4 +816,34 @@ pub fn router() -> Router {
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", axum::routing::post(logout))
         .route("/admin/password", get(change_page).post(change_submit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_next_rejects_open_redirects() {
+        assert_eq!(safe_next(Some("/onboard".into())), "/onboard");
+        assert_eq!(safe_next(Some("//evil.example".into())), "/");
+        assert_eq!(safe_next(Some("/\\evil.example".into())), "/");
+        assert_eq!(safe_next(Some("/%2fevil.example".into())), "/");
+        assert_eq!(safe_next(Some("/%5cevil.example".into())), "/");
+        assert_eq!(safe_next(Some("https://evil.example".into())), "/");
+        assert_eq!(safe_next(Some("/a b".into())), "/");
+        assert_eq!(safe_next(None), "/");
+    }
+
+    #[test]
+    fn hash_line_bounds() {
+        let salt = "ab".repeat(16);
+        let hash = "cd".repeat(32);
+        assert!(valid_hash_line(&format!("v2$600000${salt}${hash}")));
+        assert!(valid_hash_line(&format!("v1$210000${salt}${hash}")));
+        assert!(!valid_hash_line(&format!("v2$999999999${salt}${hash}")));
+        assert!(!valid_hash_line(&format!("v2$1000${salt}${hash}")));
+        assert!(!valid_hash_line(&format!("v2$600000$zz${hash}")));
+        assert!(!valid_hash_line(&format!("v2$600000${salt}$abcd")));
+        assert!(!valid_hash_line("v3$600000$aa$bb"));
+    }
 }

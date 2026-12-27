@@ -51,9 +51,34 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   凭证（`X-Helper-Token`，只存哈希、随会话过期），不能注册、发令牌或触发
   签名；安装链接用只能下载的 token，不是向导会话令牌。反代免登录路径
   必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、`X-Auth-Request-*` 头。
-- 部署：默认只绑 `127.0.0.1:3000`；`compose.yaml` 拉 GHCR 镜像，
-  在 `.env` 里把 `JAS_IMAGE_TAG` 设为要部署的 commit sha 标签，
-  并强制设备令牌。`idevice` 精确锁定 `=0.1.68`。
+- 部署：默认只绑 `127.0.0.1:3000`（不要直接绑公网，公网入口只走反代）；
+  `compose.yaml` 拉 GHCR 镜像，在 `.env` 里把 `JAS_IMAGE_TAG` 设为要部署的
+  commit sha 标签，并强制设备令牌。`idevice` 精确锁定 `=0.1.68`。
+- 反代与通道：通道按对端 IP 分类，不信 Host 头。非本机反代用
+  `SIGNBRIDGE_TRUSTED_PROXIES` 声明（逗号分隔 CIDR），管理网段用
+  `SIGNBRIDGE_MANAGEMENT_CIDRS` 覆盖（默认 loopback + tailnet）；
+  两个 env 里有非法 CIDR 时服务器拒绝启动（fail-fast），不会静默丢弃。
+  反代免登录路径必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、
+  `X-Auth-Request-*`、`Tailscale-User-*` 头；`X-Forwarded-For` 只信
+  trusted proxy 转发链的最后一跳，proto/host 只信反代明确写入的值。
+- Anisette 地址：hostname 必须解析且全部 A/AAAA 为公网地址（内网/
+  loopback/link-local/metadata 解析结果会被拒绝，防 DNS rebinding）；
+  字面量私网 IP 允许（运维手填内网 anisette 的场景）。注意 HTTP 客户端
+  请求时还会再解析一次 DNS，校验只能收窄 TOCTOU 窗口、不能 pin IP。
+- 备份导入：暂存顺序为 IPA → 数据库 → `import-pending.json` marker
+  （最后写，作为提交点）；重启应用前先把现数据备份到 `pre-import-<ts>/`，
+  应用失败自动回滚并把坏包改名为 `import-failed-<ts>.db`，结果记
+  `import-result.json`。无 marker 的旧暂存按 legacy 方式应用。
+- 对齐接口：小助手 Apple 登录状态/2FA 用 `X-Login-Key` 请求头传
+  loginKey（query `loginKey` 与 body 字段仍兼容）；`GET /status` 与
+  小助手 status 带 `loginKey` + `loginProgress`
+  （`{attempt, maxAttempts/max_attempts, retrying, message,
+  identities:[{attempt, clientInfo/client_info/clientInfoMasked/
+  client_info_masked, userAgent/user_agent/userAgentMasked/
+  user_agent_masked}]}`，camel/snake 双发、身份串为脱敏值）。
+  签名取消：`POST /sign/{job_id}/cancel` 或 `DELETE /sign/{job_id}`，
+  设备令牌只能取消自己 UDID 的任务（排队中立即取消，运行中置
+  `cancelRequested` 在检查点停下）。
 
 ### 未实测
 
@@ -151,9 +176,36 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
   password + export password, PBKDF2-encrypted, whitelisted
   contents, tokens excluded); import is staged and applied on
   restart after backing up current data to `pre-import-<ts>/`.
-- Deployment: binds `127.0.0.1:3000` by default; `compose.yaml` pulls the GHCR
-  image — set `JAS_IMAGE_TAG` in `.env` to the commit-sha tag to deploy —
-  and requires device tokens. `idevice` is pinned to `=0.1.68`.
+- Deployment: binds `127.0.0.1:3000` by default (never bind it directly
+  to the public internet; public entry is the reverse proxy only);
+  `compose.yaml` pulls the GHCR image — set `JAS_IMAGE_TAG` in `.env`
+  to the commit-sha tag to deploy — and requires device tokens.
+  `idevice` is pinned to `=0.1.68`.
+- Proxy/channel rules: channels are classified by peer IP, never the
+  Host header. Invalid CIDR entries in `SIGNBRIDGE_TRUSTED_PROXIES` /
+  `SIGNBRIDGE_MANAGEMENT_CIDRS` refuse startup (fail-fast). Login-bypass
+  proxy paths must strip client-supplied `Remote-*`, `X-Forwarded-User`,
+  `X-Auth-Request-*` and `Tailscale-User-*`; only the last
+  trusted-proxy hop of `X-Forwarded-For` and explicitly forwarded
+  proto/host are believed.
+- Anisette URL: hostnames must resolve entirely to public A/AAAA
+  (private/loopback/link-local/metadata results are rejected, anti
+  DNS-rebinding); literal private IPs are allowed for operator-run
+  LAN anisette servers. The HTTP client re-resolves at request time,
+  so validation narrows but cannot eliminate the TOCTOU window.
+- Backup import staging order is IPA, then database, then the
+  `import-pending.json` marker last as the commit point; applying on
+  restart first backs up current data to `pre-import-<ts>/`, rolls
+  back on failure, renames the bad package `import-failed-<ts>.db`,
+  and records the outcome in `import-result.json`.
+- Alignment API: helper Apple-login status/2FA take the loginKey in
+  the `X-Login-Key` header (query/body still accepted); `GET /status`
+  and helper status carry `loginKey` + `loginProgress` with both
+  camelCase and snake_case keys and masked identity strings.
+  Sign cancellation: `POST /sign/{job_id}/cancel` or
+  `DELETE /sign/{job_id}`; a device token can only cancel its own
+  UDID's jobs (queued cancel immediately, running stop at the next
+  checkpoint with `cancelRequested`).
 
 ### Not yet tested on a real device
 

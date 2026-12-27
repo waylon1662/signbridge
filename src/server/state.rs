@@ -29,6 +29,10 @@ pub struct PendingLogin {
     pub finalize_lock: Mutex<()>,
     /// 2FA actions submitted (rate limit against Apple spam).
     pub two_factor_actions: std::sync::atomic::AtomicUsize,
+    /// Login generation: a superseded login thread must not write
+    /// identity/token/account state over its successor.
+    pub generation: u64,
+    pub apple_id: String,
 }
 
 #[derive(Clone)]

@@ -1,21 +1,25 @@
-use sqlx::{migrate::MigrateDatabase, sqlite::SqliteConnectOptions, SqlitePool};
-use std::str::FromStr;
+use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 
 use crate::server::{config::Config, crypto::Crypto};
 
 pub mod storage;
 
+/// Highest migration this build knows; backup import rejects DBs
+/// migrated by a newer build.
+pub const KNOWN_MIGRATION_MAX: i64 = 8;
+
 pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
     let db_path = &cfg.storage.database_path;
-
-    if !sqlx::Sqlite::database_exists(db_path)
-        .await
-        .unwrap_or(false)
-    {
-        sqlx::Sqlite::create_database(db_path).await?;
+    if let Some(parent) = std::path::Path::new(db_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
     }
-
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite:{db_path}"))?
+    // filename() instead of a sqlite: URI, so paths containing ? or #
+    // are not parsed as URI parameters.
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true);
 
@@ -28,6 +32,7 @@ pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
     // blocking the app as "already queued" forever. The scheduler
     // re-enqueues refreshes that are still needed.
     recover_orphaned_jobs(&pool).await;
+    normalize_apple_accounts(&pool).await;
 
     Ok(pool)
 }
@@ -117,6 +122,9 @@ pub async fn update_device_mdns_ip(pool: &SqlitePool, id: &str, ip: &str) -> sql
     Ok(())
 }
 
+/// Insert or update-by-UDID a device, returning the surviving row
+/// id. Re-registering a known UDID is an update, not a raw UNIQUE
+/// constraint error.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_device(
     pool: &SqlitePool,
@@ -127,25 +135,44 @@ pub async fn insert_device(
     port: i64,
     pairing_blob: &[u8],
     discovery: &str,
-) -> sqlx::Result<()> {
-    sqlx::query!(
-        r#"INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery)
-           VALUES (?, ?, ?, ?, ?, ?, ?)"#,
-        id,
-        name,
-        udid,
-        ip,
-        port,
-        pairing_blob,
-        discovery
+) -> sqlx::Result<String> {
+    let actual: String = sqlx::query_scalar(
+        "INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(udid) DO UPDATE SET \
+           name = excluded.name, ip = excluded.ip, port = excluded.port, \
+           pairing_blob = excluded.pairing_blob, discovery = excluded.discovery, \
+           mdns_ip = NULL, mdns_seen_at = NULL \
+         RETURNING id",
     )
+    .bind(id)
+    .bind(name)
+    .bind(udid)
+    .bind(ip)
+    .bind(port)
+    .bind(pairing_blob)
+    .bind(discovery)
+    .fetch_one(pool)
+    .await?;
+    Ok(actual)
+}
+
+pub async fn update_device_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Result<()> {
+    // Manual IP change invalidates any mDNS-discovered address; the
+    // manual address takes priority until mDNS re-verifies.
+    sqlx::query(
+        "UPDATE devices SET ip = ?, mdns_ip = NULL, mdns_seen_at = NULL WHERE id = ?",
+    )
+    .bind(ip)
+    .bind(id)
     .execute(pool)
     .await?;
     Ok(())
 }
 
-pub async fn update_device_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Result<()> {
-    sqlx::query!("UPDATE devices SET ip = ? WHERE id = ?", ip, id)
+pub async fn clear_device_mdns(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE devices SET mdns_ip = NULL, mdns_seen_at = NULL WHERE id = ?")
+        .bind(id)
         .execute(pool)
         .await?;
     Ok(())
@@ -158,15 +185,33 @@ pub async fn update_device_pairing(pool: &SqlitePool, id: &str, blob: &[u8]) -> 
     Ok(())
 }
 
+fn active_job_error(what: &str) -> sqlx::Error {
+    sqlx::Error::Protocol(format!(
+        "{what}还有排队/运行中的任务，等任务结束或失败后再删"
+    ))
+}
+
 /// Delete a device and everything bound to its UDID: pairings,
-/// device token, self-resign record, TS mapping, wizard sessions.
-/// Apps/jobs cascade via foreign keys.
+/// device token, self-resign record, TS mapping, wizard sessions,
+/// ops transport key. Apps/jobs cascade via foreign keys. Refused
+/// while a job is active, so a running worker cannot resurrect rows
+/// for a deleted device.
 pub async fn delete_device(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
     let udid: Option<String> = sqlx::query_scalar("SELECT udid FROM devices WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
         .await?;
     let mut tx = pool.begin().await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs j JOIN apps a ON a.id = j.app_id \
+         WHERE a.device_id = ? AND j.status IN ('queued', 'running')",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active > 0 {
+        return Err(active_job_error("这台设备"));
+    }
     if let Some(udid) = &udid {
         for stmt in [
             "DELETE FROM device_pairings WHERE udid = ?",
@@ -177,6 +222,10 @@ pub async fn delete_device(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
         ] {
             sqlx::query(stmt).bind(udid).execute(&mut *tx).await?;
         }
+        sqlx::query("DELETE FROM ops_state WHERE key = ?")
+            .bind(format!("transport_mode:{udid}"))
+            .execute(&mut *tx)
+            .await?;
     }
     sqlx::query("DELETE FROM devices WHERE id = ?")
         .bind(id)
@@ -195,16 +244,149 @@ pub async fn list_accounts(pool: &SqlitePool) -> sqlx::Result<Vec<AccountRow>> {
     .await
 }
 
+/// The explicit primary account (migration 008); falls back to the
+/// earliest row if none is flagged.
+pub async fn primary_account(pool: &SqlitePool) -> sqlx::Result<Option<AccountRow>> {
+    let row = sqlx::query(
+        "SELECT id, apple_id, team_id, team_name FROM apple_accounts \
+         ORDER BY is_primary DESC, rowid ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| {
+        use sqlx::Row;
+        AccountRow {
+            id: r.get("id"),
+            apple_id: r.get("apple_id"),
+            team_id: r.get("team_id"),
+            team_name: r.get("team_name"),
+        }
+    }))
+}
+
+pub async fn account_count(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM apple_accounts")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+}
+
+/// Merge case-variant duplicate accounts (Foo@x vs foo@x) created
+/// before Apple IDs were lowercased: keep the primary/newest row,
+/// repoint apps, drop the rest, lowercase the survivor. Scoped
+/// storage keys move to the lowercase prefix.
+async fn normalize_apple_accounts(pool: &SqlitePool) {
+    let rows: Vec<(String, String, i64)> = match sqlx::query_as(
+        "SELECT id, apple_id, is_primary FROM apple_accounts ORDER BY rowid",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("Apple account normalization skipped: {e}");
+            return;
+        }
+    };
+    let mut keepers: std::collections::HashMap<String, (String, String, i64)> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        let key = row.1.trim().to_lowercase();
+        let better = match keepers.get(&key) {
+            None => true,
+            Some(k) => row.2 > k.2 || (row.2 == k.2),
+        };
+        if better {
+            keepers.insert(key, row.clone());
+        }
+    }
+    for row in &rows {
+        let lower = row.1.trim().to_lowercase();
+        let keeper = &keepers[&lower];
+        if keeper.0 != row.0 {
+            let _ = sqlx::query(
+                "UPDATE apps SET account_id = ? WHERE account_id = ?",
+            )
+            .bind(&keeper.0)
+            .bind(&row.0)
+            .execute(pool)
+            .await;
+            let _ = sqlx::query("DELETE FROM apple_accounts WHERE id = ?")
+                .bind(&row.0)
+                .execute(pool)
+                .await;
+            tracing::warn!(
+                "Merged duplicate Apple account {} into {}",
+                crate::server::auth::mask_email(&row.1),
+                crate::server::auth::mask_email(&lower)
+            );
+        }
+        // Move scoped storage from the old-case prefix to lowercase.
+        let old_prefix = crate::server::sideload::account_storage_prefix(&row.1);
+        let new_prefix = crate::server::sideload::account_storage_prefix(&lower);
+        if old_prefix != new_prefix {
+            let keys: Vec<String> = sqlx::query_scalar(
+                "SELECT key FROM sideload_storage WHERE key LIKE ?",
+            )
+            .bind(format!("{old_prefix}/%"))
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            for key in keys {
+                let new_key = format!("{new_prefix}{}", &key[old_prefix.len()..]);
+                // Re-encrypt under the new storage context when the
+                // value is a context-bound blob.
+                let value: Option<String> =
+                    sqlx::query_scalar("SELECT value FROM sideload_storage WHERE key = ?")
+                        .bind(&key)
+                        .fetch_optional(pool)
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some(value) = value {
+                    let _ = sqlx::query(
+                        "INSERT OR IGNORE INTO sideload_storage (key, value) VALUES (?, ?)",
+                    )
+                    .bind(&new_key)
+                    .bind(&value)
+                    .execute(pool)
+                    .await;
+                }
+                let _ = sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
+                    .bind(&key)
+                    .execute(pool)
+                    .await;
+            }
+        }
+    }
+    let _ = sqlx::query("UPDATE apple_accounts SET apple_id = lower(trim(apple_id))")
+        .execute(pool)
+        .await;
+    // Ensure exactly one primary.
+    let _ = sqlx::query(
+        "UPDATE apple_accounts SET is_primary = 1 WHERE rowid = \
+         (SELECT MIN(rowid) FROM apple_accounts) \
+         AND NOT EXISTS (SELECT 1 FROM apple_accounts WHERE is_primary = 1)",
+    )
+    .execute(pool)
+    .await;
+}
+
 pub async fn get_account_session(
     pool: &SqlitePool,
     id: &str,
     crypto: &Crypto,
 ) -> sqlx::Result<Option<Vec<u8>>> {
-    let row = sqlx::query!("SELECT session_blob FROM apple_accounts WHERE id = ?", id)
-        .fetch_optional(pool)
-        .await?;
-
-    Ok(row.and_then(|r| crypto.decrypt(&r.session_blob).ok()))
+    let row: Option<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT apple_id, session_blob FROM apple_accounts WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(apple_id, blob)| {
+        crypto
+            .decrypt_with_context(&crate::server::crypto::ctx_account_session(&apple_id), &blob)
+            .ok()
+    }))
 }
 
 pub async fn insert_account(
@@ -215,19 +397,22 @@ pub async fn insert_account(
     team_id: Option<&str>,
     team_name: Option<&str>,
 ) -> sqlx::Result<()> {
-    sqlx::query!(
-        r#"INSERT INTO apple_accounts (id, apple_id, session_blob, team_id, team_name)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(apple_id) DO UPDATE SET
-             session_blob = excluded.session_blob,
-             team_id = excluded.team_id,
-             team_name = excluded.team_name"#,
-        id,
-        apple_id,
-        session_blob,
-        team_id,
-        team_name
+    let apple_id = apple_id.trim().to_lowercase();
+    sqlx::query(
+        "INSERT INTO apple_accounts (id, apple_id, session_blob, team_id, team_name, is_primary) \
+         VALUES (?, ?, ?, ?, ?, \
+           CASE WHEN EXISTS (SELECT 1 FROM apple_accounts WHERE is_primary = 1) \
+                THEN 0 ELSE 1 END) \
+         ON CONFLICT(apple_id) DO UPDATE SET \
+           session_blob = excluded.session_blob, \
+           team_id = excluded.team_id, \
+           team_name = excluded.team_name",
     )
+    .bind(id)
+    .bind(&apple_id)
+    .bind(session_blob)
+    .bind(team_id)
+    .bind(team_name)
     .execute(pool)
     .await?;
     Ok(())
@@ -243,6 +428,16 @@ pub async fn delete_account(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
             .fetch_optional(pool)
             .await?;
     let mut tx = pool.begin().await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs j JOIN apps a ON a.id = j.app_id \
+         WHERE a.account_id = ? AND j.status IN ('queued', 'running')",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active > 0 {
+        return Err(active_job_error("这个账号"));
+    }
     if let Some(apple_id) = &apple_id {
         let prefix = crate::server::sideload::account_storage_prefix(apple_id);
         sqlx::query("DELETE FROM sideload_storage WHERE key LIKE ? ESCAPE '\\'")
@@ -254,7 +449,20 @@ pub async fn delete_account(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // Promote the earliest remaining account if the primary went away.
+    sqlx::query(
+        "UPDATE apple_accounts SET is_primary = 1 WHERE rowid = \
+         (SELECT MIN(rowid) FROM apple_accounts) \
+         AND NOT EXISTS (SELECT 1 FROM apple_accounts WHERE is_primary = 1)",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    if let Some(apple_id) = &apple_id {
+        storage::evict_storage_cache(
+            &crate::server::sideload::account_storage_prefix(apple_id),
+        );
+    }
     Ok(())
 }
 
@@ -332,89 +540,133 @@ pub async fn mark_app_installed(
     real_bundle_id: &str,
 ) -> sqlx::Result<String> {
     let now = chrono::Utc::now().timestamp();
+    // One immediate transaction: the read, merge, job move and delete
+    // cannot interleave with another install marking the same rows.
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let result = mark_app_installed_tx(&mut conn, app_id, real_bundle_id, now).await;
+    match result {
+        Ok(id) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(id)
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e)
+        }
+    }
+}
 
-    let row = sqlx::query!(
-        "SELECT device_id, bundle_id, display_name, version, ipa_path, account_id
-           FROM apps WHERE id = ?",
-        app_id
-    )
-    .fetch_optional(pool)
-    .await?;
-
-    let Some(row) = row else {
+async fn mark_app_installed_tx(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    app_id: &str,
+    real_bundle_id: &str,
+    now: i64,
+) -> sqlx::Result<String> {
+    let row: Option<(String, String, String, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT device_id, bundle_id, display_name, version, ipa_path, account_id \
+             FROM apps WHERE id = ?",
+        )
+        .bind(app_id)
+        .fetch_optional(&mut **conn)
+        .await?;
+    let Some((device_id, bundle_id, display_name, version, ipa_path, account_id)) = row
+    else {
         return Ok(app_id.to_string());
     };
-
-    if row.bundle_id == real_bundle_id {
-        sqlx::query!(
-            "UPDATE apps SET installed_at = COALESCE(installed_at, ?), last_refreshed = ?
-               WHERE id = ?",
-            now,
-            now,
-            app_id
+    if bundle_id == real_bundle_id {
+        sqlx::query(
+            "UPDATE apps SET installed_at = COALESCE(installed_at, ?), \
+             last_refreshed = ?, stale_count = 0, stale_since = NULL WHERE id = ?",
         )
-        .execute(pool)
+        .bind(now)
+        .bind(now)
+        .bind(app_id)
+        .execute(&mut **conn)
         .await?;
         return Ok(app_id.to_string());
     }
-
-    let conflict: Option<String> = sqlx::query_scalar!(
+    let conflict: Option<String> = sqlx::query_scalar(
         "SELECT id FROM apps WHERE device_id = ? AND bundle_id = ? AND id != ?",
-        row.device_id,
-        real_bundle_id,
-        app_id
     )
-    .fetch_optional(pool)
+    .bind(&device_id)
+    .bind(real_bundle_id)
+    .bind(app_id)
+    .fetch_optional(&mut **conn)
     .await?;
-
     if let Some(target) = conflict {
-        sqlx::query!(
-            "UPDATE apps SET
-               display_name = ?,
-               version      = COALESCE(?, version),
-               ipa_path     = COALESCE(?, ipa_path),
-               account_id   = COALESCE(?, account_id),
-               installed_at = ?,
-               last_refreshed = ?
+        sqlx::query(
+            "UPDATE apps SET display_name = ?, \
+               version = COALESCE(?, version), \
+               ipa_path = COALESCE(?, ipa_path), \
+               account_id = COALESCE(?, account_id), \
+               installed_at = ?, last_refreshed = ?, \
+               stale_count = 0, stale_since = NULL \
              WHERE id = ?",
-            row.display_name,
-            row.version,
-            row.ipa_path,
-            row.account_id,
-            now,
-            now,
-            target
         )
-        .execute(pool)
+        .bind(&display_name)
+        .bind(&version)
+        .bind(&ipa_path)
+        .bind(&account_id)
+        .bind(now)
+        .bind(now)
+        .bind(&target)
+        .execute(&mut **conn)
         .await?;
-        sqlx::query!(
-            "UPDATE jobs SET app_id = ? WHERE app_id = ?",
-            target,
-            app_id
+        // Conflict policy for the one-active-job index: if the target
+        // already has an active job, the source row's active jobs are
+        // failed (superseded by this install) before moving history.
+        sqlx::query(
+            "UPDATE jobs SET status = 'failed', \
+               error = '同应用已有更新的任务，本任务被合并清理', finished_at = ? \
+             WHERE app_id = ? AND status IN ('queued', 'running') \
+               AND EXISTS (SELECT 1 FROM jobs WHERE app_id = ? \
+                           AND status IN ('queued', 'running'))",
         )
-        .execute(pool)
+        .bind(now)
+        .bind(app_id)
+        .bind(&target)
+        .execute(&mut **conn)
         .await?;
-        sqlx::query!("DELETE FROM apps WHERE id = ?", app_id)
-            .execute(pool)
+        sqlx::query("UPDATE jobs SET app_id = ? WHERE app_id = ?")
+            .bind(&target)
+            .bind(app_id)
+            .execute(&mut **conn)
+            .await?;
+        sqlx::query("DELETE FROM apps WHERE id = ?")
+            .bind(app_id)
+            .execute(&mut **conn)
             .await?;
         Ok(target)
     } else {
-        sqlx::query!(
-            "UPDATE apps SET bundle_id = ?, installed_at = COALESCE(installed_at, ?),
-               last_refreshed = ? WHERE id = ?",
-            real_bundle_id,
-            now,
-            now,
-            app_id
+        sqlx::query(
+            "UPDATE apps SET bundle_id = ?, installed_at = COALESCE(installed_at, ?), \
+               last_refreshed = ?, stale_count = 0, stale_since = NULL WHERE id = ?",
         )
-        .execute(pool)
+        .bind(real_bundle_id)
+        .bind(now)
+        .bind(now)
+        .bind(app_id)
+        .execute(&mut **conn)
         .await?;
         Ok(app_id.to_string())
     }
 }
 
 pub async fn delete_app(pool: &SqlitePool, app_id: &str) -> sqlx::Result<()> {
-    sqlx::query!("DELETE FROM apps WHERE id = ?", app_id)
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE app_id = ? \
+         AND status IN ('queued', 'running')",
+    )
+    .bind(app_id)
+    .fetch_one(pool)
+    .await?;
+    if active > 0 {
+        return Err(active_job_error("这个应用"));
+    }
+    sqlx::query("DELETE FROM apps WHERE id = ?")
+        .bind(app_id)
         .execute(pool)
         .await?;
     Ok(())

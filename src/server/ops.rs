@@ -60,11 +60,22 @@ async fn ops_set_timestamp_monotonic(
     key: &str,
     at: i64,
 ) -> Result<(), String> {
-    let existing: Option<i64> = ops_get(pool, key)
-        .await
-        .and_then(|v| v.trim().parse().ok());
-    let value = existing.map(|e| e.max(at)).unwrap_or(at);
-    ops_set(pool, key, &value.to_string()).await
+    // Single-statement MAX: concurrent ack/export writers cannot
+    // lose each other's update or move the clock backwards.
+    sqlx::query(
+        "INSERT INTO ops_state (key, value, updated_at) VALUES (?, ?, ?) \
+         ON CONFLICT(key) DO UPDATE SET \
+           value = CAST(MAX(CAST(ops_state.value AS INTEGER), \
+                            CAST(excluded.value AS INTEGER)) AS TEXT), \
+           updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(at.to_string())
+    .bind(now())
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 pub async fn record_backup_export(pool: &SqlitePool) -> Result<(), String> {
@@ -117,10 +128,8 @@ pub fn normalize_transport(raw: &str) -> Option<&'static str> {
 }
 
 fn transport_key(udid: Option<&str>) -> String {
-    match udid {
-        Some(udid) if !udid.trim().is_empty() => {
-            format!("transport_mode:{}", udid.trim().to_uppercase())
-        }
+    match udid.and_then(crate::server::auth::normalize_udid) {
+        Some(udid) => format!("transport_mode:{udid}"),
         _ => "transport_mode".to_string(),
     }
 }
@@ -152,6 +161,11 @@ pub async fn set_transport_mode_for(
     udid: Option<&str>,
     mode: &str,
 ) -> Result<(), String> {
+    if let Some(raw) = udid {
+        if crate::server::auth::normalize_udid(raw).is_none() {
+            return Err("设备 UDID 格式不对".into());
+        }
+    }
     ops_set(pool, &transport_key(udid), mode).await
 }
 
@@ -162,22 +176,56 @@ pub async fn set_transport_mode(pool: &SqlitePool, mode: &str) -> Result<(), Str
 /// Client-side refresh (/refresh-profiles) failures create no job row,
 /// so record them here or the failure notice would never fire.
 pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
-    let mut items: Vec<Value> = ops_get(pool, "client_refresh_failures")
-        .await
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    items.insert(0, json!({
+    // BEGIN IMMEDIATE so concurrent failure records serialize instead
+    // of read-modify-write losing each other's entry.
+    let entry = json!({
         "jobId": "",
         "appName": "",
         "deviceName": "",
         "error": crate::server::auth::redact_sensitive(message),
         "finishedAt": now(),
-    }));
-    items.retain(|i| {
-        i.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0) > now() - 7 * 86400
     });
-    items.truncate(20);
-    ops_set_logged(pool, "client_refresh_failures", &Value::Array(items).to_string()).await;
+    let result: Result<(), String> = async {
+        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT value FROM ops_state WHERE key = ?")
+                .bind("client_refresh_failures")
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+        let mut items: Vec<Value> = raw
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        items.insert(0, entry);
+        items.retain(|i| {
+            i.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0) > now() - 7 * 86400
+        });
+        items.truncate(20);
+        sqlx::query(
+            "INSERT INTO ops_state (key, value, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+             updated_at = excluded.updated_at",
+        )
+        .bind("client_refresh_failures")
+        .bind(Value::Array(items).to_string())
+        .bind(now())
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!("record_client_refresh_failure failed: {e}");
+    }
 }
 
 /// 保存最近一次 AppID 用量快照（门户忙/查不到时 /status 用它提醒）。
@@ -189,15 +237,32 @@ pub async fn record_app_id_usage(pool: &SqlitePool, used: i64, max: Option<i64>,
 }
 
 pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option<i64>, checked_at: Option<i64>) -> Value {
-    let max_eff = max.unwrap_or(APP_ID_FREE_LIMIT);
-    let avail_eff = available.or_else(|| used.map(|u| (max_eff - u).max(0)));
-    let used_eff = used.or_else(|| avail_eff.map(|a| (max_eff - a).max(0)));
-    // 免费团队 10 个/7 天：剩余 ≤2 或已用 ≥80% 就提醒。
-    let warning = match (used_eff, avail_eff) {
-        (Some(u), Some(a)) => a <= 2 || (max_eff > 0 && u * 100 >= max_eff * 80),
-        (Some(u), None) => max_eff > 0 && u * 100 >= max_eff * 80,
-        _ => false,
-    };
+    // Unknown max (Apple did not report one, e.g. paid teams) must
+    // not be inferred as the free limit: no warning, max reported 0
+    // with maxKnown/warningUnknown flags for the client.
+    let max_known = max.is_some();
+    let max_eff = max.unwrap_or(0);
+    let avail_eff = available.or_else(|| {
+        if max_known {
+            used.map(|u| (max_eff - u).max(0))
+        } else {
+            None
+        }
+    });
+    let used_eff = used.or_else(|| {
+        if max_known {
+            avail_eff.map(|a| (max_eff - a).max(0))
+        } else {
+            None
+        }
+    });
+    // 免费团队 10 个/7 天：剩余 ≤2 或已用 ≥80% 就提醒（仅上限已知时）。
+    let warning = max_known
+        && match (used_eff, avail_eff) {
+            (Some(u), Some(a)) => a <= 2 || (max_eff > 0 && u * 100 >= max_eff * 80),
+            (Some(u), None) => max_eff > 0 && u * 100 >= max_eff * 80,
+            _ => false,
+        };
     let message = if warning {
         Some(format!(
             "AppID 用量接近免费上限（{} / {}，7 天内最多 {} 个），剩余 {} 个；新签不同包可能失败，等旧 AppID 过期或删掉不用的。",
@@ -221,6 +286,8 @@ pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option
         "freeLimit": APP_ID_FREE_LIMIT,
         "windowDays": APP_ID_WINDOW_DAYS,
         "warning": warning && !stale,
+        "maxKnown": max_known,
+        "warningUnknown": !max_known,
         "stale": stale,
         "message": if stale { String::new() } else { message.unwrap_or_default() },
         "checkedAt": checked_at.unwrap_or(0),
@@ -287,8 +354,8 @@ async fn backup_value(pool: &SqlitePool) -> Value {
     };
     // Client contract: lastExportAt/message always concrete (0 / "").
     json!({
-        "lastExportAt": exported.unwrap_or(0),
-        "lastAckAt": acked.unwrap_or(0),
+        "lastExportAt": exported.map(|t| t.clamp(0, now())).unwrap_or(0),
+        "lastAckAt": acked.map(|t| t.clamp(0, now())).unwrap_or(0),
         "remindDays": remind_days,
         "reminderDue": due,
         "message": message.unwrap_or_default(),
@@ -397,6 +464,12 @@ mod tests {
         assert_eq!(stale["warning"], json!(false));
         assert_eq!(stale["stale"], json!(true));
         assert_eq!(app_id_usage_value(Some(10), Some(10), Some(0), None)["warning"], json!(false));
+        // Unknown max never warns as if it were the free limit.
+        let unknown = app_id_usage_value(Some(50), None, None, fresh);
+        assert_eq!(unknown["warning"], json!(false));
+        assert_eq!(unknown["maxKnown"], json!(false));
+        assert_eq!(unknown["warningUnknown"], json!(true));
+        assert_eq!(unknown["max"], json!(0));
     }
 
     #[test]

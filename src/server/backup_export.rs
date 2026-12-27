@@ -38,7 +38,56 @@ pub struct BackupManifest {
 }
 
 pub const BACKUP_FORMAT_VERSION: u32 = 2;
-const BACKUP_MAX_BYTES: usize = 200 * 1024 * 1024;
+/// 100MB cap + single-flight export/import bounds peak memory
+/// (in-place crypto keeps it near one copy of the package).
+const BACKUP_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+fn backup_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn create_private_empty(path: &Path) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map(|_| ())
+}
+
+/// Remove snapshot/staging leftovers from a crashed export/import.
+/// Called at startup before the pool opens.
+pub fn cleanup_stale_snapshots(config: &Config) {
+    let dir = data_dir(config);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".backup-snapshot-")
+                || name.starts_with(".backup-staged-")
+                || name.starts_with(".backup-import-")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
 const KDF_ITERATIONS: u32 = 600_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,12 +185,32 @@ fn derive_key_legacy(password: &str, salt: &[u8]) -> [u8; 32] {
 // Snapshot preparation (shared by export; import re-checks)
 // ---------------------------------------------------------------------------
 
-const BLOB_TABLES: &[(&str, &str, &str)] = &[
-    // (table, pk columns, blob column)
-    ("apple_accounts", "id", "session_blob"),
-    ("devices", "id", "pairing_blob"),
-    ("device_pairings", "udid, pairing_type", "pairing_blob"),
-    ("onboard_sessions", "id", "pairing_blob"),
+const BLOB_TABLES: &[(&str, &str, &str, &str)] = &[
+    // (table, pk columns, blob column, AAD context SQL expression)
+    (
+        "apple_accounts",
+        "id",
+        "session_blob",
+        "'apple_accounts.session_blob:' || lower(apple_id)",
+    ),
+    (
+        "devices",
+        "id",
+        "pairing_blob",
+        "'devices.pairing_blob:' || upper(udid)",
+    ),
+    (
+        "device_pairings",
+        "udid, pairing_type",
+        "pairing_blob",
+        "'device_pairings.pairing_blob:' || upper(udid) || ':' || pairing_type",
+    ),
+    (
+        "onboard_sessions",
+        "id",
+        "pairing_blob",
+        "'onboard_sessions.pairing_blob:' || id",
+    ),
 ];
 
 /// Re-encrypt every server-encrypted blob in the snapshot DB from
@@ -152,9 +221,10 @@ async fn reencrypt_blobs(
     from: &Crypto,
     to: &Crypto,
 ) -> Result<(), String> {
-    for (table, pk, column) in BLOB_TABLES {
+    for (table, pk, column, ctx_expr) in BLOB_TABLES {
         let rows = sqlx::query(&format!(
-            "SELECT {pk}, {column} AS blob FROM {table} WHERE {column} IS NOT NULL"
+            "SELECT {pk}, {column} AS blob, {ctx_expr} AS ctx FROM {table} \
+             WHERE {column} IS NOT NULL"
         ))
         .fetch_all(pool)
         .await
@@ -164,10 +234,11 @@ async fn reencrypt_blobs(
             if blob.is_empty() {
                 continue;
             }
+            let ctx: String = row.get("ctx");
             let plain = from
-                .decrypt(&blob)
+                .decrypt_with_context(&ctx, &blob)
                 .map_err(|_| format!("{table}.{column} 解密失败，备份中止"))?;
-            let encrypted = to.encrypt(&plain);
+            let encrypted = to.encrypt_with_context(&ctx, &plain);
             let pk_cols: Vec<&str> = pk.split(',').map(|c| c.trim()).collect();
             let where_clause = pk_cols
                 .iter()
@@ -201,14 +272,16 @@ async fn reencrypt_blobs(
             let bytes = BASE64_STANDARD
                 .decode(encoded)
                 .map_err(|_| "sideload_storage 值损坏，备份中止".to_string())?;
-            from.decrypt(&bytes)
+            from.decrypt_with_context(&crate::server::crypto::ctx_storage(&key), &bytes)
                 .map_err(|_| "sideload_storage 解密失败，备份中止".to_string())?
         } else {
             value.into_bytes()
         };
         let encrypted = format!(
             "enc:v1:{}",
-            BASE64_STANDARD.encode(to.encrypt(&plain))
+            BASE64_STANDARD.encode(
+                to.encrypt_with_context(&crate::server::crypto::ctx_storage(&key), &plain),
+            )
         );
         sqlx::query("UPDATE sideload_storage SET value = ? WHERE key = ?")
             .bind(&encrypted)
@@ -226,8 +299,10 @@ async fn strip_tokens(pool: &sqlx::SqlitePool) -> Result<(), String> {
     for stmt in [
         "DELETE FROM device_tokens",
         "DELETE FROM helper_admin_tokens",
-        "UPDATE onboard_sessions SET token_hash = '', code_hash = '', \
-         helper_token_hash = NULL, download_token_hash = NULL",
+        // Wizard sessions are worthless without their tokens, and
+        // blanking token_hash/code_hash would collide on the unique
+        // indexes (migration 007) with more than one session.
+        "DELETE FROM onboard_sessions",
         "DELETE FROM sideload_storage WHERE key LIKE '%xcode_auth_token%'",
     ] {
         sqlx::query(stmt)
@@ -242,10 +317,8 @@ async fn strip_tokens(pool: &sqlx::SqlitePool) -> Result<(), String> {
             "SELECT COUNT(*) FROM helper_admin_tokens",
         ),
         (
-            "onboard tokens",
-            "SELECT COUNT(*) FROM onboard_sessions WHERE token_hash != '' \
-             OR code_hash != '' OR helper_token_hash IS NOT NULL \
-             OR download_token_hash IS NOT NULL",
+            "onboard sessions",
+            "SELECT COUNT(*) FROM onboard_sessions",
         ),
         (
             "xcode tokens",
@@ -264,10 +337,10 @@ async fn strip_tokens(pool: &sqlx::SqlitePool) -> Result<(), String> {
 }
 
 async fn open_snapshot_pool(path: &Path) -> Result<sqlx::SqlitePool, String> {
-    let opts = format!("sqlite:{}", path.to_string_lossy())
-        .parse::<sqlx::sqlite::SqliteConnectOptions>()
-        .map_err(|e| e.to_string())?
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete);
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete)
+        .foreign_keys(true);
     sqlx::SqlitePool::connect_with(opts)
         .await
         .map_err(|e| e.to_string())
@@ -286,6 +359,12 @@ async fn snapshot_db(
         let _ = std::fs::remove_file(snap.with_extension("db-wal"));
         let _ = std::fs::remove_file(snap.with_extension("db-shm"));
     };
+    // Pre-create 0600: the snapshot contains token hashes and
+    // encrypted pairing/session blobs; a crash must not leave a
+    // world-readable copy (startup also sweeps leftovers).
+    if let Err(e) = create_private_empty(&snap) {
+        return Err(format!("数据库快照失败：{e}"));
+    }
     let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&state.db)
         .await;
@@ -367,6 +446,16 @@ async fn export_backup(
     if let Err(resp) = auth::require_admin_login(&headers) {
         return resp;
     }
+    let _backup_permit = match backup_semaphore().try_acquire() {
+        Ok(p) => p,
+        Err(_) => {
+            return auth::api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "backup_busy",
+                "已有备份导出/导入在进行，稍后再试",
+            )
+        }
+    };
     let bucket = format!("backup-export:{}", auth::client_ip(&headers));
     if !auth::rate_limit_ok(&bucket, 10, 3600) {
         return auth::api_error(
@@ -436,7 +525,7 @@ async fn export_backup(
         return auth::api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "backup_too_large",
-            "数据超过 200MB，先清理旧签名包再导出",
+            "数据超过 100MB，先清理旧签名包再导出",
         );
     }
 
@@ -457,28 +546,27 @@ async fn export_backup(
             }
         };
 
-    let mut files: Vec<(String, Vec<u8>)> = vec![(db_file_name(&state.config), db_bytes)];
-    if let Some((name, path, _)) = ipa_entry {
-        match std::fs::read(&path) {
-            Ok(bytes) => files.push((name, bytes)),
-            Err(e) => {
-                return auth::api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "backup_failed",
-                    format!("读取 sidebridge.ipa 失败，备份中止：{e}"),
-                )
-            }
-        }
+    // File table with sizes up front; the IPA is streamed into the
+    // plaintext buffer instead of being read into its own Vec.
+    enum Source {
+        Bytes(Vec<u8>),
+        Path(PathBuf, u64),
+    }
+    let mut files: Vec<(String, u64, Source)> =
+        vec![(db_file_name(&state.config), db_bytes.len() as u64, Source::Bytes(db_bytes))];
+    if let Some((name, path, len)) = ipa_entry {
+        files.push((name, len, Source::Path(path, len)));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    let total: usize = files.iter().map(|(_, b)| b.len()).sum();
-    if total > BACKUP_MAX_BYTES {
+    let total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total > BACKUP_MAX_BYTES as u64 {
         return auth::api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "backup_too_large",
-            "备份超过 200MB，先清理旧签名包再导出",
+            "备份超过 100MB，先清理旧签名包再导出",
         );
     }
+    let file_count = files.len();
 
     let manifest = BackupManifest {
         version: BACKUP_FORMAT_VERSION,
@@ -493,31 +581,58 @@ async fn export_backup(
         "hasLoginState": manifest.has_login_state,
         "tokensExcluded": true,
         "blobsReencrypted": true,
-        "files": files.iter().map(|(n, b)| serde_json::json!({"path": n, "size": b.len()})).collect::<Vec<_>>(),
+        "files": files.iter().map(|(n, len, _)| serde_json::json!({"path": n, "size": len})).collect::<Vec<_>>(),
     })
     .to_string();
-    let mut plain = Vec::with_capacity(total + manifest_json.len() + 1024);
+    let mut plain = Vec::with_capacity(total as usize + manifest_json.len() + 1024);
     plain.extend_from_slice(&(manifest_json.len() as u32).to_le_bytes());
     plain.extend_from_slice(manifest_json.as_bytes());
-    for (name, bytes) in &files {
+    for (name, len, source) in files {
         plain.extend_from_slice(&(name.len() as u32).to_le_bytes());
         plain.extend_from_slice(name.as_bytes());
-        plain.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        plain.extend_from_slice(bytes);
+        plain.extend_from_slice(&len.to_le_bytes());
+        match source {
+            Source::Bytes(bytes) => plain.extend_from_slice(&bytes),
+            Source::Path(path, expected) => {
+                use std::io::Read;
+                let copied = std::fs::File::open(&path)
+                    .and_then(|mut f| f.read_to_end(&mut plain));
+                match copied {
+                    Ok(n) if n as u64 == expected => {}
+                    Ok(_) => {
+                        return auth::api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "backup_failed",
+                            "sidebridge.ipa 在导出时发生变化，备份中止",
+                        )
+                    }
+                    Err(e) => {
+                        return auth::api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "backup_failed",
+                            format!("读取 sidebridge.ipa 失败，备份中止：{e}"),
+                        )
+                    }
+                }
+            }
+        }
     }
-    let encrypted = keys.container.encrypt(&plain);
-    let mut out = Vec::with_capacity(5 + 16 + 4 + encrypted.len());
-    out.extend_from_slice(b"SBBK2");
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&KDF_ITERATIONS.to_le_bytes());
-    out.extend_from_slice(&encrypted);
+    // Encrypt in place: peak memory stays near one package copy.
+    keys.container
+        .encrypt_in_place_with_context("sbbk-container", &mut plain);
+    let mut header = Vec::with_capacity(25);
+    header.extend_from_slice(b"SBBK2");
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&KDF_ITERATIONS.to_le_bytes());
+    plain.splice(0..0, header);
+    let out = plain;
     // Record the export time only after the package built cleanly.
     if let Err(e) = ops::record_backup_export(&state.db).await {
         tracing::warn!("record backup export time failed: {e}");
     }
     tracing::info!(
         "Backup exported ({} files, {} devices)",
-        files.len(),
+        file_count,
         device_count
     );
     (
@@ -558,59 +673,73 @@ fn percent_decode(raw: &str) -> String {
 
 struct ParsedBackup {
     version: u32,
-    files: Vec<(String, Vec<u8>)>,
+    /// Decrypted package; file contents are ranges into it (no
+    /// per-file copies).
+    plain: Vec<u8>,
+    files: Vec<(String, std::ops::Range<usize>)>,
     blob_crypto: Option<Crypto>, // None = legacy v1 (blobs untouched)
 }
 
-fn parse_backup(bytes: &[u8], password: &str) -> Result<ParsedBackup, BackupError> {
+impl ParsedBackup {
+    fn file_bytes(&self, range: &std::ops::Range<usize>) -> &[u8] {
+        &self.plain[range.clone()]
+    }
+}
+
+fn parse_backup(mut bytes: Vec<u8>, password: &str) -> Result<ParsedBackup, BackupError> {
     if bytes.len() > BACKUP_MAX_BYTES + 1024 * 1024 {
         return Err(BackupError::Corrupt("文件过大".into()));
     }
-    let (plain, blob_crypto) = if bytes.starts_with(b"SBBK2") {
-        if bytes.len() < 5 + 16 + 4 + 28 {
-            return Err(BackupError::Corrupt("文件太短".into()));
-        }
-        let salt = &bytes[5..21];
-        let iterations = u32::from_le_bytes(bytes[21..25].try_into().unwrap());
-        if !(100_000..=2_000_000).contains(&iterations) {
-            return Err(BackupError::Corrupt("KDF 参数不合法".into()));
-        }
-        let keys = derive_keys_v2(password, salt, iterations);
-        let plain = keys
-            .container
-            .decrypt(&bytes[25..])
-            .map_err(|_| BackupError::WrongPassword)?;
-        (plain, Some(keys.blob))
-    } else if bytes.starts_with(b"SBBK1") {
-        if bytes.len() < 5 + 16 + 28 {
-            return Err(BackupError::Corrupt("文件太短".into()));
-        }
-        let salt = &bytes[5..21];
-        let cipher = Crypto::new(derive_key_legacy(password, salt));
-        let plain = cipher
-            .decrypt(&bytes[21..])
-            .map_err(|_| BackupError::WrongPassword)?;
-        (plain, None)
-    } else {
-        return Err(BackupError::Corrupt("不是 SignBridge 备份文件".into()));
-    };
+    let (container_version, header_len, blob_crypto, container) =
+        if bytes.starts_with(b"SBBK2") {
+            if bytes.len() < 5 + 16 + 4 + 28 {
+                return Err(BackupError::Corrupt("文件太短".into()));
+            }
+            let salt = bytes[5..21].to_vec();
+            let iterations = u32::from_le_bytes(bytes[21..25].try_into().unwrap());
+            if !(100_000..=2_000_000).contains(&iterations) {
+                return Err(BackupError::Corrupt("KDF 参数不合法".into()));
+            }
+            let keys = derive_keys_v2(password, &salt, iterations);
+            (2u32, 25usize, Some(keys.blob), keys.container)
+        } else if bytes.starts_with(b"SBBK1") {
+            if bytes.len() < 5 + 16 + 28 {
+                return Err(BackupError::Corrupt("文件太短".into()));
+            }
+            let salt = bytes[5..21].to_vec();
+            let cipher = Crypto::new(derive_key_legacy(password, &salt));
+            (1u32, 21usize, None, cipher)
+        } else {
+            return Err(BackupError::Corrupt("不是 SignBridge 备份文件".into()));
+        };
+    // Decrypt in place inside the owned buffer.
+    let plain_range = container
+        .decrypt_in_place_with_context("sbbk-container", &mut bytes[header_len..])
+        .map_err(|_| BackupError::WrongPassword)?;
+    let plain_start = header_len + plain_range.start;
+    let plain_end = header_len + plain_range.end;
+    let plain = &bytes[plain_start..plain_end];
 
     let mut cursor = 0usize;
-    let take = |cursor: &mut usize, n: usize| -> Result<&[u8], BackupError> {
-        if plain.len() < *cursor + n {
+    let take = |cursor: &mut usize, n: usize| -> Result<std::ops::Range<usize>, BackupError> {
+        let end = cursor
+            .checked_add(n)
+            .ok_or_else(|| BackupError::Corrupt("内容大小溢出".into()))?;
+        if plain.len() < end {
             return Err(BackupError::Corrupt("内容截断".into()));
         }
-        let slice = &plain[*cursor..*cursor + n];
-        *cursor += n;
-        Ok(slice)
+        let range = *cursor..end;
+        *cursor = end;
+        Ok(range)
     };
+    let manifest_len_range = take(&mut cursor, 4)?;
     let manifest_len =
-        u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+        u32::from_le_bytes(plain[manifest_len_range].try_into().unwrap()) as usize;
     if manifest_len > 1024 * 1024 {
         return Err(BackupError::Corrupt("清单过大".into()));
     }
-    let manifest_bytes = take(&mut cursor, manifest_len)?;
-    let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)
+    let manifest_range = take(&mut cursor, manifest_len)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&plain[manifest_range])
         .map_err(|_| BackupError::Corrupt("清单不是合法 JSON".into()))?;
     let version = manifest
         .get("version")
@@ -625,49 +754,77 @@ fn parse_backup(bytes: &[u8], password: &str) -> Result<ParsedBackup, BackupErro
     if version == 0 {
         return Err(BackupError::Corrupt("清单缺少版本".into()));
     }
-    let manifest_files: Vec<(String, u64)> = manifest
-        .get("files")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| {
-                    Some((
-                        f.get("path")?.as_str()?.to_string(),
-                        f.get("size")?.as_u64()?,
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Manifest version must agree with the container that carried it.
+    if version != container_version {
+        return Err(BackupError::Corrupt(
+            "清单版本与备份容器版本不一致".into(),
+        ));
+    }
+    let manifest_files: Vec<(String, u64)> = match manifest.get("files").and_then(|v| v.as_array())
+    {
+        Some(arr) => {
+            let mut out = Vec::new();
+            for f in arr {
+                let path = f
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| BackupError::Corrupt("清单文件条目不合法".into()))?;
+                let size = f
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| BackupError::Corrupt("清单文件条目不合法".into()))?;
+                out.push((path.to_string(), size));
+            }
+            out
+        }
+        None => return Err(BackupError::Corrupt("清单缺少文件列表".into())),
+    };
 
-    let mut files = Vec::new();
+    let mut files: Vec<(String, std::ops::Range<usize>)> = Vec::new();
     let mut total: usize = 0;
     while cursor < plain.len() {
-        let name_len = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+        let name_len_range = take(&mut cursor, 4)?;
+        let name_len =
+            u32::from_le_bytes(plain[name_len_range].try_into().unwrap()) as usize;
         if name_len == 0 || name_len > 512 {
             return Err(BackupError::Corrupt("文件名不合法".into()));
         }
-        let name = String::from_utf8(take(&mut cursor, name_len)?.to_vec())
+        let name_range = take(&mut cursor, name_len)?;
+        let name = String::from_utf8(plain[name_range].to_vec())
             .map_err(|_| BackupError::Corrupt("文件名不是 UTF-8".into()))?;
-        let content_len =
-            u64::from_le_bytes(take(&mut cursor, 8)?.try_into().unwrap()) as usize;
-        total += content_len;
+        if files.iter().any(|(n, _)| n == &name) {
+            return Err(BackupError::Corrupt(format!("备份里有重复文件：{name}")));
+        }
+        let len_range = take(&mut cursor, 8)?;
+        let content_len_u64 = u64::from_le_bytes(plain[len_range].try_into().unwrap());
+        let content_len = usize::try_from(content_len_u64)
+            .map_err(|_| BackupError::Corrupt("内容大小溢出".into()))?;
+        total = total
+            .checked_add(content_len)
+            .ok_or_else(|| BackupError::Corrupt("内容总大小溢出".into()))?;
         if total > BACKUP_MAX_BYTES {
             return Err(BackupError::Corrupt("内容总大小超限".into()));
         }
-        let content = take(&mut cursor, content_len)?.to_vec();
-        files.push((name, content));
+        let content = take(&mut cursor, content_len)?;
+        files.push((
+            name,
+            plain_start + content.start..plain_start + content.end,
+        ));
     }
     // Manifest must match the actual payload exactly.
     if files.len() != manifest_files.len()
-        || files.iter().zip(manifest_files.iter()).any(|((name, bytes), (mname, msize))| {
-            name != mname || bytes.len() as u64 != *msize
-        })
+        || files
+            .iter()
+            .zip(manifest_files.iter())
+            .any(|((name, range), (mname, msize))| {
+                name != mname || (range.end - range.start) as u64 != *msize
+            })
     {
         return Err(BackupError::Corrupt("清单与内容不一致".into()));
     }
     Ok(ParsedBackup {
         version,
+        plain: bytes,
         files,
         blob_crypto,
     })
@@ -703,6 +860,16 @@ async fn import_backup(
         }
     };
 
+    let _backup_permit = match backup_semaphore().try_acquire() {
+        Ok(p) => p,
+        Err(_) => {
+            return fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "backup_busy",
+                "已有备份导出/导入在进行，稍后再试".into(),
+            )
+        }
+    };
     let bucket = format!("backup-import:{}", auth::client_ip(&headers));
     if !auth::rate_limit_check(&bucket, 10, 600) {
         return fail(
@@ -744,7 +911,18 @@ async fn import_backup(
             "file" => {
                 let mut field = field;
                 let mut written: usize = 0;
-                let mut file = match tokio::fs::File::create(&tmp_path).await {
+                if create_private_empty(&tmp_path).is_err() {
+                    return fail(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        "暂存上传失败".into(),
+                    );
+                }
+                let mut file = match tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&tmp_path)
+                    .await
+                {
                     Ok(f) => f,
                     Err(e) => {
                         return fail(
@@ -807,7 +985,7 @@ async fn import_backup(
         );
     };
 
-    let parsed = match parse_backup(&bytes, &password) {
+    let parsed = match parse_backup(bytes, &password) {
         Ok(p) => p,
         Err(BackupError::WrongPassword) => {
             auth::rate_limit_record_failure(&bucket);
@@ -825,20 +1003,27 @@ async fn import_backup(
 
     // Whitelist paths only; exactly one database file.
     let expected_db = db_file_name(&state.config);
-    let mut db_entry: Option<Vec<u8>> = None;
-    let mut ipa_entry: Option<Vec<u8>> = None;
-    for (name, content) in parsed.files {
-        if name == expected_db || name.ends_with(".db") && !name.contains('/') {
-            if db_entry.is_some() {
+    let mut db_range: Option<std::ops::Range<usize>> = None;
+    let mut ipa_range: Option<std::ops::Range<usize>> = None;
+    for (name, range) in &parsed.files {
+        if name == &expected_db || name.ends_with(".db") && !name.contains('/') {
+            if db_range.is_some() {
                 return fail(
                     StatusCode::BAD_REQUEST,
                     "backup_invalid",
                     "备份里有多个数据库文件".into(),
                 );
             }
-            db_entry = Some(content);
+            db_range = Some(range.clone());
         } else if name == "ipas/sidebridge.ipa" || name == "sidebridge.ipa" {
-            ipa_entry = Some(content);
+            if ipa_range.is_some() {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "backup_invalid",
+                    "备份里有多个 SideBridge 包".into(),
+                );
+            }
+            ipa_range = Some(range.clone());
         } else {
             return fail(
                 StatusCode::BAD_REQUEST,
@@ -847,7 +1032,7 @@ async fn import_backup(
             );
         }
     }
-    let Some(db_bytes) = db_entry else {
+    let Some(db_range) = db_range else {
         return fail(
             StatusCode::BAD_REQUEST,
             "backup_invalid",
@@ -857,7 +1042,7 @@ async fn import_backup(
 
     // Stage + validate the imported DB before it can replace live data.
     let staged = dir.join(format!(".backup-staged-{}.db", uuid::Uuid::new_v4()));
-    if std::fs::write(&staged, &db_bytes).is_err() {
+    if write_private_file(&staged, parsed.file_bytes(&db_range)).is_err() {
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -873,17 +1058,61 @@ async fn import_backup(
         if integrity != "ok" {
             return Err(format!("导入数据库完整性校验失败：{integrity}"));
         }
-        for table in ["devices", "apple_accounts", "apps", "jobs"] {
-            let found: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            )
-            .bind(table)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            if found.is_none() {
+        // Required tables + columns, migration ceiling, FK sanity:
+        // a DB from a newer build (or a foreign SQLite file that
+        // happens to have four table names) must not replace live data.
+        const REQUIRED: &[(&str, &[&str])] = &[
+            ("devices", &["id", "udid", "pairing_blob"]),
+            ("apple_accounts", &["id", "apple_id", "session_blob"]),
+            ("apps", &["id", "device_id", "bundle_id"]),
+            ("jobs", &["id", "app_id", "status"]),
+            ("device_pairings", &["udid", "pairing_type", "pairing_blob"]),
+            ("device_tokens", &["udid", "token_hash"]),
+            ("onboard_sessions", &["id", "token_hash", "code_hash"]),
+            ("sideload_storage", &["key", "value"]),
+            ("ops_state", &["key", "value"]),
+        ];
+        for (table, columns) in REQUIRED {
+            let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            if rows.is_empty() {
                 return Err(format!("导入数据库缺少 {table} 表，不是 SignBridge 备份"));
             }
+            let present: Vec<String> =
+                rows.iter().map(|r| r.get::<String, _>("name")).collect();
+            for col in *columns {
+                if !present.iter().any(|c| c == col) {
+                    return Err(format!(
+                        "导入数据库 {table} 表缺少 {col} 列，不是 SignBridge 备份"
+                    ));
+                }
+            }
+        }
+        let migration_max: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some(v) = migration_max {
+            if v > crate::server::db::KNOWN_MIGRATION_MAX {
+                return Err(format!(
+                    "导入数据库是更新版本（migration {v}）的，先升级服务器再导入"
+                ));
+            }
+        }
+        let fk_violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !fk_violations.is_empty() {
+            return Err(format!(
+                "导入数据库外键校验失败（{} 处），拒绝导入",
+                fk_violations.len()
+            ));
         }
         // Defense in depth: strip tokens again, re-encrypt blobs to
         // this server's secret (v2), fail closed on any error.
@@ -903,17 +1132,48 @@ async fn import_backup(
 
     // Park as pending; applied on next start before the pool opens,
     // after backing up the current data (apply_pending_import).
+    // Order matters: IPA first (or remove a stale pending IPA so a
+    // backup without one cannot mix with an older staged package),
+    // then DB, then the marker file as the commit point. Any write
+    // failure cleans up and reports failure — never success.
     let pending_db = dir.join("import-pending.db");
-    if std::fs::rename(&staged, &pending_db).is_err() {
+    let pending_ipa = dir.join("import-pending-sidebridge.ipa");
+    let marker = dir.join("import-pending.json");
+    let stage_pending = || -> std::io::Result<()> {
+        let _ = std::fs::remove_file(&marker);
+        match &ipa_range {
+            Some(range) => {
+                let tmp_ipa =
+                    dir.join(format!(".backup-staged-{}.ipa", uuid::Uuid::new_v4()));
+                write_private_file(&tmp_ipa, parsed.file_bytes(range))?;
+                std::fs::rename(&tmp_ipa, &pending_ipa)?;
+            }
+            None => {
+                let _ = std::fs::remove_file(&pending_ipa);
+            }
+        }
+        std::fs::rename(&staged, &pending_db)?;
+        let marker_json = serde_json::json!({
+            "version": parsed.version,
+            "hasIpa": ipa_range.is_some(),
+            "stagedAt": auth::now(),
+        })
+        .to_string();
+        let tmp_marker = dir.join(format!(".backup-staged-{}.json", uuid::Uuid::new_v4()));
+        write_private_file(&tmp_marker, marker_json.as_bytes())?;
+        std::fs::rename(&tmp_marker, &marker)?;
+        Ok(())
+    };
+    if let Err(e) = stage_pending() {
         let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(&pending_db);
+        let _ = std::fs::remove_file(&pending_ipa);
+        let _ = std::fs::remove_file(&marker);
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            "暂存导入失败".into(),
+            format!("暂存导入失败：{e}"),
         );
-    }
-    if let Some(ipa) = ipa_entry {
-        let _ = std::fs::write(dir.join("import-pending-sidebridge.ipa"), ipa);
     }
     tracing::info!("Backup import staged (format v{}); restart to apply", parsed.version);
     let note = if parsed.version == 1 {
@@ -940,15 +1200,47 @@ async fn import_backup(
 }
 
 /// Apply a staged import at startup, before the DB pool opens:
-/// back up current data into pre-import-<ts>/, then swap. On any
-/// failure the pending file is renamed aside and the old data runs.
+/// back up current data into pre-import-<ts>/, then swap. The
+/// marker file (import-pending.json) is the commit point written
+/// last by the import handler; a pending DB without a marker is a
+/// legacy staged import and is still applied. On any failure the
+/// previous data is restored from the pre-import backup, the
+/// pending files are renamed aside, and the outcome is recorded in
+/// import-result.json.
 pub fn apply_pending_import(config: &Config) {
     let dir = data_dir(config);
     let pending_db = dir.join("import-pending.db");
+    let pending_ipa = dir.join("import-pending-sidebridge.ipa");
+    let marker = dir.join("import-pending.json");
+    let record = |status: &str, detail: &str| {
+        let body = serde_json::json!({
+            "status": status,
+            "detail": detail,
+            "at": auth::now(),
+        })
+        .to_string();
+        let _ = write_private_file(&dir.join("import-result.json"), body.as_bytes());
+    };
     if !pending_db.exists() {
+        if marker.exists() {
+            tracing::error!("Backup import marker without pending DB; discarding");
+            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(&pending_ipa);
+            record("failed", "marker without pending db");
+        }
         return;
     }
+    let has_ipa = if marker.exists() {
+        std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("hasIpa").and_then(|h| h.as_bool()))
+            .unwrap_or_else(|| pending_ipa.exists())
+    } else {
+        pending_ipa.exists()
+    };
     let db_path = PathBuf::from(&config.storage.database_path);
+    let ipa_path = PathBuf::from(&config.storage.ipa_dir).join("sidebridge.ipa");
     let ts = auth::now();
     let backup_dir = dir.join(format!("pre-import-{ts}"));
     let apply = || -> std::io::Result<()> {
@@ -962,8 +1254,6 @@ pub fn apply_pending_import(config: &Config) {
                 )?;
             }
         }
-        let ipa_path =
-            PathBuf::from(&config.storage.ipa_dir).join("sidebridge.ipa");
         if ipa_path.exists() {
             std::fs::copy(&ipa_path, backup_dir.join("sidebridge.ipa"))?;
         }
@@ -975,25 +1265,58 @@ pub fn apply_pending_import(config: &Config) {
                 db_path.to_string_lossy()
             )));
         }
-        let pending_ipa = dir.join("import-pending-sidebridge.ipa");
-        if pending_ipa.exists() {
+        if has_ipa {
+            if !pending_ipa.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "pending IPA missing",
+                ));
+            }
             if let Some(parent) = ipa_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::rename(&pending_ipa, &ipa_path)?;
+        } else {
+            let _ = std::fs::remove_file(&pending_ipa);
         }
         Ok(())
     };
     match apply() {
-        Ok(()) => tracing::info!(
-            "Backup import applied; previous data backed up to {backup_dir:?}"
-        ),
+        Ok(()) => {
+            let _ = std::fs::remove_file(&marker);
+            record("applied", &format!("previous data in {backup_dir:?}"));
+            tracing::info!(
+                "Backup import applied; previous data backed up to {backup_dir:?}"
+            );
+        }
         Err(e) => {
-            tracing::error!("Backup import apply failed: {e}; keeping current data");
+            tracing::error!("Backup import apply failed: {e}; restoring previous data");
+            // Roll back from the pre-import backup.
+            for suffix in ["", "-wal", "-shm"] {
+                let saved =
+                    backup_dir.join(format!("{}{suffix}", db_file_name(config)));
+                let target =
+                    PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+                if saved.exists() {
+                    let _ = std::fs::copy(&saved, &target);
+                } else if suffix.is_empty() {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+            let saved_ipa = backup_dir.join("sidebridge.ipa");
+            if saved_ipa.exists() {
+                if let Some(parent) = ipa_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&saved_ipa, &ipa_path);
+            }
             let _ = std::fs::rename(
                 &pending_db,
                 dir.join(format!("import-failed-{ts}.db")),
             );
+            let _ = std::fs::remove_file(&pending_ipa);
+            let _ = std::fs::remove_file(&marker);
+            record("failed", &e.to_string());
         }
     }
 }
@@ -1023,7 +1346,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_garbage_and_wrong_password() {
-        assert!(parse_backup(b"not a backup", "password-12345").is_err());
+        assert!(parse_backup(b"not a backup".to_vec(), "password-12345").is_err());
         // Well-formed header, wrong password -> WrongPassword.
         let keys = derive_keys_v2("right-password-1", &[7u8; 16], 100_000);
         let manifest = serde_json::json!({"version":2,"files":[]}).to_string();
@@ -1036,11 +1359,46 @@ mod tests {
         out.extend_from_slice(&100_000u32.to_le_bytes());
         out.extend_from_slice(&keys.container.encrypt(&plain));
         assert!(matches!(
-            parse_backup(&out, "wrong-password-1"),
+            parse_backup(out.clone(), "wrong-password-1"),
             Err(BackupError::WrongPassword)
         ));
-        let parsed = parse_backup(&out, "right-password-1").unwrap();
+        let parsed = parse_backup(out, "right-password-1").unwrap();
         assert_eq!(parsed.version, 2);
         assert!(parsed.files.is_empty());
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_files_and_version_mismatch() {
+        let keys = derive_keys_v2("right-password-1", &[7u8; 16], 100_000);
+        let build = |manifest_version: u32| -> Vec<u8> {
+            let manifest = serde_json::json!({
+                "version": manifest_version,
+                "files": [
+                    {"path": "ipas/sidebridge.ipa", "size": 3},
+                    {"path": "ipas/sidebridge.ipa", "size": 3},
+                ],
+            })
+            .to_string();
+            let mut plain = Vec::new();
+            plain.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+            plain.extend_from_slice(manifest.as_bytes());
+            for _ in 0..2 {
+                let name = "ipas/sidebridge.ipa";
+                plain.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                plain.extend_from_slice(name.as_bytes());
+                plain.extend_from_slice(&3u64.to_le_bytes());
+                plain.extend_from_slice(b"ipa");
+            }
+            let mut out = Vec::new();
+            out.extend_from_slice(b"SBBK2");
+            out.extend_from_slice(&[7u8; 16]);
+            out.extend_from_slice(&100_000u32.to_le_bytes());
+            out.extend_from_slice(&keys.container.encrypt(&plain));
+            out
+        };
+        // Duplicate IPA entries rejected.
+        assert!(parse_backup(build(2), "right-password-1").is_err());
+        // Manifest v1 inside an SBBK2 container rejected.
+        assert!(parse_backup(build(1), "right-password-1").is_err());
     }
 }

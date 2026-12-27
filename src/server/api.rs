@@ -63,8 +63,9 @@ pub fn router(state: AppState) -> Router {
             "/sign",
             post(sign).layer(DefaultBodyLimit::max(SIGN_UPLOAD_LIMIT)),
         )
-        .route("/sign/{job_id}", get(sign_status))
+        .route("/sign/{job_id}", get(sign_status).delete(sign_cancel))
         .route("/sign/{job_id}/download", get(sign_download))
+        .route("/sign/{job_id}/cancel", post(sign_cancel))
         .route("/device/resign-sb", post(resign_sb))
         .route("/device/token/revoke", post(revoke_own_token))
         .with_state(state)
@@ -163,12 +164,14 @@ fn portal_error(context: &str, err: impl std::fmt::Display) -> Response {
 // Account / session helpers (same pattern as the Leptos server functions)
 // ---------------------------------------------------------------------------
 
-/// The primary account: earliest inserted, consistently across the
-/// client API, wizard and helper (scheduler jobs carry their own
-/// account_id). Team choice is likewise unified via pick_team.
+/// The explicit primary account (migration 008 is_primary, earliest
+/// row as fallback), consistently across the client API, wizard and
+/// helper (scheduler jobs carry their own account_id). Team choice
+/// is likewise unified via pick_team.
 pub(crate) async fn first_account(state: &AppState) -> Result<Option<(AccountRow, Vec<u8>)>, Response> {
     let row = sqlx::query(
-        "SELECT id, apple_id, team_id, team_name FROM apple_accounts ORDER BY rowid LIMIT 1",
+        "SELECT id, apple_id, team_id, team_name FROM apple_accounts \
+         ORDER BY is_primary DESC, rowid ASC LIMIT 1",
     )
     .fetch_optional(&state.db)
     .await
@@ -297,9 +300,15 @@ struct StatusSnapshot {
     team_id: Option<String>,
     team_name: Option<String>,
     team_type: Option<&'static str>,
-    session_valid: bool,
+    /// None = never successfully probed (unknown, not "invalid").
+    session_valid: Option<bool>,
     usage: Option<Value>,
+    /// Last successful probe.
     at: i64,
+    /// Last probe attempt (throttles retries after a failure).
+    attempted_at: i64,
+    /// Last probe error, when serving stale data.
+    error: Option<String>,
 }
 
 const STATUS_SNAPSHOT_TTL_SECS: i64 = 60;
@@ -332,7 +341,13 @@ async fn status_snapshot(
         .clone()
         .filter(|s| s.account_id == row.id);
     if let Some(snap) = &cached {
-        if auth::now() - snap.at < STATUS_SNAPSHOT_TTL_SECS {
+        let fresh = if snap.error.is_none() {
+            auth::now() - snap.at < STATUS_SNAPSHOT_TTL_SECS
+        } else {
+            // Failed probe: retry at most every 15s, serve stale.
+            auth::now() - snap.attempted_at < 15
+        };
+        if fresh {
             return cached;
         }
     }
@@ -350,8 +365,9 @@ async fn status_snapshot(
         }
     }
     let _guard = RefreshGuard;
-    // Never queue behind signing: busy portal = serve stale.
-    let Ok(_portal_guard) = auth::portal_lock().try_lock() else {
+    // Never queue behind signing (or jump the portal queue): busy
+    // portal = serve stale.
+    let Some(_portal_guard) = auth::try_acquire_portal_lock() else {
         return cached;
     };
     let enrich = async {
@@ -398,20 +414,33 @@ async fn status_snapshot(
                 team_id: Some(team.team_id),
                 team_name: team.name,
                 team_type: ty,
-                session_valid: true,
+                session_valid: Some(true),
                 usage: usage_value,
                 at: auth::now(),
+                attempted_at: auth::now(),
+                error: None,
             }
         }
-        _ => StatusSnapshot {
-            account_id: row.id.clone(),
-            team_id: row.team_id.clone(),
-            team_name: row.team_name.clone(),
-            team_type: None,
-            session_valid: false,
-            usage: None,
-            // Failure snapshots expire sooner (retry in ~15s).
-            at: auth::now() - (STATUS_SNAPSHOT_TTL_SECS - 15),
+        // Probe failed/timed out: keep the last good snapshot marked
+        // stale with the error instead of overwriting it with a
+        // fabricated "session invalid".
+        _ => match cached.clone() {
+            Some(mut snap) => {
+                snap.attempted_at = auth::now();
+                snap.error = Some("状态刷新失败，显示的是上次成功的数据".to_string());
+                snap
+            }
+            None => StatusSnapshot {
+                account_id: row.id.clone(),
+                team_id: row.team_id.clone(),
+                team_name: row.team_name.clone(),
+                team_type: None,
+                session_valid: None,
+                usage: None,
+                at: 0,
+                attempted_at: auth::now(),
+                error: Some("状态刷新失败".to_string()),
+            },
         },
     };
     *status_snapshot_cell()
@@ -466,8 +495,22 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .and_then(|s| s.team_name.clone())
         .or_else(|| row.team_name.clone());
     let team_type = snapshot.as_ref().and_then(|s| s.team_type);
-    let session_valid = snapshot.as_ref().map(|s| s.session_valid);
+    let session_valid = snapshot.as_ref().and_then(|s| s.session_valid);
+    let session_stale = snapshot
+        .as_ref()
+        .map(|s| s.error.is_some() || auth::now() - s.at >= STATUS_SNAPSHOT_TTL_SECS)
+        .unwrap_or(true);
+    let session_error = snapshot.as_ref().and_then(|s| s.error.clone());
     let live_usage = snapshot.as_ref().and_then(|s| s.usage.clone());
+    let account_count = crate::server::db::account_count(&state.db).await;
+    let latest_login = crate::server::apple_login::latest_login(&state).await;
+    let (login_key, login_progress) = match &latest_login {
+        Some(l) => (
+            json!(l.key),
+            crate::server::apple_login::login_progress_json(&l.progress),
+        ),
+        None => (Value::Null, Value::Null),
+    };
     let notices = ops::notices(&state, live_usage).await;
 
     let team = match (team_id, team_name) {
@@ -481,9 +524,18 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
     Json(json!({
         "loggedIn": true,
-        "account": { "appleID": auth::mask_email(&row.apple_id), "identifier": row.id },
+        "account": {
+            "appleID": auth::mask_email(&row.apple_id),
+            "identifier": row.id,
+            "primary": true,
+            "accountCount": account_count,
+        },
         "team": team,
         "sessionValid": session_valid,
+        "sessionStale": session_stale,
+        "sessionError": session_error,
+        "loginKey": login_key,
+        "loginProgress": login_progress,
         "deviceAuth": device_auth,
         "deviceTokenRequired": true,
         "sidebridge": sidebridge,
@@ -544,14 +596,22 @@ fn profile_cache() -> &'static Mutex<HashMap<String, CachedProfile>> {
 }
 
 fn profile_cache_key(apple_id: &str, team_id: Option<&str>, item: &RefreshItem) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        apple_id,
+    // JSON array encoding: comma-joined lists collide (["a,b"] vs
+    // ["a","b"]); sorted+deduped so order doesn't fragment the cache.
+    let norm = |v: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = v.iter().map(|s| s.trim().to_string()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+    serde_json::json!([
+        apple_id.trim().to_lowercase(),
         team_id.unwrap_or(""),
         item.bundle_identifier,
-        item.app_groups.join(","),
-        item.entitlement_keys.join(",")
-    )
+        norm(&item.app_groups),
+        norm(&item.entitlement_keys),
+    ])
+    .to_string()
 }
 
 fn cached_profile(key: &str) -> Option<String> {
@@ -610,8 +670,149 @@ fn store_cached_profile(key: String, profile_b64: String, profile_bytes: &[u8]) 
 
 /// Drop cached signed packages. Called after any certificate
 /// revocation: packages signed with a revoked certificate are dead.
+fn sign_cache_generation() -> &'static std::sync::atomic::AtomicU64 {
+    static GEN: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+    GEN.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
 pub(crate) fn clear_sign_cache(state: &AppState) {
+    // Bump first: a cache hit copying concurrently with a revocation
+    // observes the generation change and discards the stale package.
+    sign_cache_generation().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(sign_cache_dir(state));
+}
+
+/// Per-device + global sign admission: concurrent jobs, hourly rate,
+/// and a disk-space waterline, checked before any upload is read.
+fn check_sign_limits(state: &AppState, udid: Option<&str>, kind: &str) -> Result<(), Response> {
+    let who = udid.unwrap_or("management");
+    let (max_per_hour, bucket) = if kind == "sidebridge" {
+        (6, format!("resign-sb:{who}"))
+    } else {
+        (10, format!("sign:{who}"))
+    };
+    if !auth::rate_limit_ok(&bucket, max_per_hour, 3600) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "签名太频繁，稍后再试",
+        ));
+    }
+    let (mine, total) = {
+        let jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        let active: Vec<&SignJob> = jobs
+            .values()
+            .filter(|j| matches!(j.status, "queued" | "running"))
+            .collect();
+        (
+            active.iter().filter(|j| j.udid.as_deref() == udid).count(),
+            active.len(),
+        )
+    };
+    if mine >= 2 {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "sign_queue_full",
+            "这台设备已有 2 个签名任务在排队/运行，等它们结束再签",
+        ));
+    }
+    if total >= 8 {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sign_queue_full",
+            "签名队列已满，稍后再试",
+        ));
+    }
+    if let Some(free) = free_disk_bytes(&PathBuf::from(&state.config.storage.ipa_dir)) {
+        if free < 1024 * 1024 * 1024 {
+            return Err(api_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "disk_full",
+                "服务器磁盘空间不足（剩余不到 1GB），请管理员清理",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn free_disk_bytes(path: &PathBuf) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let avail_kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kb * 1024)
+}
+
+fn download_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
+/// Stream a file as the response body with a bounded number of
+/// concurrent downloads (never whole-IPA in memory).
+pub(crate) async fn stream_file_response(
+    path: PathBuf,
+    filename: &str,
+) -> Result<Response, Response> {
+    let permit = download_semaphore().try_acquire().map_err(|_| {
+        api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "download_busy",
+            "同时下载太多，稍后再试",
+        )
+    })?;
+    let file = tokio::fs::File::open(&path).await.map_err(|_| {
+        api_error(
+            StatusCode::GONE,
+            "job_expired",
+            "已签安装包已过期清理，请重新签名",
+        )
+    })?;
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    // Hold the permit for the life of the stream.
+    let stream = async_stream_with_permit(file, permit);
+    let body = axum::body::Body::from_stream(stream);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn async_stream_with_permit(
+    file: tokio::fs::File,
+    permit: tokio::sync::SemaphorePermit<'static>,
+) -> impl futures_core::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    // ReaderStream + permit held in the stream state via map closure
+    // capture: use tokio_util and keep permit alive alongside.
+    struct Held {
+        inner: tokio_util::io::ReaderStream<tokio::fs::File>,
+        _permit: tokio::sync::SemaphorePermit<'static>,
+    }
+    impl futures_core::Stream for Held {
+        type Item = Result<axum::body::Bytes, std::io::Error>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::pin::Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+    Held {
+        inner: tokio_util::io::ReaderStream::new(file),
+        _permit: permit,
+    }
 }
 
 /// Drop cached profiles and signed packages. Called after a device
@@ -643,9 +844,10 @@ async fn refresh_profiles(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
-        return resp;
-    }
+    let device_udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let req: RefreshRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
@@ -668,9 +870,15 @@ async fn refresh_profiles(
     }
     let mut seen_bundles = std::collections::HashSet::new();
     for item in &req.items {
-        let bundle = item.bundle_identifier.trim();
-        if bundle.is_empty()
+        // Reject surrounding whitespace instead of validating the
+        // trimmed value and then using the raw one downstream.
+        let bundle = item.bundle_identifier.as_str();
+        if bundle != bundle.trim()
+            || bundle.is_empty()
             || bundle.len() > 255
+            || bundle.starts_with(['.', '-'])
+            || bundle.ends_with(['.', '-'])
+            || bundle.contains("..")
             || !bundle
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -680,6 +888,17 @@ async fn refresh_profiles(
         }
         if item.app_groups.len() > 20 || item.entitlement_keys.len() > 50 {
             return bad_request("appGroups/entitlementKeys 太多");
+        }
+        for group in &item.app_groups {
+            if group != group.trim()
+                || group.is_empty()
+                || group.len() > 255
+                || !group
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                return bad_request(format!("appGroup 不合法：{group}"));
+            }
         }
     }
 
@@ -770,16 +989,43 @@ async fn refresh_profiles(
         return refresh_failure(&state, "list app ids（已自动重试 3 次）", e).await;
     }
 
-    for (index, item) in req.items.iter().enumerate() {
-        if profiles[index].is_some() {
-            continue;
-        }
+    // New AppIDs created by this request, for quota + rollback.
+    let mut created_app_ids: Vec<(String, String)> = Vec::new();
+    let loop_result: Result<(), Response> = 'items: {
+        for (index, item) in req.items.iter().enumerate() {
+            if profiles[index].is_some() {
+                continue;
+            }
         let mut app_id = match existing
             .iter()
             .find(|a| a.identifier == item.bundle_identifier)
         {
             Some(found) => found.clone(),
             None => {
+                // Per-device new-AppID quota + audit: a device token
+                // must not burn the team's 7-day AppID allowance on
+                // arbitrary bundle ids.
+                let quota_key = format!(
+                    "appid-new:{}",
+                    device_udid.as_deref().unwrap_or("management")
+                );
+                if created_app_ids.len() >= 3
+                    || !auth::rate_limit_ok(&quota_key, 5, 7 * 86400)
+                {
+                    break 'items Err(api_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "app_id_quota",
+                        "新建 AppID 太频繁（每台设备 7 天最多 5 个、单次最多 3 个），稍后再试",
+                    ));
+                }
+                info!(
+                    "API refresh-profiles: device {} creating AppID {}",
+                    device_udid
+                        .as_deref()
+                        .map(auth::mask_tail)
+                        .unwrap_or_else(|| "management".to_string()),
+                    item.bundle_identifier
+                );
                 let name = if item.name.is_empty() {
                     item.bundle_identifier.as_str()
                 } else {
@@ -789,14 +1035,22 @@ async fn refresh_profiles(
                     .add_app_id(&team, name, &item.bundle_identifier, DeveloperDeviceType::Ios)
                     .await
                 {
-                    Ok(created) => created,
+                    Ok(created) => {
+                        created_app_ids.push((
+                            created.app_id_id.clone(),
+                            item.bundle_identifier.clone(),
+                        ));
+                        created
+                    }
                     Err(e) => {
-                        return refresh_failure(
-                            &state,
-                            &format!("add app id {}", item.bundle_identifier),
-                            e,
-                        )
-                        .await;
+                        break 'items Err(
+                            refresh_failure(
+                                &state,
+                                &format!("add app id {}", item.bundle_identifier),
+                                e,
+                            )
+                            .await,
+                        );
                     }
                 }
             }
@@ -809,7 +1063,9 @@ async fn refresh_profiles(
                 .any(|k| k == "com.apple.security.application-groups");
         if wants_groups {
             if let Err(e) = app_id.ensure_group_feature(&mut session, &team).await {
-                return refresh_failure(&state, "enable app group feature", e).await;
+                break 'items Err(
+                    refresh_failure(&state, "enable app group feature", e).await,
+                );
             }
             for group_id in &item.app_groups {
                 let group_name = if item.name.is_empty() {
@@ -822,13 +1078,29 @@ async fn refresh_profiles(
                     .await
                 {
                     Ok(g) => g,
-                    Err(e) => return refresh_failure(&state, &format!("ensure app group {group_id}"), e).await,
+                    Err(e) => {
+                        break 'items Err(
+                            refresh_failure(
+                                &state,
+                                &format!("ensure app group {group_id}"),
+                                e,
+                            )
+                            .await,
+                        )
+                    }
                 };
                 if let Err(e) = session
                     .assign_app_group(&team, &group, &app_id, DeveloperDeviceType::Ios)
                     .await
                 {
-                    return refresh_failure(&state, &format!("assign app group {group_id}"), e).await;
+                    break 'items Err(
+                        refresh_failure(
+                            &state,
+                            &format!("assign app group {group_id}"),
+                            e,
+                        )
+                        .await,
+                    );
                 }
             }
         }
@@ -856,7 +1128,7 @@ async fn refresh_profiles(
                         .await;
                         match auth::acquire_portal_lock().await {
                             Ok(guard) => portal_guard = Some(guard),
-                            Err(_) => return auth::portal_busy_response(),
+                            Err(_) => break 'items Err(auth::portal_busy_response()),
                         }
                     } else {
                         break;
@@ -867,15 +1139,17 @@ async fn refresh_profiles(
         let profile = match profile {
             Some(p) => p,
             None => {
-                return refresh_failure(
-                    &state,
-                    &format!(
-                        "download profile for {}（已自动重试 3 次）",
-                        item.bundle_identifier
-                    ),
-                    profile_err.unwrap(),
-                )
-                .await;
+                break 'items Err(
+                    refresh_failure(
+                        &state,
+                        &format!(
+                            "download profile for {}（已自动重试 3 次）",
+                            item.bundle_identifier
+                        ),
+                        profile_err.unwrap(),
+                    )
+                    .await,
+                );
             }
         };
         info!(
@@ -894,6 +1168,25 @@ async fn refresh_profiles(
             "bundleIdentifier": item.bundle_identifier,
             "profileDataBase64": profile_b64,
         }));
+        }
+        Ok(())
+    };
+    if let Err(resp) = loop_result {
+        // Roll back AppIDs created by this request so a half-failed
+        // refresh does not leave orphan AppIDs behind.
+        for (app_id_id, bundle) in created_app_ids {
+            match session
+                .delete_app_id(&team, &app_id_id, DeveloperDeviceType::Ios)
+                .await
+            {
+                Ok(()) => info!("API refresh-profiles: rolled back AppID {bundle}"),
+                Err(e) => warn!(
+                    "API refresh-profiles: rollback delete AppID {bundle} failed: {}",
+                    auth::redact_sensitive(&e.to_string())
+                ),
+            }
+        }
+        return resp;
     }
 
     let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
@@ -906,7 +1199,7 @@ async fn refresh_profiles(
 
 #[derive(Clone)]
 struct SignJob {
-    status: &'static str, // queued | running | done | failed
+    status: &'static str, // queued | running | done | failed | cancelled
     error: Option<Value>,
     bundle_id: Option<String>,
     created_at: i64,
@@ -914,6 +1207,34 @@ struct SignJob {
     kind: &'static str, // "upload" | "sidebridge"
     udid: Option<String>,
     confirm_cert_risk: bool,
+    cancel_requested: bool,
+}
+
+pub(crate) fn sign_job_cancel_requested(job_id: &str) -> bool {
+    sign_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(job_id)
+        .map(|j| j.cancel_requested)
+        .unwrap_or(false)
+}
+
+/// Drop in-memory sign jobs for a deleted device (dirs included).
+pub(crate) fn purge_sign_jobs_for_udid(udid: &str) {
+    let mut dirs = Vec::new();
+    {
+        let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        jobs.retain(|_, job| {
+            let keep = job.udid.as_deref() != Some(udid);
+            if !keep {
+                dirs.push(job.dir.clone());
+            }
+            keep
+        });
+    }
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 fn sign_jobs() -> &'static Arc<Mutex<HashMap<String, SignJob>>> {
@@ -921,52 +1242,150 @@ fn sign_jobs() -> &'static Arc<Mutex<HashMap<String, SignJob>>> {
     JOBS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
-/// In-flight sign registry keyed by package cache key, registered
-/// in the request handler BEFORE the certificate check: a duplicate
-/// of a sign already running skips the cert check (which would
-/// otherwise queue on the portal lock and fail portal_busy) and
-/// dedupes onto the first sign's result instead.
-fn sign_inflight() -> &'static Mutex<HashMap<String, usize>> {
-    static INFLIGHT: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+/// In-flight sign registry keyed by package cache key + confirm
+/// flag (a follower that did not confirm cert risk must never ride
+/// on a leader that did, or vice versa). Registered in the request
+/// handler BEFORE the certificate check. The leader broadcasts its
+/// outcome; followers wait on that instead of polling a count —
+/// a leader failure wakes them immediately with the error instead
+/// of leaving them (or a self-resign follower) waiting 600s.
+#[derive(Clone)]
+enum InflightState {
+    Running,
+    Done,
+    Failed(String),
+}
+
+struct InflightEntry {
+    followers: usize,
+    tx: tokio::sync::watch::Sender<InflightState>,
+}
+
+fn sign_inflight() -> &'static Mutex<HashMap<String, InflightEntry>> {
+    static INFLIGHT: OnceLock<Mutex<HashMap<String, InflightEntry>>> = OnceLock::new();
     INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) struct SignInflightGuard {
     key: String,
     pub leader: bool,
+    rx: tokio::sync::watch::Receiver<InflightState>,
+    finished: bool,
 }
 
-pub(crate) fn register_sign_inflight(key: String) -> SignInflightGuard {
+pub(crate) fn register_sign_inflight(key: String, confirm_cert_risk: bool) -> SignInflightGuard {
+    let key = format!("{key}:confirm={confirm_cert_risk}");
     let mut map = sign_inflight().lock().unwrap_or_else(|p| p.into_inner());
-    let count = map.entry(key.clone()).or_insert(0);
-    let leader = *count == 0;
-    *count += 1;
-    SignInflightGuard { key, leader }
+    match map.get_mut(&key) {
+        Some(entry) => {
+            entry.followers += 1;
+            SignInflightGuard {
+                key,
+                leader: false,
+                rx: entry.tx.subscribe(),
+                finished: false,
+            }
+        }
+        None => {
+            let (tx, rx) = tokio::sync::watch::channel(InflightState::Running);
+            map.insert(key.clone(), InflightEntry { followers: 0, tx });
+            SignInflightGuard {
+                key,
+                leader: true,
+                rx,
+                finished: false,
+            }
+        }
+    }
 }
 
-fn sign_inflight_count(key: &str) -> usize {
-    sign_inflight()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(key)
-        .copied()
-        .unwrap_or(0)
+impl SignInflightGuard {
+    /// Leader reports its outcome to followers and frees the key so
+    /// the next duplicate becomes a fresh leader.
+    pub(crate) fn finish(&mut self, result: &Result<String, String>) {
+        if !self.leader || self.finished {
+            return;
+        }
+        self.finished = true;
+        let state = match result {
+            Ok(_) => InflightState::Done,
+            Err(e) => InflightState::Failed(auth::redact_sensitive(e)),
+        };
+        let mut map = sign_inflight().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.remove(&self.key) {
+            let _ = entry.tx.send(state);
+        }
+    }
+
+    /// Follower waits for the leader outcome (bounded, cancellable
+    /// via `cancelled`). Err carries the leader's failure message.
+    pub(crate) async fn wait_leader(
+        &mut self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            match &*self.rx.borrow() {
+                InflightState::Done => return Ok(()),
+                InflightState::Failed(msg) => {
+                    return Err(format!("同包签名失败：{msg}"));
+                }
+                InflightState::Running => {}
+            }
+            if cancelled() {
+                return Err("sign_cancelled".to_string());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("等待同包签名超时，请稍后重试".to_string());
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.rx.changed(),
+            )
+            .await;
+        }
+    }
 }
 
 impl Drop for SignInflightGuard {
     fn drop(&mut self) {
         let mut map = sign_inflight().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = map.get_mut(&self.key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.key);
+        if self.leader {
+            if !self.finished {
+                if let Some(entry) = map.remove(&self.key) {
+                    let _ = entry
+                        .tx
+                        .send(InflightState::Failed("签名任务中断".to_string()));
+                }
             }
+        } else if let Some(entry) = map.get_mut(&self.key) {
+            entry.followers = entry.followers.saturating_sub(1);
         }
     }
 }
 
 /// Remove orphaned job/session directories (restart leftovers,
 /// expired wizard sessions) and enforce the sign-cache disk cap.
+/// Throttled background cleanup: request handlers must not scan
+/// directories synchronously.
+pub(crate) fn spawn_background_cleanup(state: &AppState) {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = auth::now();
+    let last = LAST.load(std::sync::atomic::Ordering::SeqCst);
+    if now - last < 3600
+        || LAST
+            .compare_exchange(last, now, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        cleanup_expired_jobs();
+        cleanup_orphan_dirs(&state);
+    });
+}
+
 pub fn cleanup_orphan_dirs(state: &AppState) {
     let now = std::time::SystemTime::now();
     let known: std::collections::HashSet<PathBuf> = sign_jobs()
@@ -975,11 +1394,24 @@ pub fn cleanup_orphan_dirs(state: &AppState) {
         .values()
         .map(|j| j.dir.clone())
         .collect();
-    for (subdir, max_age_secs) in [("sign-jobs", 24 * 3600u64), ("onboard", 48 * 3600)] {
+    for (subdir, max_age_secs) in [
+        ("sign-jobs", 24 * 3600u64),
+        ("onboard", 48 * 3600),
+        ("tmp", 24 * 3600),
+    ] {
         let base = PathBuf::from(&state.config.storage.ipa_dir).join(subdir);
         if let Ok(entries) = std::fs::read_dir(&base) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                // Symlinks are unlinked, never followed into.
+                if entry
+                    .file_type()
+                    .map(|t| t.is_symlink())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
                 if !path.is_dir() || known.contains(&path) {
                     continue;
                 }
@@ -1007,7 +1439,11 @@ fn dir_size(path: &PathBuf) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
+            // symlink_metadata: never follow links out of the cache.
+            if let Ok(meta) = entry.path().symlink_metadata() {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 total += if meta.is_dir() {
                     dir_size(&entry.path())
                 } else {
@@ -1026,6 +1462,7 @@ fn enforce_sign_cache_cap(state: &AppState) {
     };
     let mut dirs: Vec<(i64, u64, PathBuf)> = entries
         .flatten()
+        .filter(|e| !e.file_type().map(|t| t.is_symlink()).unwrap_or(false))
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .map(|p| {
@@ -1054,7 +1491,10 @@ fn cleanup_expired_jobs() {
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.retain(|_, job| {
-            let keep = now - job.created_at < SIGN_JOB_RETENTION_SECS;
+            // Only terminal jobs expire; queued/running are never
+            // deleted out from under the worker by age.
+            let terminal = matches!(job.status, "done" | "failed" | "cancelled");
+            let keep = !terminal || now - job.created_at < SIGN_JOB_RETENTION_SECS;
             if !keep {
                 expired_dirs.push(job.dir.clone());
             }
@@ -1103,8 +1543,10 @@ async fn sign(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    cleanup_expired_jobs();
-    cleanup_orphan_dirs(&state);
+    if let Err(resp) = check_sign_limits(&state, udid.as_deref(), "upload") {
+        return resp;
+    }
+    spawn_background_cleanup(&state);
 
     // Fail fast when there is no account to sign with.
     let account_row = match first_account(&state).await {
@@ -1270,6 +1712,7 @@ async fn sign(
                     kind: "upload",
                     udid,
                     confirm_cert_risk,
+                    cancel_requested: false,
                 },
             );
             drop(jobs);
@@ -1286,6 +1729,7 @@ async fn sign(
     // dedupes onto the leader's result in sign_ipa).
     let inflight = register_sign_inflight(
         cache_key.clone().unwrap_or_else(|| format!("job:{job_id}")),
+        confirm_cert_risk,
     );
 
     // Without explicit confirmation signing never revokes a certificate.
@@ -1325,6 +1769,7 @@ async fn sign(
                 kind: "upload",
                 udid,
                 confirm_cert_risk,
+                cancel_requested: false,
             },
         );
     }
@@ -1349,16 +1794,46 @@ async fn run_sign_job(
     job_id: String,
     ipa_path: PathBuf,
     dir: PathBuf,
-    _inflight: Option<SignInflightGuard>,
+    mut inflight: Option<SignInflightGuard>,
 ) {
+    if sign_job_cancel_requested(&job_id) {
+        set_job(&job_id, |j| j.status = "cancelled");
+        if let Some(guard) = inflight.as_mut() {
+            guard.finish(&Err("sign_cancelled".to_string()));
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return;
+    }
     set_job(&job_id, |j| j.status = "running");
     let job = get_job(&job_id);
     let confirm_cert_risk = job.as_ref().map(|j| j.confirm_cert_risk).unwrap_or(false);
     // Self-resign always really signs; only plain uploads may reuse a
     // cached signed package.
     let use_cache = job.map(|j| j.kind != "sidebridge").unwrap_or(true);
-    match sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk, use_cache).await {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20 * 60),
+        sign_ipa_guarded(
+            &state,
+            &ipa_path,
+            &dir,
+            confirm_cert_risk,
+            use_cache,
+            inflight.as_mut(),
+            Some(&job_id),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| Err("签名超时（20 分钟），请重试".to_string()));
+    if let Some(guard) = inflight.as_mut() {
+        guard.finish(&result);
+    }
+    match result {
         Ok(bundle_id) => {
+            if sign_job_cancel_requested(&job_id) {
+                set_job(&job_id, |j| j.status = "cancelled");
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return;
+            }
             info!(
                 "API sign job {} done: {bundle_id}",
                 auth::mask_tail(&job_id)
@@ -1368,6 +1843,10 @@ async fn run_sign_job(
                 j.status = "done";
                 j.bundle_id = Some(bundle_id);
             });
+        }
+        Err(message) if message == "sign_cancelled" => {
+            set_job(&job_id, |j| j.status = "cancelled");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
         }
         Err(message) => {
             warn!("API sign job {} failed: {}", auth::mask_tail(&job_id), auth::redact_sensitive(&message));
@@ -1395,7 +1874,14 @@ pub(crate) const FREE_TEAM_CERT_LIMIT: usize = 2;
 async fn cert_full_without_own_cert(state: &AppState) -> Result<bool, Response> {
     // Fresh snapshot below the free limit settles it without
     // touching Apple or the portal lock.
-    if let Some(cached) = crate::server::onboard::cert_status_cached() {
+    let account_id = match first_account(state).await {
+        Ok(Some((row, _))) => Some(row.id),
+        _ => None,
+    };
+    if let Some(cached) = account_id
+        .as_deref()
+        .and_then(crate::server::onboard::cert_status_cached_for)
+    {
         if let Some(count) = cached.get("certCount").and_then(|v| v.as_u64()) {
             if (count as usize) < FREE_TEAM_CERT_LIMIT {
                 return Ok(false);
@@ -1480,6 +1966,7 @@ async fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<String> {
+    let generation = sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst);
     let cache_dir = sign_cache_dir(state).join(key);
     let signed_at: i64 = tokio::fs::read_to_string(cache_dir.join("signed_at.txt"))
         .await
@@ -1493,8 +1980,15 @@ async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<St
     let bundle_id = tokio::fs::read_to_string(cache_dir.join("bundle_id.txt"))
         .await
         .ok()?;
-    let bytes = tokio::fs::read(cache_dir.join("signed.ipa")).await.ok()?;
-    write_atomic(&dir.join("signed.ipa"), &bytes).await.ok()?;
+    // Stream-copy via temp + rename; never whole package in memory.
+    let tmp = dir.join(format!("signed.ipa.tmp-{}", uuid::Uuid::new_v4()));
+    tokio::fs::copy(cache_dir.join("signed.ipa"), &tmp).await.ok()?;
+    // A revocation clearing the cache mid-copy invalidates the hit.
+    if sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst) != generation {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+    tokio::fs::rename(&tmp, dir.join("signed.ipa")).await.ok()?;
     info!("API sign cache hit {}", auth::mask_tail(key));
     Some(bundle_id.trim().to_string())
 }
@@ -1516,6 +2010,22 @@ pub(crate) async fn sign_ipa(
     confirm_cert_risk: bool,
     use_cache: bool,
 ) -> Result<String, String> {
+    sign_ipa_guarded(state, ipa_path, dir, confirm_cert_risk, use_cache, None, None).await
+}
+
+pub(crate) async fn sign_ipa_guarded(
+    state: &AppState,
+    ipa_path: &PathBuf,
+    dir: &PathBuf,
+    confirm_cert_risk: bool,
+    use_cache: bool,
+    mut inflight: Option<&mut SignInflightGuard>,
+    job_id: Option<&str>,
+) -> Result<String, String> {
+    let cancelled = || job_id.map(sign_job_cancel_requested).unwrap_or(false);
+    if cancelled() {
+        return Err("sign_cancelled".to_string());
+    }
     let (row, encrypted_spd) = first_account(state)
         .await
         .map_err(|_| "failed to load account".to_string())?
@@ -1530,50 +2040,31 @@ pub(crate) async fn sign_ipa(
         }
     }
 
-    // One portal operation at a time (signing included). A duplicate
-    // of an in-flight sign waits for the first one's cache entry
-    // instead of failing portal_busy; other work keeps the capped
-    // queue wait.
-    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
-    let _portal_guard = loop {
-        match auth::acquire_portal_lock().await {
-            Ok(guard) => break guard,
-            Err(e) => {
-                // Follower of an in-flight duplicate (registered by
-                // the handler before the cert check): wait for the
-                // leader instead of failing portal_busy. Cache users
-                // take the leader's result; self-resign signs fresh
-                // once the leader finishes.
+    // Follower of an in-flight duplicate: wait for the leader's
+    // broadcast outcome. Done + cache user -> take the cached
+    // package; Done + self-resign -> sign fresh below; Failed ->
+    // fail immediately with the leader's error.
+    if let Some(guard) = inflight.as_deref_mut() {
+        if !guard.leader {
+            guard.wait_leader(cancelled).await?;
+            if use_cache {
                 if let Some(key) = &cache_key {
-                    if sign_inflight_count(key) >= 2 {
-                        let mut hit = None;
-                        while tokio::time::Instant::now() < wait_deadline {
-                            if use_cache {
-                                if let Some(bundle_id) =
-                                    sign_cache_hit(state, key, dir).await
-                                {
-                                    hit = Some(bundle_id);
-                                    break;
-                                }
-                            }
-                            if sign_inflight_count(key) <= 1 {
-                                break; // leader done: sign ourselves
-                            }
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        }
-                        if let Some(bundle_id) = hit {
-                            return Ok(bundle_id);
-                        }
-                        if tokio::time::Instant::now() >= wait_deadline {
-                            return Err(e.to_string());
-                        }
-                        continue;
+                    if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+                        return Ok(bundle_id);
                     }
                 }
-                return Err(e.to_string());
             }
         }
-    };
+    }
+    if cancelled() {
+        return Err("sign_cancelled".to_string());
+    }
+    let _portal_guard = auth::acquire_portal_lock()
+        .await
+        .map_err(|e| e.to_string())?;
+    if cancelled() {
+        return Err("sign_cancelled".to_string());
+    }
     if use_cache {
         if let Some(key) = &cache_key {
             if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
@@ -1632,18 +2123,22 @@ pub(crate) async fn sign_ipa(
         .await
         .map_err(|e| format!("sign_app: {e}"))?;
 
-    let ipa_bytes = tokio::task::spawn_blocking(move || sideload::create_ipa(&signed_app_path))
-        .await
-        .map_err(|e| format!("zip task panicked: {e}"))?
-        .map_err(|e| format!("create signed IPA: {e}"))?;
+    if cancelled() {
+        return Err("sign_cancelled".to_string());
+    }
+    // Zip straight to the job file; no whole-package Vec.
+    let signed_ipa_path = dir.join("signed.ipa");
+    tokio::task::spawn_blocking({
+        let out = signed_ipa_path.clone();
+        move || sideload::create_ipa_file(&signed_app_path, &out)
+    })
+    .await
+    .map_err(|e| format!("zip task panicked: {e}"))?
+    .map_err(|e| format!("create signed IPA: {e}"))?;
 
-    let bundle_id = sideload::read_ipa_info(&ipa_bytes)
+    let bundle_id = sideload::read_ipa_info_file(&signed_ipa_path)
         .map(|info| info.bundle_id)
         .unwrap_or_default();
-
-    write_atomic(&dir.join("signed.ipa"), &ipa_bytes)
-        .await
-        .map_err(|e| format!("write signed IPA: {e}"))?;
 
     if confirm_cert_risk {
         // This sign was allowed to revoke at the certificate limit;
@@ -1656,7 +2151,10 @@ pub(crate) async fn sign_ipa(
         if tokio::fs::create_dir_all(&cache_dir).await.is_ok() {
             // Atomic per file; signed_at.txt last as the commit marker
             // a cache hit checks first.
-            let _ = write_atomic(&cache_dir.join("signed.ipa"), &ipa_bytes).await;
+            let tmp_cache = cache_dir.join(format!("signed.ipa.tmp-{}", uuid::Uuid::new_v4()));
+            if tokio::fs::copy(&signed_ipa_path, &tmp_cache).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp_cache, cache_dir.join("signed.ipa")).await;
+            }
             let _ = write_atomic(&cache_dir.join("bundle_id.txt"), bundle_id.as_bytes()).await;
             let _ = write_atomic(
                 &cache_dir.join("signed_at.txt"),
@@ -1728,24 +2226,71 @@ async fn sign_download(
             format!("sign job is {}", job.status),
         );
     }
-    match tokio::fs::read(job.dir.join("signed.ipa")).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"signed.ipa\"".to_string(),
+    stream_file_response(job.dir.join("signed.ipa"), "signed.ipa").await
+        .unwrap_or_else(|resp| resp)
+}
+
+/// Cancel a sign job. Device-token callers can only cancel their
+/// own UDID's jobs; management-channel callers only management jobs.
+/// Queued jobs cancel immediately; running jobs are flagged and the
+/// worker stops at the next checkpoint (status becomes cancelled).
+async fn sign_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Response {
+    let udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let mut dir_to_remove = None;
+    let response = {
+        let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        match jobs.get_mut(&job_id).filter(|job| job.udid == udid) {
+            None => api_error(
+                StatusCode::NOT_FOUND,
+                "job_not_found",
+                "sign job not found (unknown id, expired after 24h, or server restarted)",
+            ),
+            Some(job) => match job.status {
+                "queued" => {
+                    job.cancel_requested = true;
+                    job.status = "cancelled";
+                    dir_to_remove = Some(job.dir.clone());
+                    Json(json!({
+                        "jobId": job_id,
+                        "status": "cancelled",
+                        "cancelRequested": true,
+                    }))
+                    .into_response()
+                }
+                "running" => {
+                    job.cancel_requested = true;
+                    Json(json!({
+                        "jobId": job_id,
+                        "status": "running",
+                        "cancelRequested": true,
+                    }))
+                    .into_response()
+                }
+                "cancelled" => Json(json!({
+                    "jobId": job_id,
+                    "status": "cancelled",
+                    "cancelRequested": true,
+                }))
+                .into_response(),
+                other => api_error(
+                    StatusCode::CONFLICT,
+                    "job_not_cancellable",
+                    format!("sign job is {other}, cannot cancel"),
                 ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => api_error(
-            StatusCode::GONE,
-            "job_expired",
-            "已签安装包已过期清理（保留 24 小时），请重新签名",
-        ),
+            },
+        }
+    };
+    if let Some(dir) = dir_to_remove {
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,9 +2367,21 @@ async fn resign_sb(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let req: ResignSbRequest = serde_json::from_slice(&body).unwrap_or(ResignSbRequest {
-        confirm_cert_risk: false,
-    });
+    // Empty body = no confirmation; malformed JSON is a 400, not a
+    // silent confirm=false.
+    let req: ResignSbRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ResignSbRequest {
+            confirm_cert_risk: false,
+        }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return bad_request(format!("invalid JSON body: {e}")),
+        }
+    };
+    if let Err(resp) = check_sign_limits(&state, udid.as_deref(), "sidebridge") {
+        return resp;
+    }
     if !req.confirm_cert_risk {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1845,8 +2402,7 @@ async fn resign_sb(
             "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
         );
     }
-    cleanup_expired_jobs();
-    cleanup_orphan_dirs(&state);
+    spawn_background_cleanup(&state);
     let job_id = uuid::Uuid::new_v4().to_string();
     let dir = PathBuf::from(&state.config.storage.ipa_dir)
         .join("sign-jobs")
@@ -1871,7 +2427,7 @@ async fn resign_sb(
         }
         None => format!("job:{job_id}"),
     };
-    let inflight = register_sign_inflight(inflight_key);
+    let inflight = register_sign_inflight(inflight_key, true);
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.insert(
@@ -1886,6 +2442,7 @@ async fn resign_sb(
                 udid,
                 // resign-sb already required confirmCertRisk=true above.
                 confirm_cert_risk: true,
+                cancel_requested: false,
             },
         );
     }

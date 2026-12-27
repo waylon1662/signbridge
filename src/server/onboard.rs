@@ -64,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/onboard/api/helper/state", get(helper_state))
         .route("/onboard/api/helper/download", get(helper_download))
         .route("/onboard/api/helper/app.ipa", get(helper_download))
+        .route("/onboard/api/helper/revoke", post(helper_revoke))
         .route(
             "/onboard/api/pairing",
             post(upload_pairing_raw).layer(DefaultBodyLimit::max(PAIRING_MAX_BYTES + 4096)),
@@ -91,6 +92,7 @@ fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
 }
 
 #[derive(Clone, Default)]
+#[allow(dead_code)] // sign_started_at/helper_token_version loaded for state reporting
 struct Session {
     id: String,
     step: String,
@@ -102,10 +104,15 @@ struct Session {
     pairing_uploaded_at: Option<i64>,
     code_verified_at: Option<i64>,
     code_used_at: Option<i64>,
+    signed_version: Option<String>,
+    sign_started_at: Option<i64>,
+    helper_token_version: i64,
+    install_token_version: i64,
 }
 
 const SESSION_COLS: &str = "id, step, udid, device_name, bundle_id, \
-     error, created_at, pairing_uploaded_at, code_verified_at, code_used_at";
+     error, created_at, pairing_uploaded_at, code_verified_at, code_used_at, \
+     signed_version, sign_started_at, helper_token_version, install_token_version";
 
 fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
     Session {
@@ -119,6 +126,59 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
         pairing_uploaded_at: row.get("pairing_uploaded_at"),
         code_verified_at: row.get("code_verified_at"),
         code_used_at: row.get("code_used_at"),
+        signed_version: row.try_get("signed_version").ok().flatten(),
+        sign_started_at: row.try_get("sign_started_at").ok().flatten(),
+        helper_token_version: row.try_get("helper_token_version").unwrap_or(1),
+        install_token_version: row.try_get("install_token_version").unwrap_or(1),
+    }
+}
+
+/// CSRF gate credential check: a presented onboard/helper token
+/// must actually resolve to a live session.
+pub(crate) async fn verify_scoped_credential(state: &AppState, headers: &HeaderMap) -> bool {
+    if let Some(token) = token_from(headers, None) {
+        if load_session(state, &token).await.is_some() {
+            return true;
+        }
+    }
+    require_helper_session(state, headers).await.is_ok()
+}
+
+fn helper_token_label(version: i64) -> String {
+    if version <= 1 {
+        "onboard-helper".to_string()
+    } else {
+        format!("onboard-helper:v{version}")
+    }
+}
+
+fn install_token_label(version: i64) -> String {
+    if version <= 1 {
+        "onboard-install".to_string()
+    } else {
+        format!("onboard-install:v{version}")
+    }
+}
+
+/// Sessions stuck in 'signing' (crash/restart mid-sign, or a sign
+/// that never reported back) return to team_registered so the user
+/// can retry instead of being locked out forever.
+pub async fn recover_signing_sessions(state: &AppState) {
+    let cutoff = auth::now() - 30 * 60;
+    match sqlx::query(
+        "UPDATE onboard_sessions SET step = 'team_registered', \
+         error = '签名中断（服务器重启或超时），请重新签名' \
+         WHERE step = 'signing' AND COALESCE(sign_started_at, created_at) < ?",
+    )
+    .bind(cutoff)
+    .execute(&state.db)
+    .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            warn!("Recovered {} stuck signing session(s)", r.rows_affected())
+        }
+        Ok(_) => {}
+        Err(e) => warn!("Signing-session recovery failed: {e}"),
     }
 }
 
@@ -260,14 +320,10 @@ fn pairing_status(session: &Session) -> &'static str {
     }
 }
 
-/// UDIDs are hex (modern: 8 hex, dash, 16 hex; legacy: 40 hex).
-/// Normalize to uppercase so storage/binding is consistent.
+/// UDIDs: modern 8hex-16hex or legacy 40 hex, uppercase-normalized
+/// (shared strict validator in auth).
 fn normalize_udid(raw: &str) -> Option<String> {
-    let udid = raw.trim().to_uppercase();
-    let ok = (8..=64).contains(&udid.len())
-        && udid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-        && udid.chars().any(|c| c.is_ascii_hexdigit());
-    ok.then_some(udid)
+    auth::normalize_udid(raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -417,20 +473,64 @@ struct CodeVerifyRequest {
 /// keeps the first one it sees, so rotating on upload would strand
 /// it. Only the hash is stored; it expires with the session and is
 /// rejected everywhere except the helper state/download handlers.
-pub(crate) async fn issue_helper_token(state: &AppState, session_id: &str) -> String {
-    let token = state.crypto.derive_token("onboard-helper", session_id);
+pub(crate) async fn issue_helper_token(
+    state: &AppState,
+    session_id: &str,
+) -> Result<(String, i64), String> {
+    let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT helper_token_version, expires_at, helper_token_expires_at \
+         FROM onboard_sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((version, expires_at, helper_expires_at)) = row else {
+        return Err("onboard session not found".to_string());
+    };
+    let token = state
+        .crypto
+        .derive_token(&helper_token_label(version), session_id);
     // Expiry never extends past the session itself, and re-issuing
     // does not push it out (no sliding renewal via repeat uploads).
-    let _ = sqlx::query(
+    let effective_expiry = helper_expires_at
+        .map(|h| h.min(expires_at))
+        .unwrap_or(expires_at);
+    let updated = sqlx::query(
         "UPDATE onboard_sessions SET helper_token_hash = ?, \
-         helper_token_expires_at = MIN(expires_at, COALESCE(helper_token_expires_at, expires_at)) \
-         WHERE id = ?",
+         helper_token_expires_at = ? WHERE id = ?",
     )
     .bind(auth::hash_hex(&token))
+    .bind(effective_expiry)
     .bind(session_id)
     .execute(&state.db)
-    .await;
-    token
+    .await
+    .map_err(|e| e.to_string())?;
+    if updated.rows_affected() == 0 {
+        return Err("onboard session not found".to_string());
+    }
+    Ok((token, (effective_expiry - auth::now()).max(0)))
+}
+
+/// Self-revoke: the presented helper token invalidates itself by
+/// bumping the token version (derived token changes) and clearing
+/// the stored hash.
+async fn helper_revoke(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let session = match require_helper_session(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match sqlx::query(
+        "UPDATE onboard_sessions SET helper_token_version = helper_token_version + 1, \
+         helper_token_hash = NULL, helper_token_expires_at = NULL WHERE id = ?",
+    )
+    .bind(&session.id)
+    .execute(&state.db)
+    .await
+    {
+        Ok(_) => Json(json!({ "ok": true, "revoked": true })).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
 }
 
 /// Helper entered the code shown in the wizard: mark it verified so the
@@ -491,12 +591,16 @@ async fn code_verify(
     .bind(&session.id)
     .execute(&state.db)
     .await;
-    let helper_token = issue_helper_token(&state, &session.id).await;
+    let (helper_token, helper_token_expires_in) =
+        match issue_helper_token(&state, &session.id).await {
+            Ok(v) => v,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+        };
     Json(json!({
         "ok": true,
         "pairingStatus": "ready_to_upload",
         "helperToken": helper_token,
-        "helperTokenExpiresInSecs": SESSION_TTL_SECS,
+        "helperTokenExpiresInSecs": helper_token_expires_in,
         "helperStatePath": "/onboard/api/state",
         "helperDownloadPath": "/onboard/api/helper/app.ipa",
     }))
@@ -589,24 +693,9 @@ async fn helper_download(State(state): State<AppState>, headers: HeaderMap) -> R
         );
     }
     let path = session_dir(&state, &session.id).join("signed.ipa");
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"SideBridge.ipa\"".to_string(),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => api_error(
-            StatusCode::GONE,
-            "job_expired",
-            "已签安装包已过期清理，请回向导重新签名",
-        ),
-    }
+    api::stream_file_response(path, "SideBridge.ipa")
+        .await
+        .unwrap_or_else(|resp| resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +770,20 @@ async fn pairing_session(
                 "向导会话不存在或已过期，请重新运行小助手",
             )
         })?;
+        // Same failure budget as code-only verification, keyed by
+        // both IP and session: holding a session token must not
+        // allow unlimited guessing of the 6-digit code.
+        let ip_bucket = format!("code:{ip}");
+        let session_bucket = format!("code-session:{}", session.id);
+        if !auth::rate_limit_check(&ip_bucket, 20, 600)
+            || !auth::rate_limit_check(&session_bucket, 20, 600)
+        {
+            return Err(api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "配对码尝试太频繁，10 分钟后再试",
+            ));
+        }
         // Code is mandatory and cross-checked against the session.
         let ok: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM onboard_sessions WHERE id = ? AND code_hash = ?",
@@ -692,13 +795,16 @@ async fn pairing_session(
         .ok()
         .flatten();
         if ok.is_none() {
-            auth::rate_limit_record_failure(&format!("code:{ip}"));
+            auth::rate_limit_record_failure(&ip_bucket);
+            auth::rate_limit_record_failure(&session_bucket);
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "onboard_code_mismatch",
                 "一次性配对码不对，请核对向导页/小助手显示的 6 位数字（X-Onboard-Code 头或 JSON code 字段）",
             ));
         }
+        auth::rate_limit_clear(&ip_bucket);
+        auth::rate_limit_clear(&session_bucket);
         return Ok((session, token_udid));
     }
 
@@ -790,146 +896,190 @@ async fn store_pairing(
         );
     }
 
-    // CAS-lock the session to this UDID first: two concurrent
-    // uploads for different devices cannot both win.
+    // All three writes (device_pairings, devices row, session) in
+    // one immediate transaction with in-tx re-validation: concurrent
+    // same-type uploads serialize, and a failure anywhere rolls
+    // everything back instead of leaving half-stored state.
     let clean_name = sanitize_device_name(device_name);
-    let locked = sqlx::query(
-        "UPDATE onboard_sessions SET udid = ?, \
-         device_name = COALESCE(?, device_name) \
-         WHERE id = ? AND expires_at > ? AND (udid IS NULL OR udid = ?)",
-    )
-    .bind(&udid)
-    .bind(&clean_name)
-    .bind(&session.id)
-    .bind(auth::now())
-    .bind(&udid)
-    .execute(&state.db)
-    .await;
-    match locked {
-        Ok(r) if r.rows_affected() > 0 => {}
-        Ok(_) => {
-            return api_error(
-                StatusCode::CONFLICT,
-                "udid_locked",
-                "这个向导会话已经锁定另一台设备，请重新生成配对码",
-            )
-        }
-        Err(e) => {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
-        }
-    }
-    // Repeat upload of the same type in one session must not
-    // silently overwrite the pairing already stored (the code may
-    // have leaked after the real upload). Re-pairing with a fresh
-    // session, or with the device token, still works.
-    if session.code_used_at.is_some() && token_udid != Some(udid.as_str()) {
-        let existing_updated: Option<i64> = sqlx::query_scalar(
-            "SELECT updated_at FROM device_pairings WHERE udid = ? AND pairing_type = ?",
-        )
-        .bind(&udid)
-        .bind(pairing_type)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-        if existing_updated.map(|t| t >= session.created_at).unwrap_or(false) {
-            return api_error(
-                StatusCode::CONFLICT,
-                "pairing_already_uploaded",
-                "这台设备的配对文件已上传过；要重新配对请重新生成配对码",
-            );
-        }
-    }
-
-    let encrypted = state.crypto.encrypt(bytes);
-    let stored = sqlx::query(
-        "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
-         VALUES (?, ?, ?, ?) \
-         ON CONFLICT(udid, pairing_type) DO UPDATE SET \
-         pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
-    )
-    .bind(&udid)
-    .bind(pairing_type)
-    .bind(&encrypted)
-    .bind(auth::now())
-    .execute(&state.db)
-    .await;
-    if let Err(e) = stored {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
-    }
-
-    // Keep the devices row in step for the portal/scheduler. Only the
-    // RPPairing blob goes there (that is what the scheduler speaks);
-    // a lockdown-only device gets no row yet (ip/pairing are NOT NULL).
-    if pairing_type == "rppairing" {
-        let name = clean_name
-            .clone()
-            .or_else(|| session.device_name.clone())
-            .unwrap_or_else(|| format!("设备 {}", auth::mask_tail(&udid)));
-        let existing: Option<(String, String)> =
-            sqlx::query_as("SELECT id, name FROM devices WHERE udid = ?")
-                .bind(&udid)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten();
-        match existing {
-            Some((device_id, existing_name)) => {
-                // A pairing upload must not rename a known device
-                // unless it carries the device token or the stored
-                // name is still the generic placeholder.
-                let may_rename = token_udid == Some(udid.as_str())
-                    || existing_name.starts_with("设备 ");
-                let _ = sqlx::query(
-                    "UPDATE devices SET name = CASE WHEN ? THEN ? ELSE name END, \
-                     pairing_blob = ?, last_seen = ? WHERE id = ?",
-                )
-                .bind(may_rename as i64)
-                .bind(&name)
-                .bind(&encrypted)
-                .bind(auth::now())
-                .bind(&device_id)
-                .execute(&state.db)
-                .await;
-            }
-            None => {
-                let _ = sqlx::query(
-                    "INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery) \
-                     VALUES (?, ?, ?, '', 49152, ?, 'direct')",
-                )
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(&name)
-                .bind(&udid)
-                .bind(&encrypted)
-                .execute(&state.db)
-                .await;
-            }
-        }
-    }
-
-    // Lock the session to this UDID. Step moves to 'identified' (the
-    // helper's label for 等注册）; later steps are never regressed by the
-    // second pairing file arriving.
     let advance = matches!(
         session.step.as_str(),
         "created" | "pairing_uploaded" | "identified" | "ts_not_found" | "ts_unavailable"
     );
-    let _ = sqlx::query(
-        "UPDATE onboard_sessions SET pairing_blob = ?, pairing_uploaded_at = ?, \
-         code_used_at = COALESCE(code_used_at, ?), udid = ?, \
-         device_name = COALESCE(?, device_name), \
-         step = CASE WHEN ? THEN 'identified' ELSE step END, error = NULL \
-         WHERE id = ?",
-    )
-    .bind(&encrypted)
-    .bind(auth::now())
-    .bind(auth::now())
-    .bind(&udid)
-    .bind(&clean_name)
-    .bind(advance as i64)
-    .bind(&session.id)
-    .execute(&state.db)
+    let enc_pairing = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_pairing(&udid, pairing_type),
+        bytes,
+    );
+    let enc_device = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_device_pairing(&udid),
+        bytes,
+    );
+    let enc_session = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_onboard_pairing(&session.id),
+        bytes,
+    );
+    let tx_result: Result<(), Response> = async {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+        let inner: Result<(), Response> = async {
+            // Re-read the session inside the transaction (CAS).
+            let row = sqlx::query(&format!(
+                "SELECT {SESSION_COLS} FROM onboard_sessions WHERE id = ? AND expires_at > ?"
+            ))
+            .bind(&session.id)
+            .bind(auth::now())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            let Some(row) = row else {
+                return Err(api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "onboard_session_expired",
+                    "向导会话不存在或已过期，请重新运行小助手",
+                ));
+            };
+            let fresh = row_to_session(&row);
+            if let Some(locked) = &fresh.udid {
+                if locked != &udid {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "udid_locked",
+                        "这个向导会话已经锁定另一台设备，请重新生成配对码",
+                    ));
+                }
+            }
+            // Repeat upload of the same type in one session must not
+            // silently overwrite (code may have leaked after the real
+            // upload). Device-token re-pairing still works.
+            if fresh.code_used_at.is_some() && token_udid != Some(udid.as_str()) {
+                let existing_updated: Option<i64> = sqlx::query_scalar(
+                    "SELECT updated_at FROM device_pairings WHERE udid = ? AND pairing_type = ?",
+                )
+                .bind(&udid)
+                .bind(pairing_type)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| {
+                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+                })?;
+                if existing_updated.map(|t| t >= fresh.created_at).unwrap_or(false) {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "pairing_already_uploaded",
+                        "这台设备的配对文件已上传过；要重新配对请重新生成配对码",
+                    ));
+                }
+            }
+            sqlx::query(
+                "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
+                 VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+                 pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+            )
+            .bind(&udid)
+            .bind(pairing_type)
+            .bind(&enc_pairing)
+            .bind(auth::now())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+
+            if pairing_type == "rppairing" {
+                let name = clean_name
+                    .clone()
+                    .or_else(|| fresh.device_name.clone())
+                    .unwrap_or_else(|| format!("设备 {}", auth::mask_tail(&udid)));
+                let existing: Option<(String, String)> =
+                    sqlx::query_as("SELECT id, name FROM devices WHERE udid = ?")
+                        .bind(&udid)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(|e| {
+                            api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+                        })?;
+                match existing {
+                    Some((device_id, existing_name)) => {
+                        let may_rename = token_udid == Some(udid.as_str())
+                            || existing_name.starts_with("设备 ");
+                        sqlx::query(
+                            "UPDATE devices SET name = CASE WHEN ? THEN ? ELSE name END, \
+                             pairing_blob = ?, last_seen = ? WHERE id = ?",
+                        )
+                        .bind(may_rename as i64)
+                        .bind(&name)
+                        .bind(&enc_device)
+                        .bind(auth::now())
+                        .bind(&device_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| {
+                            api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+                        })?;
+                    }
+                    None => {
+                        sqlx::query(
+                            "INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery) \
+                             VALUES (?, ?, ?, '', 49152, ?, 'direct')",
+                        )
+                        .bind(uuid::Uuid::new_v4().to_string())
+                        .bind(&name)
+                        .bind(&udid)
+                        .bind(&enc_device)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| {
+                            api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+                        })?;
+                    }
+                }
+            }
+
+            sqlx::query(
+                "UPDATE onboard_sessions SET pairing_blob = ?, pairing_uploaded_at = ?, \
+                 code_used_at = COALESCE(code_used_at, ?), udid = ?, \
+                 device_name = COALESCE(?, device_name), \
+                 step = CASE WHEN ? THEN 'identified' ELSE step END, error = NULL \
+                 WHERE id = ?",
+            )
+            .bind(&enc_session)
+            .bind(auth::now())
+            .bind(auth::now())
+            .bind(&udid)
+            .bind(&clean_name)
+            .bind(advance as i64)
+            .bind(&session.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            Ok(())
+        }
+        .await;
+        match inner {
+            Ok(()) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| {
+                        api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+                    })?;
+                Ok(())
+            }
+            Err(resp) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(resp)
+            }
+        }
+    }
     .await;
+    if let Err(resp) = tx_result {
+        return resp;
+    }
 
     info!(
         "Pairing {} stored for UDID {} ({} bytes)",
@@ -939,7 +1089,11 @@ async fn store_pairing(
     );
     // Upload success also hands out the helper token (same token the
     // code-verification response gave; see issue_helper_token).
-    let helper_token = issue_helper_token(state, &session.id).await;
+    let (helper_token, helper_token_expires_in) =
+        match issue_helper_token(state, &session.id).await {
+            Ok(v) => v,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+        };
     Json(json!({
         "ok": true,
         "step": if advance { "identified" } else { session.step.as_str() },
@@ -947,7 +1101,7 @@ async fn store_pairing(
         "pairingType": pairing_type,
         "udidTail": auth::mask_tail(&udid),
         "helperToken": helper_token,
-        "helperTokenExpiresInSecs": SESSION_TTL_SECS,
+        "helperTokenExpiresInSecs": helper_token_expires_in,
         "helperStatePath": "/onboard/api/state",
         "helperDownloadPath": "/onboard/api/helper/app.ipa",
     }))
@@ -1002,9 +1156,10 @@ struct PairingTypeQuery {
     pairing_type: Option<String>,
 }
 
-/// Helper raw upload: body is the pairing file bytes, type/UDID in
-/// query/header. No type = rppairing (pre-dual-mode behaviour); no UDID
-/// header = legacy session-only upload (wizard then asks for the UDID).
+/// Helper raw upload: body is the pairing file bytes, type in query,
+/// UDID in X-Device-Udid header (required — the legacy no-UDID
+/// session-only upload is retired; it skipped binding/overwrite
+/// checks). No type = rppairing.
 async fn upload_pairing_raw(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1016,61 +1171,20 @@ async fn upload_pairing_raw(
         Err(resp) => return resp,
     };
     let pairing_type = q.pairing_type.as_deref().unwrap_or("rppairing");
-    let udid_header = headers
+    let Some(udid) = headers
         .get("x-device-udid")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    match udid_header {
-        Some(udid) => {
-            store_pairing(&state, &session, token_udid.as_deref(), &udid, pairing_type, &body, None)
-                .await
-        }
-        None => {
-            if auth::now() - session.created_at > PAIRING_UPLOAD_WINDOW_SECS {
-                return api_error(
-                    StatusCode::GONE,
-                    "pairing_window_expired",
-                    "配对文件上传已超时（15 分钟），请重新运行小助手",
-                );
-            }
-            // Legacy: validate + keep on the session only.
-            if body.is_empty() || body.len() > PAIRING_MAX_BYTES {
-                return api_error(StatusCode::BAD_REQUEST, "bad_request", "配对文件为空或过大");
-            }
-            if let Err(e) = sideload::validate_pairing_bytes(&body) {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "pairing_invalid",
-                    format!("配对文件格式不对：{e}"),
-                );
-            }
-            let encrypted = state.crypto.encrypt(&body);
-            let _ = sqlx::query(
-                "UPDATE onboard_sessions SET pairing_blob = ?, pairing_uploaded_at = ?, \
-                 code_used_at = COALESCE(code_used_at, ?), \
-                 step = CASE WHEN step IN ('created', 'pairing_uploaded') \
-                             THEN 'pairing_uploaded' ELSE step END, \
-                 error = NULL WHERE id = ?",
-            )
-            .bind(&encrypted)
-            .bind(auth::now())
-            .bind(auth::now())
-            .bind(&session.id)
-            .execute(&state.db)
-            .await;
-            let helper_token = issue_helper_token(&state, &session.id).await;
-            Json(json!({
-                "ok": true,
-                "step": "pairing_uploaded",
-                "pairingStatus": "uploaded",
-                "helperToken": helper_token,
-                "helperTokenExpiresInSecs": SESSION_TTL_SECS,
-                "helperStatePath": "/onboard/api/state",
-                "helperDownloadPath": "/onboard/api/helper/app.ipa",
-            }))
-            .into_response()
-        }
-    }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "udid_required",
+            "缺少 X-Device-Udid 头：配对上传必须带设备 UDID",
+        );
+    };
+    store_pairing(&state, &session, token_udid.as_deref(), &udid, pairing_type, &body, None)
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +1211,7 @@ async fn session_state(
     if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
+    recover_signing_sessions(&state).await;
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -1125,7 +1240,7 @@ async fn session_state(
     // session token; it is handed out here (portal-logged-in) only
     // once signing has finished.
     let install_token = if session.step == "signed" {
-        Some(state.crypto.derive_token("onboard-install", &session.id))
+        Some(state.crypto.derive_token(&install_token_label(session.install_token_version), &session.id))
     } else {
         None
     };
@@ -1198,7 +1313,12 @@ async fn register_team(
         Err(resp) => return resp,
     };
     if let Err(e) = dev_session
-        .ensure_device_registered(&team, &name, &udid, None)
+        .ensure_device_registered(
+            &team,
+            &name,
+            &udid,
+            isideload::dev::device_type::DeveloperDeviceType::Ios,
+        )
         .await
     {
         let message = format!("注册设备到 team 失败：{e}");
@@ -1220,10 +1340,18 @@ async fn register_team(
 
 /// Issue/rotate the device token from the wizard session. The plaintext
 /// is returned once for the user to paste into SideBridge.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueTokenRequest {
+    #[serde(default)]
+    confirm_rotate: bool,
+}
+
 async fn issue_token(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
@@ -1232,6 +1360,20 @@ async fn issue_token(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    if !auth::rate_limit_ok(&format!("issue-token:{}", session.id), 5, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "生成设备令牌太频繁，稍后再试",
+        );
+    }
+    if session.pairing_uploaded_at.is_none() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "pairing_not_uploaded",
+            "先完成配对上传再生成令牌",
+        );
+    }
     let Some(udid) = session.udid.clone() else {
         return api_error(
             StatusCode::CONFLICT,
@@ -1239,6 +1381,29 @@ async fn issue_token(
             "还没锁定设备 UDID，先完成配对上传再生成令牌",
         );
     };
+    // Rotating an existing token kills the phone's current one:
+    // require explicit confirmation.
+    let confirm = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        match serde_json::from_slice::<IssueTokenRequest>(&body) {
+            Ok(r) => r.confirm_rotate,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("invalid JSON body: {e}"),
+                )
+            }
+        }
+    };
+    if auth::device_token_issued(&state, &udid).await && !confirm {
+        return api_error(
+            StatusCode::CONFLICT,
+            "token_already_issued",
+            "这台设备已有令牌；重新生成会让旧令牌失效，确认后带 confirmRotate=true 再提交",
+        );
+    }
     match auth::issue_device_token(&state, &udid).await {
         Ok(token) => Json(json!({
             "ok": true,
@@ -1263,10 +1428,17 @@ async fn cert_status(
     if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
-    let _session = match require_session(&state, &headers, q.token.as_deref()).await {
+    let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    if !auth::rate_limit_ok(&format!("cert-status:{}", session.id), 10, 60) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "查询证书太频繁，稍后再试",
+        );
+    }
     match cert_status_value_forced(&state, true).await {
         Ok(value) => Json(value).into_response(),
         Err(resp) => resp,
@@ -1277,8 +1449,10 @@ async fn cert_status(
 /// the wizard cert-status step and GET /helper/api/status). Hits
 /// Apple's portal under the serial portal lock; callers that only
 /// need a summary should treat Err as "unknown", not fatal.
-fn cert_cache() -> &'static std::sync::Mutex<Option<(i64, Value)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(i64, Value)>>> =
+/// Cert cache bound to the account it was fetched for: switching
+/// the primary account must not serve the previous account's count.
+fn cert_cache() -> &'static std::sync::Mutex<Option<(i64, String, Value)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(i64, String, Value)>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -1287,15 +1461,20 @@ pub(crate) fn clear_cert_cache() {
     *cert_cache().lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-/// Fresh-enough cached cert snapshot for status polling (no Apple
-/// call, no portal lock). Wizard cert-status forces a live query.
-pub(crate) fn cert_status_cached() -> Option<Value> {
+pub(crate) fn cert_status_cached_for(account_id: &str) -> Option<Value> {
     cert_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone()
-        .filter(|(at, _)| auth::now() - at < 60)
-        .map(|(_, v)| v)
+        .filter(|(at, id, _)| id == account_id && auth::now() - at < 60)
+        .map(|(_, _, v)| v)
+}
+
+/// Single-flight for live cert queries: concurrent forced callers
+/// share one portal round-trip instead of queueing on the lock.
+fn cert_query_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 pub(crate) async fn cert_status_value(state: &AppState) -> Result<Value, Response> {
@@ -1306,17 +1485,40 @@ pub(crate) async fn cert_status_value_forced(
     state: &AppState,
     force: bool,
 ) -> Result<Value, Response> {
-    if !force {
-        if let Some(cached) = cert_status_cached() {
-            return Ok(cached);
-        }
-    }
     let account = match api::first_account(state).await {
         Ok(Some(a)) => a,
         Ok(None) => return Ok(json!({ "loggedIn": false, "certCount": null })),
         Err(resp) => return Err(resp),
     };
     let (row, encrypted_spd) = account;
+    // Even forced queries reuse a <15s snapshot (single-flight
+    // below collapses concurrent callers onto one Apple call).
+    let ttl = if force { 15 } else { 60 };
+    if let Some((at, id, value)) = cert_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        if id == row.id && auth::now() - at < ttl {
+            return Ok(value);
+        }
+    }
+    let _flight = cert_query_lock().lock().await;
+    if let Some(value) = cert_status_cached_for(&row.id) {
+        if force {
+            if let Some((at, _, _)) = cert_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                if auth::now() - at < 15 {
+                    return Ok(value);
+                }
+            }
+        } else {
+            return Ok(value);
+        }
+    }
     let _portal_guard = match auth::acquire_portal_lock().await {
         Ok(guard) => guard,
         Err(_) => return Err(auth::portal_busy_response()),
@@ -1344,7 +1546,7 @@ pub(crate) async fn cert_status_value_forced(
                 "warning": "免费账号最多 2 张证书；签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。",
             });
             *cert_cache().lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((auth::now(), value.clone()));
+                Some((auth::now(), row.id.clone(), value.clone()));
             Ok(value)
         }
         Err(e) => Err(api_error(
@@ -1381,9 +1583,30 @@ async fn sign_sb(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let req: SignSbRequest = serde_json::from_slice(&body).unwrap_or(SignSbRequest {
-        confirm_cert_risk: false,
-    });
+    recover_signing_sessions(&state).await;
+    if !auth::rate_limit_ok(&format!("sign-sb:{}", session.id), 5, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "签名太频繁，稍后再试",
+        );
+    }
+    let req: SignSbRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        SignSbRequest {
+            confirm_cert_risk: false,
+        }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("invalid JSON body: {e}"),
+                )
+            }
+        }
+    };
     if !req.confirm_cert_risk {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1409,9 +1632,11 @@ async fn sign_sb(
     // CAS into 'signing': a double submit (or helper + wizard race)
     // spawns exactly one sign.
     let claimed = sqlx::query(
-        "UPDATE onboard_sessions SET step = 'signing', error = NULL \
+        "UPDATE onboard_sessions SET step = 'signing', error = NULL, \
+         sign_started_at = ? \
          WHERE id = ? AND step IN ('team_registered', 'signed')",
     )
+    .bind(auth::now())
     .bind(&session.id)
     .execute(&state.db)
     .await;
@@ -1438,7 +1663,7 @@ async fn sign_sb(
             .unwrap_or_else(|| format!("onboard:{}", session.id)),
         None => format!("onboard:{}", session.id),
     };
-    let inflight = api::register_sign_inflight(inflight_key);
+    let inflight = api::register_sign_inflight(inflight_key, true);
     tokio::spawn(run_sign_sb(
         state,
         session,
@@ -1454,27 +1679,75 @@ async fn run_sign_sb(
     session: Session,
     ipa_path: PathBuf,
     confirm_cert_risk: bool,
-    _inflight: api::SignInflightGuard,
+    mut inflight: api::SignInflightGuard,
 ) {
     let dir = session_dir(&state, &session.id);
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         set_step(&state, &session.id, "team_registered", Some(&format!("创建目录失败：{e}"))).await;
+        inflight.finish(&Err(format!("创建目录失败：{e}")));
         return;
     }
     // First SideBridge sign never reuses a cached package either:
     // it must be signed with the current certificate set.
-    match api::sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk, false).await {
+    let signed = tokio::time::timeout(
+        std::time::Duration::from_secs(20 * 60),
+        api::sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk, false),
+    )
+    .await;
+    let signed = match signed {
+        Ok(r) => r,
+        Err(_) => Err("签名超时（20 分钟），请重试".to_string()),
+    };
+    match signed {
         Ok(bundle_id) => {
-            let _ = sqlx::query(
-                "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ?, \
-                 signed_at = ?, install_downloads = 0 \
-                 WHERE id = ? AND step = 'signing'",
-            )
-            .bind(&bundle_id)
-            .bind(auth::now())
-            .bind(&session.id)
-            .execute(&state.db)
-            .await;
+            let signed_version = sideload::read_ipa_info_file(&dir.join("signed.ipa"))
+                .ok()
+                .and_then(|info| info.version);
+            // Rotate the install token on every (re)sign so links
+            // handed out for older packages stop working.
+            let new_version = session.install_token_version + 1;
+            let new_install_token = state
+                .crypto
+                .derive_token(&install_token_label(new_version), &session.id);
+            let mut updated = false;
+            for attempt in 0..3 {
+                match sqlx::query(
+                    "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ?, \
+                     signed_at = ?, install_downloads = 0, signed_version = ?, \
+                     install_token_version = ?, download_token_hash = ? \
+                     WHERE id = ? AND step = 'signing'",
+                )
+                .bind(&bundle_id)
+                .bind(auth::now())
+                .bind(&signed_version)
+                .bind(new_version)
+                .bind(auth::hash_hex(&new_install_token))
+                .bind(&session.id)
+                .execute(&state.db)
+                .await
+                {
+                    Ok(r) => {
+                        updated = r.rows_affected() > 0;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Onboard sign {} DB update failed (attempt {}): {e}",
+                            auth::mask_tail(&session.id),
+                            attempt + 1
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+            if !updated {
+                warn!(
+                    "Onboard sign {} finished but DB state not updated; recovery will reset it",
+                    auth::mask_tail(&session.id)
+                );
+                inflight.finish(&Err("签名完成但状态保存失败，请重试".to_string()));
+                return;
+            }
             if let Some(udid) = &session.udid {
                 let _ = sqlx::query(
                     "INSERT INTO sb_resign (udid, bundle_id, last_signed_at) VALUES (?, ?, ?) \
@@ -1491,6 +1764,7 @@ async fn run_sign_sb(
                 "Onboard session {} SideBridge signed: {bundle_id}",
                 auth::mask_tail(&session.id)
             );
+            inflight.finish(&Ok(bundle_id));
         }
         Err(message) => {
             warn!(
@@ -1498,6 +1772,7 @@ async fn run_sign_sb(
                 auth::mask_tail(&session.id)
             );
             set_step(&state, &session.id, "team_registered", Some(&message)).await;
+            inflight.finish(&Err(message));
         }
     }
 }
@@ -1584,13 +1859,17 @@ async fn manifest(
     let base = base_url(&headers);
     let ipa_url = format!("{base}/onboard/install/{token}/app.ipa");
     let bundle_id = session.bundle_id.clone().unwrap_or_default();
-    // Real bundle version from the stored SideBridge package, not a
-    // hardcoded placeholder.
-    let bundle_version = tokio::fs::read(api::sidebridge_ipa_path(&state))
-        .await
-        .ok()
-        .and_then(|bytes| sideload::read_ipa_info(&bytes).ok())
-        .and_then(|info| info.version)
+    // Version recorded at sign time from the signed package (the
+    // unsigned source package may have been replaced since).
+    let bundle_version = session
+        .signed_version
+        .clone()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            sideload::read_ipa_info_file(&session_dir(&state, &session.id).join("signed.ipa"))
+                .ok()
+                .and_then(|info| info.version)
+        })
         .unwrap_or_else(|| "1.0".to_string());
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1641,8 +1920,18 @@ async fn install_ipa(State(state): State<AppState>, Path(token): Path<String>) -
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    // Install links are bearer URLs: cap downloads so a leaked link
-    // cannot be used indefinitely within the session window.
+    // Check the file exists before spending a download slot.
+    let path = session_dir(&state, &session.id).join("signed.ipa");
+    if tokio::fs::metadata(&path).await.is_err() {
+        return api_error(
+            StatusCode::GONE,
+            "install_link_expired",
+            "已签安装包已过期清理，请回向导重新签名",
+        );
+    }
+    // Install links are bearer credentials: cap downloads so a leaked
+    // link cannot be used indefinitely within the session window.
+    // The increment is atomic (single UPDATE ... WHERE < limit).
     let counted = sqlx::query(
         "UPDATE onboard_sessions SET install_downloads = install_downloads + 1 \
          WHERE id = ? AND install_downloads < 5",
@@ -1663,25 +1952,9 @@ async fn install_ipa(State(state): State<AppState>, Path(token): Path<String>) -
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
         }
     }
-    let path = session_dir(&state, &session.id).join("signed.ipa");
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"SideBridge.ipa\"".to_string(),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => api_error(
-            StatusCode::GONE,
-            "install_link_expired",
-            "已签安装包已过期清理，请回向导重新签名",
-        ),
-    }
+    api::stream_file_response(path, "SideBridge.ipa")
+        .await
+        .unwrap_or_else(|resp| resp)
 }
 
 async fn wizard_page() -> Html<&'static str> {

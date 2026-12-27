@@ -10,6 +10,9 @@ use crate::server::{
 pub async fn run_scheduler(state: AppState) {
     let interval_secs = state.config.scheduler.interval_hours * 3600;
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    // A long check (device unreachable etc.) must not burst catch-up
+    // ticks back to back.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     info!(
         "Refresh scheduler started, checking every {} hours",
@@ -66,7 +69,10 @@ async fn check_and_enqueue(state: &AppState) {
             }
         };
 
-        let pairing_bytes = match state.crypto.decrypt(&device.pairing_blob) {
+        let pairing_bytes = match state.crypto.decrypt_with_context(
+            &crate::server::crypto::ctx_device_pairing(&device.udid),
+            &device.pairing_blob,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 warn!("Scheduler: failed to decrypt pairing for device {device_id}: {e}");
@@ -94,16 +100,69 @@ async fn check_and_enqueue(state: &AppState) {
             continue;
         }
 
+        // An installed list missing most known apps is incomplete
+        // (partial instproxy answer), not a mass uninstall: present
+        // apps still refresh, missing ones are not even stale-marked.
+        let known: Vec<String> = sqlx::query_scalar(
+            "SELECT bundle_id FROM apps WHERE device_id = ? AND installed_at IS NOT NULL",
+        )
+        .bind(&device_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        let missing_known = known.iter().filter(|b| !installed.contains(*b)).count();
+        let incomplete = known.len() >= 4 && missing_known * 2 > known.len();
+        if incomplete {
+            warn!(
+                "Scheduler: device {device_id} installed list looks incomplete \
+                 ({missing_known}/{} known apps missing); not stale-marking",
+                known.len()
+            );
+        }
+
         for app in device_apps {
             if installed.contains(&app.bundle_id) {
+                let _ = sqlx::query(
+                    "UPDATE apps SET stale_count = 0, stale_since = NULL WHERE id = ?",
+                )
+                .bind(&app.id)
+                .execute(&state.db)
+                .await;
                 verified_apps.push(app);
+            } else if incomplete {
+                // Unverified either way; skip this round.
+                continue;
             } else {
-                info!(
-                    "Scheduler: {} not found on device, removing from DB",
-                    app.bundle_id
-                );
-                if let Err(e) = db::delete_app(&state.db, &app.id).await {
-                    error!("Scheduler: failed to delete stale app {}: {e}", app.id);
+                // Mark stale; delete only after 3 consecutive
+                // confirmations across scheduler rounds.
+                let stale_count: i64 = sqlx::query_scalar(
+                    "UPDATE apps SET stale_count = stale_count + 1, \
+                     stale_since = COALESCE(stale_since, ?) WHERE id = ? \
+                     RETURNING stale_count",
+                )
+                .bind(chrono::Utc::now().timestamp())
+                .bind(&app.id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(1);
+                if stale_count >= 3 {
+                    info!(
+                        "Scheduler: {} missing in {stale_count} consecutive checks, removing",
+                        app.bundle_id
+                    );
+                    match db::delete_app(&state.db, &app.id).await {
+                        Ok(()) => remove_unshared_ipa(state, &app).await,
+                        Err(e) => {
+                            error!("Scheduler: failed to delete stale app {}: {e}", app.id)
+                        }
+                    }
+                } else {
+                    info!(
+                        "Scheduler: {} not found on device (stale {stale_count}/3)",
+                        app.bundle_id
+                    );
                 }
             }
         }
@@ -153,7 +212,7 @@ async fn check_and_enqueue(state: &AppState) {
             kind: JobKind::Refresh,
         };
 
-        if let Err(e) = state.job_tx.send(req).await {
+        if let Err(e) = enqueue_job(state, req).await {
             error!("Scheduler: failed to enqueue job {job_id}: {e}");
         } else {
             info!(
@@ -164,24 +223,80 @@ async fn check_and_enqueue(state: &AppState) {
     }
 }
 
+/// Bounded enqueue: never blocks on a full queue. On failure the
+/// job row is immediately failed so it cannot sit 'queued' forever
+/// holding the one-active-job slot.
+pub async fn enqueue_job(state: &AppState, req: JobRequest) -> Result<(), String> {
+    let job_id = req.job_id.clone();
+    match state.job_tx.try_send(req) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let msg = format!("任务队列已满或已关闭，未能入队：{e}");
+            if let Err(db_err) =
+                db::update_job_status(&state.db, &job_id, "failed", Some(&msg)).await
+            {
+                error!("Job {job_id}: enqueue failed and marking failed also failed: {db_err}");
+            }
+            Err(msg)
+        }
+    }
+}
+
+async fn remove_unshared_ipa(state: &AppState, app: &db::AppRow) {
+    let Some(path) = &app.ipa_path else { return };
+    let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
+        .bind(path)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(1);
+    if refs > 0 {
+        return;
+    }
+    let ipa_dir = std::path::Path::new(&state.config.storage.ipa_dir);
+    let candidate = std::path::Path::new(path);
+    if candidate
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = tokio::fs::remove_file(candidate).await;
+        return;
+    }
+    if let (Ok(dir), Ok(file)) = (ipa_dir.canonicalize(), candidate.canonicalize()) {
+        if file.starts_with(&dir) {
+            let _ = tokio::fs::remove_file(&file).await;
+        }
+    }
+}
+
 pub async fn run_workers(state: AppState, mut rx: mpsc::Receiver<JobRequest>) {
     let workers = state.config.scheduler.worker_threads;
     info!("Job worker pool started with {workers} workers");
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(workers));
 
-    while let Some(req) = rx.recv().await {
-        let permit = semaphore.clone().acquire_owned().await.unwrap();
+    loop {
+        // Permit first: a request is only taken off the bounded
+        // channel when a worker slot is actually free.
+        let permit = match semaphore.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let Some(req) = rx.recv().await else { break };
         let state = state.clone();
-
+        let semaphore = semaphore.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            execute_job(state, req).await;
+            execute_job(state, req, permit, semaphore).await;
         });
     }
 }
 
-async fn execute_job(state: AppState, req: JobRequest) {
+async fn execute_job(
+    state: AppState,
+    req: JobRequest,
+    mut permit: tokio::sync::OwnedSemaphorePermit,
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+) {
     let job_id = &req.job_id;
     info!(
         "Running job {job_id} ({:?})",
@@ -201,6 +316,13 @@ async fn execute_job(state: AppState, req: JobRequest) {
         }
         Err(e) => {
             error!("Job {job_id}: failed to claim: {e}");
+            let _ = db::update_job_status(
+                &state.db,
+                job_id,
+                "failed",
+                Some(&format!("任务认领失败：{e}")),
+            )
+            .await;
             return;
         }
     }
@@ -215,14 +337,17 @@ async fn execute_job(state: AppState, req: JobRequest) {
     let mut attempt: u32 = 0;
     let result = loop {
         attempt += 1;
-        let _ = sqlx::query(
+        if let Err(e) = sqlx::query(
             "UPDATE jobs SET attempts = ?, last_attempt_at = ? WHERE id = ?",
         )
         .bind(attempt as i64)
         .bind(chrono::Utc::now().timestamp())
         .bind(job_id)
         .execute(&state.db)
-        .await;
+        .await
+        {
+            warn!("Job {job_id}: attempts update failed: {e}");
+        }
         match run_job(&state, &req).await {
             Ok(v) => break Ok(v),
             Err(e) if attempt < max_attempts
@@ -239,16 +364,64 @@ async fn execute_job(state: AppState, req: JobRequest) {
                 )
                 .await;
                 let delay = if attempt == 1 { 20 } else { 60 };
+                // Release the worker slot while backing off.
+                drop(permit);
                 tokio::time::sleep(Duration::from_secs(delay)).await;
+                permit = match semaphore.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => break Err(anyhow::anyhow!("worker pool closed during retry")),
+                };
             }
             Err(e) => break Err(e),
         }
     };
 
+    // A one-shot install IPA under ipa_dir/tmp is deleted once the
+    // job ends, and app rows pointing at it are unlinked.
+    if let JobKind::Install { ipa_path } = &req.kind {
+        let path = std::path::Path::new(ipa_path);
+        if path.parent().and_then(|p| p.file_name()).map(|n| n == "tmp").unwrap_or(false) {
+            let _ = tokio::fs::remove_file(path).await;
+            let _ = sqlx::query("UPDATE apps SET ipa_path = NULL WHERE ipa_path = ?")
+                .bind(ipa_path)
+                .execute(&state.db)
+                .await;
+        }
+    }
+
     match result {
         Ok(real_bundle_id) => {
-            let _ = db::update_job_status(&state.db, job_id, "done", None).await;
-            let _ = db::mark_app_installed(&state.db, &req.app_id, &real_bundle_id).await;
+            // Mark installed first (with retries); a job is only
+            // 'done' when the DB actually recorded the install.
+            let mut mark_err: Option<String> = None;
+            for i in 0..3 {
+                match db::mark_app_installed(&state.db, &req.app_id, &real_bundle_id).await {
+                    Ok(_) => {
+                        mark_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        mark_err = Some(e.to_string());
+                        if i < 2 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = mark_err {
+                error!("Job {job_id}: installed but DB update failed: {e}");
+                let _ = db::update_job_status(
+                    &state.db,
+                    job_id,
+                    "failed",
+                    Some(&format!("已安装但记录失败，请刷新核对：{e}")),
+                )
+                .await;
+                return;
+            }
+            if let Err(e) = db::update_job_status(&state.db, job_id, "done", None).await {
+                error!("Job {job_id}: marking done failed: {e}");
+            }
             info!("Job {job_id} complete (bundle id: {real_bundle_id})");
         }
         Err(e) => {
@@ -258,7 +431,11 @@ async fn execute_job(state: AppState, req: JobRequest) {
                 e.to_string()
             };
             error!("Job {job_id} failed: {msg}");
-            let _ = db::update_job_status(&state.db, job_id, "failed", Some(&msg)).await;
+            if let Err(db_err) =
+                db::update_job_status(&state.db, job_id, "failed", Some(&msg)).await
+            {
+                error!("Job {job_id}: marking failed also failed: {db_err}");
+            }
         }
     }
 }
@@ -302,6 +479,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             account_session_blob,
             &device.ip,
             device.mdns_ip.as_deref(),
+            &device.udid,
             &device.pairing_blob,
             &app.bundle_id,
             &anisette_url,

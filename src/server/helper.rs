@@ -13,12 +13,17 @@
 //!                                         helperToken, expiresAt}
 //!   POST /helper/api/apple-login      {appleId, password}
 //!                                     -> {loginKey, needs2fa, prompt, done}
-//!   POST /helper/api/apple-login/2fa  {loginKey, code} |
-//!                                     {loginKey, action:"abort"}
+//!   POST /helper/api/apple-login/2fa  {code} + X-Login-Key header
+//!                                     (body loginKey also accepted)
 //!                                     -> {done, needs2fa, prompt, error}
-//!   GET  /helper/api/apple-login/status?loginKey=
+//!   GET  /helper/api/apple-login/status  X-Login-Key header
+//!                                     (?loginKey= still accepted)
 //!                                     -> {done, needs2fa, prompt, error}
 //!        (no loginKey -> latest login's live progress + its loginKey)
+//!   loginProgress: {attempt, maxAttempts/max_attempts, retrying,
+//!        message, identities:[{attempt, clientInfo/client_info/
+//!        clientInfoMasked/client_info_masked, userAgent/user_agent/
+//!        userAgentMasked/user_agent_masked}]} (masked values only)
 //!
 //! Auth: `X-Helper-Admin-Token`, issued at login, hash-only in
 //! `helper_admin_tokens`, 30-day expiry, revocable, and bound to the
@@ -250,30 +255,50 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_helper_admin(&state, &headers).await {
         return resp;
     }
-    let account = match api::first_account(&state).await {
-        Ok(a) => a.map(|(row, _)| row.apple_id),
+    let account_row = match api::first_account(&state).await {
+        Ok(a) => a.map(|(row, _)| row),
         Err(resp) => return resp,
     };
+    let account = account_row.as_ref().map(|row| row.apple_id.clone());
+    let account_count = crate::server::db::account_count(&state.db).await;
 
     // Devices from the devices table, unioned with pairing-only UDIDs
     // (lockdown uploaded, no rppairing row yet).
     let mut pairing_types: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    let pairing_rows = sqlx::query(
+    let pairing_rows = match sqlx::query(
         "SELECT udid, pairing_type FROM device_pairings ORDER BY udid, pairing_type",
     )
     .fetch_all(&state.db)
     .await
-    .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("读取设备配对失败：{e}"),
+            )
+        }
+    };
     for row in &pairing_rows {
         let udid: String = row.get("udid");
         let pairing_type: String = row.get("pairing_type");
         pairing_types.entry(udid).or_default().push(pairing_type);
     }
-    let device_rows = sqlx::query("SELECT udid, name FROM devices ORDER BY name")
+    let device_rows = match sqlx::query("SELECT udid, name FROM devices ORDER BY name")
         .fetch_all(&state.db)
         .await
-        .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("读取设备列表失败：{e}"),
+            )
+        }
+    };
     let mut devices: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &device_rows {
@@ -297,16 +322,20 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         }));
     }
 
-    let (cert_count, cert_limit, cert_error) = if account.is_some() {
-        cert_summary(&state).await
-    } else {
-        (Value::Null, Value::Null, None)
+    let (cert_count, cert_limit, cert_error) = match &account_row {
+        Some(row) => cert_summary(&state, &row.id).await,
+        None => (Value::Null, Value::Null, None),
     };
+    let latest = apple_login::latest_login(&state).await;
     let notices = ops::notices(&state, None).await;
     let transport = ops::transport_mode(&state.db).await;
     Json(json!({
         "appleIdLoggedIn": account.is_some(),
         "appleId": account.as_deref().map(auth::mask_email),
+        "primary": true,
+        "accountCount": account_count,
+        "loginKey": latest.as_ref().map(|l| l.key.clone()),
+        "loginProgress": latest.as_ref().map(|l| apple_login::login_progress_json(&l.progress)),
         "devices": devices,
         "certCount": cert_count,
         "certLimit": cert_limit,
@@ -325,8 +354,8 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
 /// queue or an Apple-side failure degrades to nulls + certError
 /// instead of failing the whole status (and never stalls status
 /// polling behind a signing job for the full queue wait).
-async fn cert_summary(state: &AppState) -> (Value, Value, Option<String>) {
-    if let Some(cached) = onboard::cert_status_cached() {
+async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Option<String>) {
+    if let Some(cached) = onboard::cert_status_cached_for(account_id) {
         return (
             cached.get("certCount").cloned().unwrap_or(Value::Null),
             cached.get("certLimit").cloned().unwrap_or(Value::Null),
@@ -334,7 +363,7 @@ async fn cert_summary(state: &AppState) -> (Value, Value, Option<String>) {
         );
     }
     // Probe only: the guard drops at the semicolon, before the query.
-    let portal_busy = auth::portal_lock().try_lock().is_err();
+    let portal_busy = auth::try_acquire_portal_lock().is_none();
     if portal_busy {
         return (
             Value::Null,
@@ -381,7 +410,11 @@ async fn onboard_session(State(state): State<AppState>, headers: HeaderMap) -> R
     // package download), same token code-verify / pairing upload
     // would hand out. `code` is for internal pairing-upload use; the
     // helper does not display it.
-    let helper_token = onboard::issue_helper_token(&state, &created.id).await;
+    let (helper_token, _helper_expires_in) =
+        match onboard::issue_helper_token(&state, &created.id).await {
+            Ok(v) => v,
+            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+        };
     Json(json!({
         "sessionId": created.id,
         "sessionToken": created.token,
@@ -419,22 +452,8 @@ fn step_fields(step: &LoginStep) -> (bool, bool, Value) {
     }
 }
 
-/// 实时登录进度 JSON：当前第几次、已换身份列表（client_info /
-/// user_agent 均脱敏截断，绝不露完整串）。
 fn progress_json(progress: &crate::app::LoginProgress) -> Value {
-    json!({
-        "attempt": progress.attempt,
-        "maxAttempts": progress.max_attempts,
-        "retrying": progress.retrying,
-        "message": progress.message,
-        "identities": progress.identities.iter().map(|i| json!({
-            "attempt": i.attempt,
-            "clientInfo": i.client_info_masked,
-            "client_info": i.client_info_masked,
-            "userAgent": i.user_agent_masked,
-            "user_agent": i.user_agent_masked,
-        })).collect::<Vec<_>>(),
-    })
+    apple_login::login_progress_json(progress)
 }
 
 async fn backup_ack(
@@ -490,10 +509,9 @@ async fn revoke_device_token(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let udid = req.udid.trim().to_uppercase();
-    if udid.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 udid");
-    }
+    let Some(udid) = auth::normalize_udid(&req.udid) else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "udid 格式不对");
+    };
     match auth::revoke_device_token(&state, &udid).await {
         Ok(revoked) => Json(json!({ "ok": true, "revoked": revoked })).into_response(),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
@@ -522,7 +540,15 @@ async fn set_transport(
             "传输模式不对，只能是 auto、direct 或 loopback",
         );
     };
-    let udid = req.udid.or(req.device_udid);
+    let udid = match req.udid.or(req.device_udid) {
+        Some(raw) if !raw.trim().is_empty() => match auth::normalize_udid(&raw) {
+            Some(u) => Some(u),
+            None => {
+                return api_error(StatusCode::BAD_REQUEST, "bad_request", "udid 格式不对")
+            }
+        },
+        _ => None,
+    };
     if let Err(e) = ops::set_transport_mode_for(&state.db, udid.as_deref(), mode).await {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
     }
@@ -546,7 +572,7 @@ fn step_response(step: &LoginStep) -> Response {
         "needs2fa": needs_2fa,
         "prompt": prompt,
         "error": error,
-        "message": step.progress().message,
+        "message": auth::redact_sensitive(&step.progress().message),
         "loginProgress": progress,
     }))
     .into_response()
@@ -601,7 +627,7 @@ async fn apple_login_begin(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let apple_id = req.apple_id.trim().to_string();
+    let apple_id = req.apple_id.trim().to_lowercase();
     if apple_id.is_empty() || req.password.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -618,7 +644,7 @@ async fn apple_login_begin(
                 "needs2fa": needs_2fa,
                 "prompt": prompt,
                 "done": done,
-                "message": step.progress().message,
+                "message": auth::redact_sensitive(&step.progress().message),
                 "loginProgress": progress_json(step.progress()),
             }))
             .into_response()
@@ -632,7 +658,8 @@ async fn apple_login_begin(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppleLogin2faRequest {
-    login_key: String,
+    #[serde(default, alias = "login_key")]
+    login_key: Option<String>,
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
@@ -652,6 +679,21 @@ async fn apple_login_2fa(
     let req: AppleLogin2faRequest = match parse_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
+    };
+    // X-Login-Key header is the primary channel; body loginKey
+    // remains accepted for older helpers.
+    let login_key = headers
+        .get("x-login-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.login_key.clone().filter(|s| !s.trim().is_empty()));
+    let Some(login_key) = login_key else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "缺少 X-Login-Key 头（或 body loginKey）",
+        );
     };
     let action = match req.action.as_deref() {
         Some("abort") => TwoFactorAction::Abort,
@@ -681,7 +723,7 @@ async fn apple_login_2fa(
             return api_error(StatusCode::BAD_REQUEST, "bad_request", "action 不支持")
         }
     };
-    match apple_login::submit_two_factor(&state, req.login_key, action).await {
+    match apple_login::submit_two_factor(&state, login_key, action).await {
         Ok(step) => step_response(&step),
         Err(message) => step_error(message),
     }
@@ -690,6 +732,7 @@ async fn apple_login_2fa(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppleLoginStatusQuery {
+    #[serde(default, alias = "login_key")]
     login_key: Option<String>,
 }
 
@@ -701,7 +744,13 @@ async fn apple_login_status(
     if let Err(resp) = require_helper_admin(&state, &headers).await {
         return resp;
     }
-    let Some(login_key) = q.login_key.filter(|s| !s.trim().is_empty()) else {
+    let header_key = headers
+        .get("x-login-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(login_key) = header_key.or_else(|| q.login_key.filter(|s| !s.trim().is_empty()))
+    else {
         // 无 loginKey：返回最近一次登录的实时进度或终局（done/error +
         // 进度）；从未登录也给终局，调用方不会永远轮询“进行中”。
         return match apple_login::latest_login(&state).await {
@@ -711,8 +760,8 @@ async fn apple_login_status(
                 "finished": latest.done || latest.error.is_some(),
                 "needs2fa": latest.prompt.is_some(),
                 "prompt": latest.prompt.as_ref().map(prompt_json).unwrap_or(Value::Null),
-                "error": latest.error,
-                "message": latest.progress.message,
+                "error": latest.error.as_deref().map(auth::redact_sensitive),
+                "message": auth::redact_sensitive(&latest.progress.message),
                 "loginProgress": progress_json(&latest.progress),
             }))
             .into_response(),

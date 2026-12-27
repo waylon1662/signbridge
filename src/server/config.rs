@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
@@ -16,18 +17,21 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: String,
     pub log_level: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     pub database_path: String,
     pub ipa_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SchedulerConfig {
     pub interval_hours: u64,
     pub refresh_window_days: i64,
@@ -35,11 +39,13 @@ pub struct SchedulerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
     pub secret_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DiscoveryConfig {
     pub mdns_enabled: bool,
     pub mdns_interface: String,
@@ -164,6 +170,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        assert!(toml::from_str::<Config>("bogus = 1").is_err());
+        assert!(toml::from_str::<Config>("[server]\nbogus = 1").is_err());
+        // Partial sections fall back to struct defaults.
+        let cfg: Config = toml::from_str("[server]\nbind = \"127.0.0.1:4000\"").unwrap();
+        assert_eq!(cfg.server.bind, "127.0.0.1:4000");
+        assert_eq!(cfg.server.log_level, "info");
+    }
 
     #[test]
     fn secret_key_rejects_zero_and_short() {

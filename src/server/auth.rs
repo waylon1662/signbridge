@@ -75,13 +75,38 @@ pub fn mask_email(value: &str) -> String {
 pub fn redact_sensitive(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_was_auth_scheme = false;
+    let mut prev_was_secret_key = false;
     for token in text.split_inclusive(|c: char| c.is_whitespace()) {
         let (word, ws) = match token.strip_suffix(|c: char| c.is_whitespace()) {
             Some(w) => (w, &token[w.len()..]),
             None => (token, ""),
         };
-        if prev_was_auth_scheme && word.chars().count() >= 6 {
+        if prev_was_auth_scheme && !word.is_empty() {
+            // Even a short bearer/basic credential is a credential.
+            let trail: String = word
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, ',' | ';' | ')' | ']' | '}'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             out.push_str("***");
+            out.push_str(&trail);
+        } else if prev_was_secret_key && !word.is_empty() {
+            // JSON value after `"password":` / `'token':`.
+            let lead: String = word.chars().take_while(|c| matches!(c, '"' | '\'')).collect();
+            let trail: String = word
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            out.push_str(&lead);
+            out.push_str("***");
+            out.push_str(&trail);
         } else {
             out.push_str(&redact_word(word));
         }
@@ -92,18 +117,52 @@ pub fn redact_sensitive(text: &str) -> String {
                 .as_str(),
             "bearer" | "basic"
         );
+        prev_was_secret_key = is_secret_key_token(word);
     }
     out
 }
 
+/// True for a bare secret key token ending in `:`/`=`, quoted or not:
+/// `"password":`, `'api_key':`, `token=`.
+fn is_secret_key_token(word: &str) -> bool {
+    let w = word.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '[' | '('));
+    let Some(key) = w.strip_suffix([':', '=']) else {
+        return false;
+    };
+    let key = key.trim_matches(|c| matches!(c, '"' | '\'')).to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "password" | "passwd" | "token" | "secret" | "authorization" | "cookie"
+            | "api_key" | "apikey" | "access_token" | "refresh_token"
+    )
+}
+
 fn redact_word(word: &str) -> String {
-    // key=value / key: value secrets, whatever the value looks like.
+    // key=value / "key":"value" secrets, whatever the value looks like.
     let lower = word.to_lowercase();
-    for key in ["password", "passwd", "token", "secret", "authorization", "cookie", "api_key", "apikey"] {
-        if lower.starts_with(key) {
-            if let Some(pos) = word.find(|c| c == '=' || c == ':') {
-                if pos <= key.len() + 2 {
-                    return format!("{}***", &word[..=pos]);
+    for key in ["password", "passwd", "token", "secret", "authorization", "cookie", "api_key", "apikey", "access_token", "refresh_token"] {
+        for prefix in [key.to_string(), format!("\"{key}\""), format!("'{key}'")] {
+            // Key may sit inside a JSON object token: {"password":"x"}
+            let found = lower.find(&prefix).filter(|&at| {
+                at == 0
+                    || !lower[..at]
+                        .chars()
+                        .last()
+                        .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                        .unwrap_or(false)
+            });
+            if let Some(at) = found {
+                if let Some(pos) = word[at + prefix.len()..].find(|c| c == '=' || c == ':') {
+                    let pos = at + prefix.len() + pos;
+                    if pos <= at + prefix.len() + 2 {
+                        // Keep a closing quote after the redaction.
+                        let trail = if word.ends_with('"') || word.ends_with('\'') {
+                            &word[word.len() - 1..]
+                        } else {
+                            ""
+                        };
+                        return format!("{}***{trail}", &word[..=pos]);
+                    }
                 }
             }
         }
@@ -180,7 +239,8 @@ impl Cidr {
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        let (a, b) = match (self.addr, ip) {
+        let ip = normalize_ip(ip);
+        let (a, b) = match (normalize_ip(self.addr), ip) {
             (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) as u128, u32::from(b) as u128),
             (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b)),
             // IPv4-mapped IPv6 peer against an IPv4 CIDR.
@@ -203,10 +263,49 @@ fn parse_cidr_list(env: &str, defaults: &[&str]) -> Vec<Cidr> {
     match std::env::var(env) {
         Ok(raw) if !raw.trim().is_empty() => raw
             .split(',')
-            .filter_map(Cidr::parse)
+            .map(|entry| {
+                Cidr::parse(entry).unwrap_or_else(|| {
+                    // Fail fast: silently dropping a typo'd CIDR would
+                    // quietly change who counts as management/proxy.
+                    panic!("{env} 含不合法 CIDR {entry:?}，请修正后重启")
+                })
+            })
             .collect(),
         _ => defaults.iter().filter_map(|d| Cidr::parse(d)).collect(),
     }
+}
+
+/// Force CIDR env parsing at startup so an invalid value fails the
+/// boot instead of the first request.
+pub fn validate_env_cidrs() {
+    let _ = trusted_proxies();
+    let _ = management_cidrs();
+}
+
+/// IPv4-mapped IPv6 (`::ffff:169.254.169.254`) is the same address as
+/// its IPv4 form everywhere a trust/SSRF decision is made.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Strict device UDID: modern `8hex-16hex` or legacy 40 hex,
+/// normalized to uppercase. Shared by onboard/helper/ops.
+pub fn normalize_udid(raw: &str) -> Option<String> {
+    let udid = raw.trim().to_uppercase();
+    let modern = udid.len() == 25
+        && udid.as_bytes()[8] == b'-'
+        && udid
+            .chars()
+            .enumerate()
+            .all(|(i, c)| i == 8 || c.is_ascii_hexdigit());
+    let legacy = udid.len() == 40 && udid.chars().all(|c| c.is_ascii_hexdigit());
+    (modern || legacy).then_some(udid)
 }
 
 fn trusted_proxies() -> &'static Vec<Cidr> {
@@ -259,37 +358,56 @@ pub fn valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
+    fn valid_port(port: &str) -> bool {
+        !port.is_empty()
+            && port.len() <= 5
+            && port.chars().all(|c| c.is_ascii_digit())
+            && !(port.len() > 1 && port.starts_with('0'))
+            && port.parse::<u32>().map(|p| (1..=65535).contains(&p)).unwrap_or(false)
+    }
     // Optional :port, or [v6]:port.
     let name = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
             Some((inside, tail)) => {
                 if !(tail.is_empty()
-                    || (tail.starts_with(':')
-                        && tail[1..].chars().all(|c| c.is_ascii_digit())
-                        && !tail[1..].is_empty()))
+                    || tail.strip_prefix(':').map(valid_port).unwrap_or(false))
                 {
                     return false;
                 }
-                return inside.parse::<IpAddr>().is_ok();
+                return inside
+                    .parse::<std::net::Ipv6Addr>()
+                    .map(|ip| normalize_ip(IpAddr::V6(ip)).is_ipv6())
+                    .unwrap_or(false);
             }
             None => return false,
         }
     } else if host.matches(':').count() == 1 {
         let (name, port) = host.split_once(':').unwrap();
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        if !valid_port(port) {
             return false;
         }
         name
+    } else if host.contains(':') {
+        return false;
     } else {
         host
     };
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
-        && !name.starts_with(['-', '.'])
-        && !name.ends_with(['-', '.'])
-        && !name.contains("..")
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    // A literal IPv4 must actually parse (999.1.1.1 is not a host).
+    if name.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return name.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
 }
 
 /// Classify the request channel from the TCP peer and (only when the
@@ -297,6 +415,7 @@ pub fn valid_host(host: &str) -> bool {
 /// result into `x-sb-*` headers and strip everything forgeable.
 /// Called once by the gate middleware for every request.
 pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
+    let peer = peer.map(normalize_ip);
     // Capture forwarded values before stripping anything.
     // Append-style proxies (Caddy) add the real client as the LAST
     // hop; earlier hops are client-supplied and forgeable. Taking
@@ -306,7 +425,8 @@ pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.rsplit(',').next())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok());
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .map(normalize_ip);
     let forwarded_host = headers
         .get("x-forwarded-host")
         .and_then(|v| v.to_str().ok())
@@ -407,17 +527,15 @@ pub fn client_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// True when the request arrived over HTTPS (trusted-proxy proto, or
-/// a .ts.net / public forwarded host). Drives the cookie Secure flag.
+/// True only when the trusted proxy explicitly forwarded
+/// `X-Forwarded-Proto: https`. Inferring HTTPS from the host name set
+/// `Secure` cookies on plain-HTTP deployments, which browsers then
+/// never sent back. Drives the cookie Secure flag.
 pub fn is_https_request(headers: &HeaderMap) -> bool {
-    if let Some(proto) = headers.get("x-sb-forwarded-proto").and_then(|v| v.to_str().ok()) {
-        return proto == "https";
-    }
-    if let Some(host) = headers.get("x-sb-forwarded-host").and_then(|v| v.to_str().ok()) {
-        let name = host.split(':').next().unwrap_or(host);
-        return !(name == "localhost" || name.starts_with("127."));
-    }
-    false
+    headers
+        .get("x-sb-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        == Some("https")
 }
 
 /// Portal-login check: the management channel is authenticated by
@@ -507,22 +625,28 @@ pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
         .and_then(|r| r.split(']').next())
         .unwrap_or_else(|| authority.split(':').next().unwrap_or_default())
         .to_ascii_lowercase();
-    if host.is_empty() || host == "metadata.google.internal" || METADATA_IPS.contains(&host.as_str()) {
+    if host.is_empty() || host == "metadata.google.internal" {
         return Err("Anisette 地址不合法".into());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let bad = match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
-            IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local(),
-        };
-        if bad {
+        let ip = normalize_ip(ip);
+        if METADATA_IPS
+            .iter()
+            .any(|m| m.parse::<IpAddr>().map(normalize_ip).ok() == Some(ip))
+        {
+            return Err("Anisette 地址不合法".into());
+        }
+        if ip_is_blocked(ip) {
             return Err("Anisette 地址不能是链路本地/组播地址".into());
         }
     } else if !valid_host(authority) {
         return Err("Anisette 地址主机名不合法".into());
     }
     let loopback = host == "localhost"
-        || host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| normalize_ip(ip).is_loopback())
+            .unwrap_or(false);
     if scheme == "http" && !loopback {
         return Err("Anisette 地址须用 https（本机地址可用 http）".into());
     }
@@ -537,7 +661,11 @@ pub fn validate_device_ip(raw: &str) -> Result<IpAddr, String> {
         .trim()
         .parse()
         .map_err(|_| "设备 IP 格式不对（须是 IP 地址）".to_string())?;
-    if METADATA_IPS.iter().any(|m| m.parse::<IpAddr>().ok() == Some(ip)) {
+    let ip = normalize_ip(ip);
+    if METADATA_IPS
+        .iter()
+        .any(|m| m.parse::<IpAddr>().map(normalize_ip).ok() == Some(ip))
+    {
         return Err("设备 IP 不合法".into());
     }
     let bad = match ip {
@@ -550,6 +678,78 @@ pub fn validate_device_ip(raw: &str) -> Result<IpAddr, String> {
         return Err("设备 IP 不合法".into());
     }
     Ok(ip)
+}
+
+/// Addresses a server-side fetch must never reach, whatever name
+/// resolved to them.
+fn ip_is_blocked(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Full anisette validation including DNS: a hostname must resolve
+/// (all A/AAAA answers) to public addresses only — a name pointing at
+/// loopback/private/metadata space is DNS-rebinding SSRF, even though
+/// a literal private IP typed by the operator is allowed. Checked
+/// when the URL is set, at startup, and before each provider build;
+/// the HTTP client still resolves again, so this narrows but cannot
+/// fully pin the answer (documented in README).
+pub async fn validate_anisette_url_resolved(raw: &str) -> Result<String, String> {
+    let url = validate_anisette_url(raw)?;
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let (inside, tail) = r.split_once(']').unwrap_or((r, ""));
+        (
+            inside.to_string(),
+            tail.strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok()),
+        )
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), p.parse::<u16>().ok())
+    } else {
+        (authority.to_string(), None)
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host.parse::<IpAddr>().is_ok() {
+        return Ok(url);
+    }
+    let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let addrs: Vec<IpAddr> = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| "Anisette 地址域名解析超时".to_string())?
+    .map_err(|e| format!("Anisette 地址域名解析失败：{e}"))?
+    .map(|sa| normalize_ip(sa.ip()))
+    .collect();
+    if addrs.is_empty() {
+        return Err("Anisette 地址域名无解析结果".into());
+    }
+    for ip in &addrs {
+        let private = match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+        if private
+            || ip_is_blocked(*ip)
+            || METADATA_IPS
+                .iter()
+                .any(|m| m.parse::<IpAddr>().map(normalize_ip).ok() == Some(*ip))
+        {
+            return Err(format!(
+                "Anisette 地址域名解析到内网/元数据地址（{ip}），拒绝使用"
+            ));
+        }
+    }
+    Ok(url)
 }
 
 // ---------------------------------------------------------------------------
@@ -603,13 +803,30 @@ pub async fn acquire_portal_lock(
     acquire_portal_lock_timeout(PORTAL_QUEUE_WAIT).await
 }
 
+/// Non-queueing acquire for status probes: never jumps ahead of
+/// queued waiters.
+pub fn try_acquire_portal_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    if portal_waiters().load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return None;
+    }
+    portal_lock().try_lock().ok()
+}
+
 pub async fn acquire_portal_lock_timeout(
     wait: std::time::Duration,
 ) -> Result<tokio::sync::MutexGuard<'static, ()>, PortalBusy> {
     use std::sync::atomic::Ordering;
-    // Fast path: free lock, no queue accounting.
-    if let Ok(guard) = portal_lock().try_lock() {
-        return Ok(guard);
+    // Fast path only when nobody is queued: a try_lock race against a
+    // waking waiter would otherwise starve the queue indefinitely.
+    if portal_waiters().load(Ordering::SeqCst) == 0 {
+        if let Ok(guard) = portal_lock().try_lock() {
+            // A waiter may have registered between the check and the
+            // try_lock; if so, hand the lock back and queue fairly.
+            if portal_waiters().load(Ordering::SeqCst) == 0 {
+                return Ok(guard);
+            }
+            drop(guard);
+        }
     }
     let waiters = portal_waiters();
     if waiters.fetch_add(1, Ordering::SeqCst) >= PORTAL_QUEUE_MAX_WAITERS {
@@ -638,6 +855,18 @@ pub const DEVICE_TOKEN_TTL_SECS: i64 = 365 * 24 * 3600;
 
 /// Issue (or rotate) the device token for a UDID. Plaintext is returned
 /// exactly once; only its hash is stored.
+pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM device_tokens WHERE udid = ?",
+    )
+    .bind(udid)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, String> {
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
@@ -684,20 +913,6 @@ pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String
         .await;
     }
     udid
-}
-
-pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
-    let found: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM device_tokens WHERE udid = ? AND revoked_at IS NULL \
-         AND (expires_at IS NULL OR expires_at > ?)",
-    )
-    .bind(udid)
-    .bind(now())
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    found.is_some()
 }
 
 /// Revoke a device's token (self-service or helper-driven). Returns
@@ -748,28 +963,44 @@ pub async fn require_device_auth(
 // keyed by the unforgeable client IP or by session/token identity.
 // ---------------------------------------------------------------------------
 
-fn attempts() -> &'static Mutex<HashMap<String, Vec<i64>>> {
-    static ATTEMPTS: OnceLock<Mutex<HashMap<String, Vec<i64>>>> = OnceLock::new();
-    ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+const RATE_LIMIT_SHARDS: usize = 16;
+const RATE_LIMIT_MAX_KEYS_PER_SHARD: usize = 1024;
+
+fn attempts() -> &'static [Mutex<HashMap<String, Vec<i64>>>; RATE_LIMIT_SHARDS] {
+    static ATTEMPTS: OnceLock<[Mutex<HashMap<String, Vec<i64>>>; RATE_LIMIT_SHARDS]> =
+        OnceLock::new();
+    ATTEMPTS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))
 }
 
-const RATE_LIMIT_MAX_KEYS: usize = 8192;
+fn shard_for(key: &str) -> &'static Mutex<HashMap<String, Vec<i64>>> {
+    // FNV-1a; only spreads keys across shards, not a security hash.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    &attempts()[(hash as usize) % RATE_LIMIT_SHARDS]
+}
 
-fn prune_attempts(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
-    map.retain(|_, v| {
-        v.retain(|t| *t > cutoff);
-        !v.is_empty()
-    });
-    // Bound memory under key-spraying: drop the stalest buckets.
-    if map.len() > RATE_LIMIT_MAX_KEYS {
-        let mut keys: Vec<(i64, String)> = map
-            .iter()
-            .map(|(k, v)| (*v.iter().max().unwrap_or(&0), k.clone()))
-            .collect();
-        keys.sort();
-        for (_, k) in keys.into_iter().take(map.len() - RATE_LIMIT_MAX_KEYS) {
-            map.remove(&k);
-        }
+/// Amortized per-shard cleanup: full prune at most once a minute per
+/// shard (plus whenever the shard is at capacity), never on every
+/// call, so key-spraying cannot force O(n) work per request or evict
+/// live buckets — a full shard refuses *new* keys instead.
+fn maybe_prune(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
+    static LAST_PRUNE: OnceLock<[std::sync::atomic::AtomicI64; RATE_LIMIT_SHARDS]> =
+        OnceLock::new();
+    let last = LAST_PRUNE
+        .get_or_init(|| std::array::from_fn(|_| std::sync::atomic::AtomicI64::new(0)));
+    // Shard identity is by pointer offset into the static array.
+    let idx = (map as *const _ as usize % RATE_LIMIT_SHARDS).min(RATE_LIMIT_SHARDS - 1);
+    let now = now();
+    let due = now - last[idx].load(std::sync::atomic::Ordering::Relaxed) >= 60;
+    if due || map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        last[idx].store(now, std::sync::atomic::Ordering::Relaxed);
+        map.retain(|_, v| {
+            v.retain(|t| *t > cutoff);
+            !v.is_empty()
+        });
     }
 }
 
@@ -777,8 +1008,11 @@ fn prune_attempts(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
 /// For quotas where every call counts (session creation, Apple-login
 /// starts). Credential checks use the failure-only trio below.
 pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
-    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
-    prune_attempts(&mut map, now() - window_secs.max(3600));
+    let mut map = shard_for(key).lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(&mut map, now() - window_secs.max(3600));
+    if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        return false;
+    }
     let cutoff = now() - window_secs;
     let entry = map.entry(key.to_string()).or_default();
     entry.retain(|t| *t > cutoff);
@@ -791,28 +1025,33 @@ pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
 
 /// Failure-only limiting: peek before verifying a credential…
 pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
-    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
-    prune_attempts(&mut map, now() - window_secs.max(3600));
+    let mut map = shard_for(key).lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(&mut map, now() - window_secs.max(3600));
     let cutoff = now() - window_secs;
     match map.get_mut(key) {
         Some(entry) => {
             entry.retain(|t| *t > cutoff);
             entry.len() < max
         }
-        None => true,
+        // Unknown key on a saturated shard: fail closed rather than
+        // evicting someone else's failure bucket.
+        None => map.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD,
     }
 }
 
 /// …record only when verification actually failed…
 pub fn rate_limit_record_failure(key: &str) {
-    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
-    prune_attempts(&mut map, now() - 3600);
+    let mut map = shard_for(key).lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(&mut map, now() - 3600);
+    if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        return;
+    }
     map.entry(key.to_string()).or_default().push(now());
 }
 
 /// …and clear the bucket on success.
 pub fn rate_limit_clear(key: &str) {
-    attempts()
+    shard_for(key)
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(key);
@@ -919,6 +1158,11 @@ mod tests {
         assert_eq!(mask_tail("0123456789abcdef"), "…cdef");
         // Short bearer secret is redacted too.
         assert!(!redact_sensitive("Bearer abc123").contains("abc123"));
+        assert!(!redact_sensitive("Bearer x1y").contains("x1y"));
+        // JSON password values, spaced or not.
+        assert!(!redact_sensitive(r#"{"password": "hunter2secret"}"#).contains("hunter2"));
+        assert!(!redact_sensitive(r#"{"password":"hunter2secret"}"#).contains("hunter2"));
+        assert!(!redact_sensitive("'token': 'abc123secret'").contains("abc123secret"));
     }
 
     #[test]
@@ -932,5 +1176,25 @@ mod tests {
         assert!(validate_device_ip("100.101.1.2").is_ok());
         assert!(validate_device_ip("169.254.169.254").is_err());
         assert!(validate_device_ip("evil.example.com").is_err());
+        // IPv4-mapped IPv6 must not bypass metadata/link-local checks.
+        assert!(validate_device_ip("::ffff:169.254.169.254").is_err());
+        assert!(validate_anisette_url("https://[::ffff:169.254.169.254]/").is_err());
+        assert_eq!(
+            validate_device_ip("::ffff:192.168.1.50").unwrap().to_string(),
+            "192.168.1.50"
+        );
+        // Host validation: ports and labels.
+        assert!(valid_host("example.com:8443"));
+        assert!(!valid_host("example.com:99999"));
+        assert!(!valid_host("example.com:0"));
+        assert!(!valid_host("-bad.example.com"));
+        assert!(!valid_host("bad-.example.com"));
+        assert!(!valid_host("999.1.1.1"));
+        assert!(valid_host("192.168.1.1:3000"));
+        // UDID shapes.
+        assert_eq!(normalize_udid("00008140-001a2b3c4d5e6f70").unwrap(), "00008140-001A2B3C4D5E6F70");
+        assert!(normalize_udid("a".repeat(40).as_str()).is_some());
+        assert!(normalize_udid("00008140-001A2B3C").is_none());
+        assert!(normalize_udid("../../etc/passwd").is_none());
     }
 }

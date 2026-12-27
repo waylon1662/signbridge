@@ -104,6 +104,9 @@ let code = params.get('code') || '';
 // URL so they don't leak via history, screenshots or Referer.
 if (token || code) history.replaceState(null, '', '/onboard');
 let state = null;
+let certLoading = false;
+let prevLoggedIn = false;
+let prevStep = '';
 
 function headers() { return { 'X-Onboard-Token': token }; }
 async function api(path, opts) {
@@ -178,11 +181,14 @@ async function refresh() {
     mark('card-token', 'done');
   }
 
+  const canSign = state.step === 'team_registered' || state.step === 'signed';
   document.getElementById('btn-sign').disabled =
-    !(state.step === 'team_registered') || !document.getElementById('confirm-cert').checked;
+    !canSign || !document.getElementById('confirm-cert').checked;
+  document.getElementById('btn-sign').textContent =
+    state.step === 'signed' ? '重新签名' : '签名';
   if (state.step === 'signing') setText('sign-status', '签名中，稍等…');
   if (state.step === 'signed' && state.installToken) {
-    setText('sign-status', '签名完成 ✓', 'ok');
+    setText('sign-status', '签名完成 ✓（可重新签名，旧安装链接会失效）', 'ok');
     mark('card-sign', 'done');
     const manifest = location.origin + '/onboard/install/' + state.installToken + '/manifest.plist';
     const itms = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(manifest);
@@ -191,10 +197,19 @@ async function refresh() {
       '<a class="btn" href="' + itms + '">安装 SideBridge</a>';
     mark('card-install', 'active');
   }
+  // Login completing or step advancing refreshes cert status.
+  if ((state.appleIdLoggedIn && !prevLoggedIn) ||
+      (state.step !== prevStep &&
+       (state.step === 'team_registered' || state.step === 'signed'))) {
+    loadCert();
+  }
+  prevLoggedIn = !!state.appleIdLoggedIn;
+  prevStep = state.step || '';
 }
 
 async function loadCert() {
-  if (!token) return;
+  if (!token || certLoading) return;
+  certLoading = true;
   try {
     const c = await api('/onboard/api/cert-status');
     if (!c.loggedIn) { setText('cert-status', '登录 Apple ID 后显示证书状态。'); return; }
@@ -202,6 +217,8 @@ async function loadCert() {
       (c.certLimit ? ' / ' + c.certLimit : '') + '。' + (c.warning || ''));
   } catch (e) {
     setText('cert-status', e.message, 'err');
+  } finally {
+    certLoading = false;
   }
 }
 
@@ -243,7 +260,18 @@ document.getElementById('btn-team').addEventListener('click', async () => {
 });
 document.getElementById('btn-token').addEventListener('click', async () => {
   try {
-    const r = await api('/onboard/api/device-token', { method: 'POST' });
+    let r;
+    try {
+      r = await api('/onboard/api/device-token', { method: 'POST' });
+    } catch (e) {
+      if (!String(e.message).includes('已有令牌')) throw e;
+      if (!confirm('这台设备已有令牌，重新生成会让旧令牌失效，确定继续？')) return;
+      r = await api('/onboard/api/device-token', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
+        body: JSON.stringify({ confirmRotate: true }),
+      });
+    }
     document.getElementById('token-value').innerHTML =
       '设备令牌（复制填进 SideBridge）：<br><code>' + r.deviceToken + '</code><br>' +
       '<span class="muted">' + (r.warning || '') + '</span>';

@@ -40,7 +40,34 @@ use crate::server::{
     db::storage::DbStorage,
 };
 
+/// Per-stage timeout so a hung device handshake/install can never
+/// hold the portal lock (or a worker) forever.
+async fn stage<T>(
+    secs: u64,
+    what: &str,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(secs), fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("{what} timed out after {secs}s"))?
+}
+
 async fn open_cdtunnel(
+    device_ip: &str,
+    pairing_bytes: &[u8],
+) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
+    stage(45, "CDTunnel setup", open_cdtunnel_inner(device_ip, pairing_bytes)).await
+}
+
+/// Handshake-only verification (mDNS changed-address check).
+pub async fn verify_pairing_at(device_ip: &str, pairing_bytes: &[u8]) -> Result<(), String> {
+    open_cdtunnel(device_ip, pairing_bytes)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+async fn open_cdtunnel_inner(
     device_ip: &str,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
@@ -61,26 +88,40 @@ async fn open_cdtunnel(
     let socket = RpPairingSocket::new(stream);
     let mut rpc = RemotePairingClient::new(socket, "jas");
 
-    rpc.attempt_pair_verify()
-        .await
-        .map_err(|e| anyhow::anyhow!("RPPairing handshake failed: {e:?}"))?;
-    rpc.validate_pairing(&mut rpf).await.map_err(|e| {
-        anyhow::anyhow!("RPPairing verification failed (wrong pairing file?): {e:?}")
-    })?;
+    stage(10, "RPPairing handshake", async {
+        rpc.attempt_pair_verify()
+            .await
+            .map_err(|e| anyhow::anyhow!("RPPairing handshake failed: {e:?}"))
+    })
+    .await?;
+    stage(10, "RPPairing verification", async {
+        rpc.validate_pairing(&mut rpf).await.map_err(|e| {
+            anyhow::anyhow!("RPPairing verification failed (wrong pairing file?): {e:?}")
+        })
+    })
+    .await?;
 
-    let tunnel_port = rpc
-        .create_tcp_listener()
-        .await
-        .map_err(|e| anyhow::anyhow!("create_tcp_listener failed: {e:?}"))?;
+    let tunnel_port = stage(10, "create_tcp_listener", async {
+        rpc.create_tcp_listener()
+            .await
+            .map_err(|e| anyhow::anyhow!("create_tcp_listener failed: {e:?}"))
+    })
+    .await?;
     info!("CDTunnel listener on {}:{tunnel_port}", mask_tail(device_ip));
 
-    let tunnel_stream = tokio::net::TcpStream::connect((device_ip, tunnel_port))
-        .await
-        .map_err(|e| anyhow::anyhow!("CDTunnel TCP connect to port {tunnel_port} failed: {e}"))?;
+    let tunnel_stream = stage(10, "CDTunnel TCP connect", async {
+        tokio::net::TcpStream::connect((device_ip, tunnel_port)).await.map_err(|e| {
+            anyhow::anyhow!("CDTunnel TCP connect to port {tunnel_port} failed: {e}")
+        })
+    })
+    .await?;
 
-    let tunnel = connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key())
-        .await
-        .map_err(|e| anyhow::anyhow!("TLS-PSK tunnel failed: {e:?}"))?;
+    let tunnel = stage(10, "TLS-PSK tunnel", async {
+        connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key())
+            .await
+            .map_err(|e| anyhow::anyhow!("TLS-PSK tunnel failed: {e:?}"))
+    })
+    .await?;
 
     let client_ip: std::net::IpAddr = tunnel
         .info
@@ -101,36 +142,62 @@ async fn open_cdtunnel(
     adapter.set_mss((mtu as usize).saturating_sub(60));
     let mut handle: tcp::handle::AdapterHandle = adapter.to_async_handle();
 
-    let rsd_stream = handle
-        .connect(rsd_port)
-        .await
-        .map_err(|e| anyhow::anyhow!("RSD connect failed: {e:?}"))?;
-    let handshake = RsdHandshake::new(rsd_stream)
-        .await
-        .map_err(|e| anyhow::anyhow!("RSD handshake failed: {e:?}"))?;
+    let rsd_stream = stage(10, "RSD connect", async {
+        handle
+            .connect(rsd_port)
+            .await
+            .map_err(|e| anyhow::anyhow!("RSD connect failed: {e:?}"))
+    })
+    .await?;
+    let handshake = stage(10, "RSD handshake", async {
+        RsdHandshake::new(rsd_stream)
+            .await
+            .map_err(|e| anyhow::anyhow!("RSD handshake failed: {e:?}"))
+    })
+    .await?;
 
     Ok((handle, handshake))
 }
 
+/// Manual IP first (operator-configured, and a manual change clears
+/// mDNS), mDNS-discovered address as fallback.
 async fn open_cdtunnel_preferring_mdns(
     manual_ip: &str,
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
-    if let Some(ip) = mdns_ip {
-        if ip != manual_ip {
-            match open_cdtunnel(ip, pairing_bytes).await {
-                Ok(out) => return Ok(out),
-                Err(_e) => {
-                    info!("mDNS IP {} failed; falling back to manual IP {}", mask_tail(ip), mask_tail(manual_ip));
-                }
+    match open_cdtunnel(manual_ip, pairing_bytes).await {
+        Ok(out) => Ok(out),
+        Err(manual_err) => {
+            if let Some(ip) = mdns_ip.filter(|ip| *ip != manual_ip) {
+                info!(
+                    "Manual IP {} failed; trying mDNS IP {}",
+                    mask_tail(manual_ip),
+                    mask_tail(ip)
+                );
+                return open_cdtunnel(ip, pairing_bytes).await.map_err(|mdns_err| {
+                    anyhow::anyhow!("{manual_err} (mDNS fallback also failed: {mdns_err})")
+                });
             }
+            Err(manual_err)
         }
     }
-    open_cdtunnel(manual_ip, pairing_bytes).await
 }
 
 pub async fn list_installed_bundle_ids(
+    device_ip: &str,
+    mdns_ip: Option<&str>,
+    pairing_bytes: &[u8],
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    stage(
+        90,
+        "list installed apps",
+        list_installed_bundle_ids_inner(device_ip, mdns_ip, pairing_bytes),
+    )
+    .await
+}
+
+async fn list_installed_bundle_ids_inner(
     device_ip: &str,
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
@@ -166,6 +233,20 @@ pub async fn uninstall_app(
     pairing_bytes: &[u8],
     bundle_id: &str,
 ) -> anyhow::Result<()> {
+    stage(
+        120,
+        "uninstall app",
+        uninstall_app_inner(device_ip, mdns_ip, pairing_bytes, bundle_id),
+    )
+    .await
+}
+
+async fn uninstall_app_inner(
+    device_ip: &str,
+    mdns_ip: Option<&str>,
+    pairing_bytes: &[u8],
+    bundle_id: &str,
+) -> anyhow::Result<()> {
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes).await?;
 
@@ -185,6 +266,18 @@ pub async fn uninstall_app(
 
 /// Connect to a device, verify the pairing file, and return its UDID and name via lockdown
 pub async fn fetch_device_identity(
+    device_ip: &str,
+    pairing_bytes: &[u8],
+) -> anyhow::Result<(String, String)> {
+    stage(
+        60,
+        "fetch device identity",
+        fetch_device_identity_inner(device_ip, pairing_bytes),
+    )
+    .await
+}
+
+async fn fetch_device_identity_inner(
     device_ip: &str,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(String, String)> {
@@ -229,23 +322,21 @@ async fn tcp_ping_one(ip: &str) -> anyhow::Result<u64> {
     Ok(start.elapsed().as_millis() as u64)
 }
 
-/// TCP-level reachability check on port 49152, preferring the mDNS-discovered
-/// LAN IP and falling back to the manually configured IP when that fails. This
-/// mirrors `open_cdtunnel_preferring_mdns` so a stale mDNS address never blocks
-/// an operation that would have succeeded over the manual IP.
+/// TCP-level reachability check on port 49152: manual IP first,
+/// mDNS address as fallback (mirrors the tunnel order).
 pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<u64> {
-    if let Some(ip) = mdns_ip.filter(|&m| m != device_ip) {
-        match tcp_ping_one(ip).await {
-            Ok(ms) => return Ok(ms),
-            Err(e) => {
-                info!("mDNS IP {} unreachable; falling back to manual IP {}", mask_tail(ip), mask_tail(device_ip));
-                return tcp_ping_one(device_ip).await.map_err(|manual_err| {
-                    anyhow::anyhow!("{manual_err} (mDNS IP also unreachable: {e})")
+    match tcp_ping_one(device_ip).await {
+        Ok(ms) => Ok(ms),
+        Err(manual_err) => {
+            if let Some(ip) = mdns_ip.filter(|&m| m != device_ip) {
+                info!("Manual IP {} unreachable; trying mDNS IP {}", mask_tail(device_ip), mask_tail(ip));
+                return tcp_ping_one(ip).await.map_err(|mdns_err| {
+                    anyhow::anyhow!("{manual_err} (mDNS IP also unreachable: {mdns_err})")
                 });
             }
+            Err(manual_err)
         }
     }
-    tcp_ping_one(device_ip).await
 }
 
 /// Parse an RPPairing plist to confirm it is structurally valid.
@@ -260,17 +351,48 @@ pub fn validate_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
 pub fn validate_lockdown_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
     let dict: plist::Dictionary = plist::from_bytes(bytes)
         .map_err(|e| anyhow::anyhow!("Invalid lockdown pairing file: {e}"))?;
-    let has = |k: &str| dict.contains_key(k);
-    let identity = has("HostID") || has("SystemBUID");
-    let credential = has("DeviceCertificate")
-        || has("HostCertificate")
-        || has("RootCertificate")
-        || has("HostPrivateKey");
-    if identity && credential {
+    let string_key = |k: &str| {
+        dict.get(k)
+            .and_then(|v| v.as_string())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    if !(string_key("HostID") || string_key("SystemBUID")) {
+        return Err(anyhow::anyhow!(
+            "Invalid lockdown pairing file: HostID/SystemBUID missing or not a string"
+        ));
+    }
+    // Certificate/private-key values must be non-empty Data (or PEM
+    // string) that at least looks like a certificate/key, not junk
+    // of the wrong type parked under the right key name.
+    let looks_like_pem_or_der = |v: &plist::Value, marker: &str| -> bool {
+        let bytes: Vec<u8> = match v {
+            plist::Value::Data(d) => d.clone(),
+            plist::Value::String(s) => s.as_bytes().to_vec(),
+            _ => return false,
+        };
+        if bytes.len() < 64 {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        text.contains(marker) || bytes.first() == Some(&0x30)
+    };
+    let has_cert = ["DeviceCertificate", "HostCertificate", "RootCertificate"]
+        .iter()
+        .any(|k| {
+            dict.get(*k)
+                .map(|v| looks_like_pem_or_der(v, "BEGIN CERTIFICATE"))
+                .unwrap_or(false)
+        });
+    let has_key = dict
+        .get("HostPrivateKey")
+        .map(|v| looks_like_pem_or_der(v, "PRIVATE KEY"))
+        .unwrap_or(false);
+    if has_cert && has_key {
         Ok(())
     } else {
         Err(anyhow::anyhow!(
-            "Invalid lockdown pairing file: missing HostID/SystemBUID or certificate keys"
+            "Invalid lockdown pairing file: need a parseable certificate and HostPrivateKey"
         ))
     }
 }
@@ -296,7 +418,8 @@ pub fn pick_team(
 pub fn account_storage_prefix(apple_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(apple_id.as_bytes());
+    // Apple IDs are case-insensitive; one account, one prefix.
+    h.update(apple_id.trim().to_lowercase().as_bytes());
     hex::encode(h.finalize())
 }
 
@@ -443,6 +566,9 @@ pub async fn build_anisette_provider_with_identity(
     identity: Option<&LoginIdentity>,
     crypto: &Crypto,
 ) -> anyhow::Result<RemoteV3AnisetteProvider> {
+    crate::server::auth::validate_anisette_url_resolved(anisette_url)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
     let prefix = account_storage_prefix(apple_id);
     let storage = DbStorage::load(pool.clone(), &prefix, crypto)
         .await
@@ -486,7 +612,10 @@ pub async fn restore_account(
     anisette_url: &str,
 ) -> anyhow::Result<AppleAccount> {
     let spd_bytes = crypto
-        .decrypt(encrypted_spd)
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_account_session(apple_id),
+            encrypted_spd,
+        )
         .map_err(|_| anyhow::anyhow!("Failed to decrypt account session"))?;
 
     let provider = build_anisette_provider(pool, apple_id, anisette_url, crypto).await?;
@@ -612,6 +741,27 @@ fn mark_xcode_token_validated(token: &str) {
     cache.insert(key, crate::server::auth::now());
 }
 
+pub fn clear_validated_xcode_tokens() {
+    validated_xcode_tokens()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
+pub async fn delete_cached_xcode_token(
+    pool: &SqlitePool,
+    apple_id: &str,
+    crypto: &Crypto,
+) -> anyhow::Result<()> {
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
+        .await
+        .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
+    storage
+        .delete(XCODE_TOKEN_KEY)
+        .map_err(|e| anyhow::anyhow!("Delete cached xcode token failed: {e}"))?;
+    Ok(())
+}
+
 pub async fn get_dev_session(
     pool: &SqlitePool,
     apple_id: &str,
@@ -627,8 +777,25 @@ pub async fn get_dev_session(
     let anisette_generator =
         AnisetteDataGenerator::new(std::sync::Arc::new(tokio::sync::RwLock::new(provider)));
 
+    // The cached token must belong to the account the SPD describes;
+    // a token transplanted from another account (or left over from a
+    // re-login as someone else) is deleted and re-minted.
+    let spd_adsid = crypto
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_account_session(apple_id),
+            encrypted_spd,
+        )
+        .ok()
+        .and_then(|bytes| plist::from_bytes::<plist::Dictionary>(&bytes).ok())
+        .and_then(|spd| adsid_from_spd(&spd).ok());
     if let Ok(Some(blob)) = storage.retrieve_data(XCODE_TOKEN_KEY) {
         match serde_json::from_slice::<CachedXcodeToken>(&blob) {
+            Ok(cached) if cached.is_fresh() && spd_adsid.as_deref() != Some(cached.adsid.as_str()) => {
+                tracing::warn!(
+                    "Cached xcode token adsid does not match SPD adsid; deleting and re-minting"
+                );
+                let _ = storage.delete(XCODE_TOKEN_KEY);
+            }
             Ok(cached) if cached.is_fresh() => {
                 let client_info = anisette_generator
                     .get_client_info()
@@ -710,45 +877,95 @@ pub async fn get_dev_session(
 }
 
 pub fn create_ipa(app_path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    write_ipa_zip(app_path, &mut cursor)?;
+    Ok(cursor.into_inner())
+}
+
+/// Stream the IPA zip straight to a file (no whole-package Vec).
+pub fn create_ipa_file(app_path: &Path, out_path: &Path) -> anyhow::Result<u64> {
+    let file = std::fs::File::create(out_path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    write_ipa_zip(app_path, &mut writer)?;
+    writer.flush()?;
+    Ok(std::fs::metadata(out_path)?.len())
+}
+
+fn write_ipa_zip<W: Write + std::io::Seek>(app_path: &Path, out: W) -> anyhow::Result<()> {
     let app_name = app_path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("app_path has no filename"))?
         .to_string_lossy();
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    add_to_zip(&mut zip, app_path, &format!("Payload/{}", app_name))?;
-    let cursor = zip
-        .finish()
+    let root = app_path
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("canonicalize app bundle: {e}"))?;
+    let mut zip = zip::ZipWriter::new(out);
+    add_to_zip(&mut zip, app_path, &format!("Payload/{}", app_name), &root)?;
+    zip.finish()
         .map_err(|e| anyhow::anyhow!("Failed to finalize IPA zip: {e}"))?;
-    Ok(cursor.into_inner())
+    Ok(())
 }
 
-fn add_to_zip(
-    zip: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>,
+fn add_to_zip<W: Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
     dir: &Path,
     prefix: &str,
+    root: &Path,
 ) -> anyhow::Result<()> {
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        // Never follow symlinks out of the signed app bundle.
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
-            continue;
-        }
         let path = entry.path();
         let name = path.file_name().unwrap().to_string_lossy();
         let zip_path = format!("{}/{}", prefix, name);
-
-        if path.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            // Preserve bundle-internal relative symlinks (frameworks
+            // rely on them); refuse links escaping the bundle.
+            let target = std::fs::read_link(&path)?;
+            if target.is_absolute() {
+                return Err(anyhow::anyhow!(
+                    "Refusing absolute symlink in app bundle: {zip_path}"
+                ));
+            }
+            let resolved = path
+                .parent()
+                .unwrap_or(dir)
+                .join(&target)
+                .canonicalize()
+                .map_err(|e| anyhow::anyhow!("symlink {zip_path} target unreadable: {e}"))?;
+            if !resolved.starts_with(root) {
+                return Err(anyhow::anyhow!(
+                    "Refusing symlink escaping app bundle: {zip_path}"
+                ));
+            }
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.add_symlink(&zip_path, target.to_string_lossy(), options)
+                .map_err(|e| anyhow::anyhow!("Failed to add symlink to IPA zip: {e}"))?;
+            continue;
+        }
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            entry
+                .metadata()
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o644)
+        };
+        #[cfg(not(unix))]
+        let mode = 0o644;
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(mode);
+        if file_type.is_dir() {
             zip.add_directory(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to add directory to IPA zip: {e}"))?;
-            add_to_zip(zip, &path, &zip_path)?;
+            add_to_zip(zip, &path, &zip_path, root)?;
         } else {
             zip.start_file(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to start file in IPA zip: {e}"))?;
-            let bytes = std::fs::read(&path)?;
-            zip.write_all(&bytes)?;
+            let mut file = std::fs::File::open(&path)?;
+            std::io::copy(&mut file, zip)?;
         }
     }
     Ok(())
@@ -761,9 +978,26 @@ pub struct IpaInfo {
 }
 
 pub fn read_ipa_info(ipa_bytes: &[u8]) -> anyhow::Result<IpaInfo> {
+    read_ipa_info_from(std::io::Cursor::new(ipa_bytes))
+}
+
+pub fn read_ipa_info_file(path: &Path) -> anyhow::Result<IpaInfo> {
+    let file = std::fs::File::open(path)?;
+    read_ipa_info_from(std::io::BufReader::new(file))
+}
+
+fn read_ipa_info_from<R: std::io::Read + std::io::Seek>(reader: R) -> anyhow::Result<IpaInfo> {
     use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(ipa_bytes))
+    const MAX_ENTRIES: usize = 20_000;
+    const MAX_INFO_PLIST: u64 = 4 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| anyhow::anyhow!("IPA is not a valid zip: {e}"))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(anyhow::anyhow!(
+            "IPA has too many entries ({} > {MAX_ENTRIES})",
+            archive.len()
+        ));
+    }
 
     // Find Payload/<Something>.app/Info.plist (only the top-level one).
     let info_name = {
@@ -786,11 +1020,28 @@ pub fn read_ipa_info(ipa_bytes: &[u8]) -> anyhow::Result<IpaInfo> {
         found.ok_or_else(|| anyhow::anyhow!("Info.plist not found in IPA"))?
     };
 
-    let mut buf = Vec::new();
-    archive
+    let mut entry = archive
         .by_name(&info_name)
-        .map_err(|e| anyhow::anyhow!("open {info_name}: {e}"))?
+        .map_err(|e| anyhow::anyhow!("open {info_name}: {e}"))?;
+    // Zip-bomb guards: declared size, compression ratio, and a hard
+    // read cap regardless of what the header claims.
+    if entry.size() > MAX_INFO_PLIST {
+        return Err(anyhow::anyhow!("Info.plist too large ({} bytes)", entry.size()));
+    }
+    if entry.compressed_size() > 0
+        && entry.size() > 1024 * 1024
+        && entry.size() / entry.compressed_size().max(1) > 100
+    {
+        return Err(anyhow::anyhow!("Info.plist compression ratio looks like a zip bomb"));
+    }
+    let mut buf = Vec::new();
+    entry
+        .by_ref()
+        .take(MAX_INFO_PLIST + 1)
         .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_INFO_PLIST {
+        return Err(anyhow::anyhow!("Info.plist too large"));
+    }
 
     let dict: plist::Dictionary =
         plist::from_bytes(&buf).map_err(|e| anyhow::anyhow!("parse Info.plist: {e}"))?;
@@ -850,58 +1101,71 @@ pub async fn install_ipa(
     preferred_team_id: Option<&str>,
     progress_cb: impl Fn(u64, &'static str) + Send + 'static,
 ) -> anyhow::Result<String> {
-    // One portal operation at a time (signing included). Queue wait
-    // is capped (portal_busy, retry later); the install itself is not.
-    let _portal_guard = acquire_portal_lock().await?;
-    let db_storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
-        .await
-        .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
-
-    let dev_session = get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
-
-    let mut sideloader: Sideloader<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox> =
-        SideloaderBuilder::new(dev_session, apple_id.to_string())
-            .team_selection(TeamSelection::First)
-            .max_certs_behavior(if confirm_cert_risk {
-                MaxCertsBehavior::Revoke
-            } else {
-                MaxCertsBehavior::Error
-            })
-            .storage(Box::new(db_storage))
-            .machine_name("jas".to_string())
-            .build();
-
+    // Device tunnel first (no portal lock): an unreachable device
+    // must not queue behind / block Apple-portal operations.
     let pairing_bytes = crypto
-        .decrypt(encrypted_pairing)
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_device_pairing(device_udid),
+            encrypted_pairing,
+        )
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
-
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
 
-    let teams = sideloader
-        .get_dev_session()
-        .list_teams()
-        .await
-        .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
-    let team = pick_team(teams, preferred_team_id)
-        .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
-    sideloader
-        .get_dev_session()
-        .ensure_device_registered(&team, device_name, device_udid, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("ensure_device_registered failed: {e}"))?;
-
-    info!("Signing {ipa_path}");
-    let (signed_path, _special) = sideloader
-        .sign_app(
-            PathBuf::from(ipa_path),
-            Some(team),
-            None::<fn(f32) -> std::future::Ready<()>>,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("sign_app failed: {e}"))?;
+    // Portal segment only: session, team, device registration,
+    // signing. The lock is dropped before zipping/upload/install.
+    let signed_path = {
+        let _portal_guard = acquire_portal_lock().await?;
+        stage(20 * 60, "sign app", async {
+            let db_storage =
+                DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
+            let dev_session =
+                get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
+            let mut sideloader: Sideloader<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox> =
+                SideloaderBuilder::new(dev_session, apple_id.to_string())
+                    .team_selection(TeamSelection::First)
+                    .max_certs_behavior(if confirm_cert_risk {
+                        MaxCertsBehavior::Revoke
+                    } else {
+                        MaxCertsBehavior::Error
+                    })
+                    .storage(Box::new(db_storage))
+                    .machine_name("jas".to_string())
+                    .build();
+            let teams = sideloader
+                .get_dev_session()
+                .list_teams()
+                .await
+                .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
+            let team = pick_team(teams, preferred_team_id)
+                .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
+            sideloader
+                .get_dev_session()
+                .ensure_device_registered(
+                    &team,
+                    device_name,
+                    device_udid,
+                    isideload::dev::device_type::DeveloperDeviceType::Ios,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("ensure_device_registered failed: {e}"))?;
+            info!("Signing {ipa_path}");
+            let (signed_path, _special) = sideloader
+                .sign_app(
+                    PathBuf::from(ipa_path),
+                    Some(team),
+                    None::<fn(f32) -> std::future::Ready<()>>,
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("sign_app failed: {e}"))?;
+            Ok::<_, anyhow::Error>(signed_path)
+        })
+        .await?
+    };
 
     let real_bundle_id = {
         let p = signed_path.clone();
@@ -914,90 +1178,98 @@ pub async fn install_ipa(
     let app_name = signed_path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("signed_path has no filename"))?
-        .to_string_lossy();
+        .to_string_lossy()
+        .to_string();
     let ipa_name = format!("{}.ipa", app_name.trim_end_matches(".app"));
     let afc_path = format!("PublicStaging/{}", ipa_name);
 
     info!("Zipping {} into {}", app_name, ipa_name);
     progress_cb(0, "zipping");
-    let ipa_bytes = tokio::task::spawn_blocking({
+    let tmp_ipa = std::env::temp_dir().join(format!("sb-install-{}.ipa", uuid::Uuid::new_v4()));
+    let ipa_size = tokio::task::spawn_blocking({
         let signed_path = signed_path.clone();
-        move || create_ipa(&signed_path)
+        let tmp_ipa = tmp_ipa.clone();
+        move || create_ipa_file(&signed_path, &tmp_ipa)
     })
     .await
     .map_err(|e| anyhow::anyhow!("zip task panicked: {e}"))??;
-    info!("IPA size: {} B", ipa_bytes.len());
+    info!("IPA size: {} B", ipa_size);
 
-    info!("Connecting AFC");
-    let mut afc = AfcClient::connect_rsd(&mut handle, &mut handshake)
-        .await
-        .map_err(|e| anyhow::anyhow!("AFC connect failed: {e:?}"))?;
-
-    afc.mk_dir("PublicStaging")
-        .await
-        .map_err(|e| anyhow::anyhow!("AFC create public staging failed: {e:?}"))?;
-
-    let mut fh = afc
-        .open(afc_path.as_str(), AfcFopenMode::WrOnly)
-        .await
-        .map_err(|e| anyhow::anyhow!("AFC open {afc_path} failed: {e:?}"))?;
-
-    {
-        use tokio::io::AsyncWriteExt;
-        let total = ipa_bytes.len();
-        let chunk_size = (total / 20).max(256 * 1024);
-        let mut written = 0usize;
-        let mut last_pct = 0u64;
-        for chunk in ipa_bytes.chunks(chunk_size) {
-            fh.write_all(chunk)
-                .await
-                .map_err(|e| anyhow::anyhow!("AFC write {afc_path} failed: {e}"))?;
-            written += chunk.len();
-            let pct = (written * 90 / total) as u64;
-            if pct > last_pct {
-                info!("AFC upload: {}%", pct);
-                progress_cb(pct, "uploading");
-                last_pct = pct;
+    let upload_result = stage(15 * 60, "AFC upload + install", async {
+        info!("Connecting AFC");
+        let mut afc = AfcClient::connect_rsd(&mut handle, &mut handshake)
+            .await
+            .map_err(|e| anyhow::anyhow!("AFC connect failed: {e:?}"))?;
+        afc.mk_dir("PublicStaging")
+            .await
+            .map_err(|e| anyhow::anyhow!("AFC create public staging failed: {e:?}"))?;
+        let mut fh = afc
+            .open(afc_path.as_str(), AfcFopenMode::WrOnly)
+            .await
+            .map_err(|e| anyhow::anyhow!("AFC open {afc_path} failed: {e:?}"))?;
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut file = tokio::fs::File::open(&tmp_ipa).await?;
+            let total = ipa_size.max(1);
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut written = 0u64;
+            let mut last_pct = 0u64;
+            loop {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                fh.write_all(&buf[..n])
+                    .await
+                    .map_err(|e| anyhow::anyhow!("AFC write {afc_path} failed: {e}"))?;
+                written += n as u64;
+                let pct = written * 90 / total;
+                if pct > last_pct {
+                    info!("AFC upload: {}%", pct);
+                    progress_cb(pct, "uploading");
+                    last_pct = pct;
+                }
             }
         }
-    }
+        fh.close()
+            .await
+            .map_err(|e| anyhow::anyhow!("AFC close {afc_path} failed: {e:?}"))?;
+        drop(afc);
 
-    fh.close()
-        .await
-        .map_err(|e| anyhow::anyhow!("AFC close {afc_path} failed: {e:?}"))?;
-    drop(afc);
-
-    info!("Connecting InstallationProxy");
-    let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
-        .await
-        .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
-
-    let mut opts = plist::Dictionary::new();
-    opts.insert(
-        "PackageType".to_string(),
-        plist::Value::String("Developer".to_string()),
-    );
-
-    let progress_cb = std::sync::Arc::new(progress_cb);
-    info!("Installing {}", afc_path);
-    instproxy
-        .install_with_callback(
-            afc_path,
-            Some(plist::Value::Dictionary(opts)),
-            {
-                let progress_cb = progress_cb.clone();
-                move |(pct, _): (u64, ())| {
-                    let cb = progress_cb.clone();
-                    async move {
-                        info!("Install: {}%", pct);
-                        cb(90 + pct * 10 / 100, "installing");
+        info!("Connecting InstallationProxy");
+        let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
+            .await
+            .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
+        let mut opts = plist::Dictionary::new();
+        opts.insert(
+            "PackageType".to_string(),
+            plist::Value::String("Developer".to_string()),
+        );
+        let progress_cb = std::sync::Arc::new(progress_cb);
+        info!("Installing {}", afc_path);
+        instproxy
+            .install_with_callback(
+                afc_path.clone(),
+                Some(plist::Value::Dictionary(opts)),
+                {
+                    let progress_cb = progress_cb.clone();
+                    move |(pct, _): (u64, ())| {
+                        let cb = progress_cb.clone();
+                        async move {
+                            info!("Install: {}%", pct);
+                            cb(90 + pct * 10 / 100, "installing");
+                        }
                     }
-                }
-            },
-            (),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("instproxy install failed: {e:?}"))?;
+                },
+                (),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("instproxy install failed: {e:?}"))?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    let _ = tokio::fs::remove_file(&tmp_ipa).await;
+    upload_result?;
 
     info!("Install complete");
     Ok(real_bundle_id)
@@ -1011,62 +1283,78 @@ pub async fn refresh_provisioning_profile(
     encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
+    device_udid: &str,
     encrypted_pairing: &[u8],
     bundle_id: &str,
     anisette_url: &str,
     preferred_team_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let _portal_guard = acquire_portal_lock().await?;
-    let mut dev_session = get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
-
-    let teams = dev_session
-        .list_teams()
-        .await
-        .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
-    let team = pick_team(teams, preferred_team_id)
-        .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
-
-    let app_ids = dev_session
-        .list_app_ids(&team, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("list_app_ids failed: {e}"))?;
-
-    let app_id = app_ids
-        .app_ids
-        .into_iter()
-        .find(|a| a.identifier == bundle_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("No App ID matching {bundle_id} on team {}", team.team_id)
-        })?;
-
-    info!("Fetching fresh provisioning profile for {bundle_id}");
-    let profile = dev_session
-        .download_team_provisioning_profile(&team, &app_id, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("download_team_provisioning_profile failed: {e}"))?;
+    // Portal segment under the lock; device segment after dropping it.
+    let profile = {
+        let _portal_guard = acquire_portal_lock().await?;
+        stage(5 * 60, "download provisioning profile", async {
+            let mut dev_session =
+                get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
+            let teams = dev_session
+                .list_teams()
+                .await
+                .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
+            let team = pick_team(teams, preferred_team_id)
+                .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
+            let app_ids = dev_session
+                .list_app_ids(
+                    &team,
+                    isideload::dev::device_type::DeveloperDeviceType::Ios,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("list_app_ids failed: {e}"))?;
+            let app_id = app_ids
+                .app_ids
+                .into_iter()
+                .find(|a| a.identifier == bundle_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No App ID matching {bundle_id} on team {}", team.team_id)
+                })?;
+            info!("Fetching fresh provisioning profile for {bundle_id}");
+            dev_session
+                .download_team_provisioning_profile(
+                    &team,
+                    &app_id,
+                    isideload::dev::device_type::DeveloperDeviceType::Ios,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("download_team_provisioning_profile failed: {e}"))
+        })
+        .await?
+    };
 
     let pairing_bytes = crypto
-        .decrypt(encrypted_pairing)
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_device_pairing(device_udid),
+            encrypted_pairing,
+        )
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
 
-    let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
-
-    info!("Connecting Misagent");
-    let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake)
-        .await
-        .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
-
-    let profile_bytes: Vec<u8> = profile.encoded_profile.as_ref().to_vec();
-    info!(
-        "Installing provisioning profile {} ({} bytes)",
-        profile.uuid,
-        profile_bytes.len()
-    );
-    misagent
-        .install(profile_bytes)
-        .await
-        .map_err(|e| anyhow::anyhow!("Misagent install failed: {e:?}"))?;
+    stage(5 * 60, "install provisioning profile", async {
+        let (mut handle, mut handshake) =
+            open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
+        info!("Connecting Misagent");
+        let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake)
+            .await
+            .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
+        let profile_bytes: Vec<u8> = profile.encoded_profile.as_ref().to_vec();
+        info!(
+            "Installing provisioning profile {} ({} bytes)",
+            profile.uuid,
+            profile_bytes.len()
+        );
+        misagent
+            .install(profile_bytes)
+            .await
+            .map_err(|e| anyhow::anyhow!("Misagent install failed: {e:?}"))?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
 
     info!("Refresh complete");
     Ok(())

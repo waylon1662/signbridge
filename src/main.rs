@@ -52,6 +52,10 @@ async fn main() {
 
     info!("JAS starting");
 
+    // Illegal CIDR env entries are fatal at startup, not silently
+    // dropped (a typo must not quietly widen/narrow trust).
+    jas::server::auth::validate_env_cidrs();
+
     // Built-in portal admin password: first start generates a long
     // random one, stores only its hash in the data volume, and
     // prints it to the log exactly once.
@@ -59,31 +63,38 @@ async fn main() {
 
     // Apply a staged backup import before opening the database
     // (backs up current data first; see backup_export).
+    jas::server::backup_export::cleanup_stale_snapshots(&config);
     jas::server::backup_export::apply_pending_import(&config);
 
     // Create DB pool and run migrations.
     let pool = create_pool(&config).await.expect("Database init failed");
     info!("Database ready at {}", config.storage.database_path);
 
-    let anisette_url = sqlx::query_scalar!(
+    let stored_anisette: Option<String> = sqlx::query_scalar!(
         "SELECT value FROM sideload_storage WHERE key = '_server/anisette_url'"
     )
     .fetch_optional(&pool)
     .await
     .ok()
-    .flatten()
-    .and_then(|url| {
-        jas::server::auth::validate_anisette_url(&url)
-            .map_err(|e| tracing::warn!("Stored anisette URL rejected ({e}); using default"))
-            .ok()
-    })
-    .unwrap_or_else(|| "https://ani.stikstore.app".to_string());
+    .flatten();
+    let anisette_url = match stored_anisette {
+        Some(url) => match jas::server::auth::validate_anisette_url_resolved(&url).await {
+            Ok(valid) => valid,
+            Err(e) => {
+                tracing::warn!("Stored anisette URL rejected ({e}); using default");
+                "https://ani.stikstore.app".to_string()
+            }
+        },
+        None => "https://ani.stikstore.app".to_string(),
+    };
     info!("Anisette server: {anisette_url}");
 
     // Job queue channel.
-    let (job_tx, job_rx) = mpsc::channel::<jas::server::state::JobRequest>(256);
+    let (job_tx, job_rx) = mpsc::channel::<jas::server::state::JobRequest>(64);
 
     let app_state = AppState::new(pool, config.clone(), key, job_tx, anisette_url);
+    jas::server::admin::set_gate_state(app_state.clone());
+    jas::server::onboard::recover_signing_sessions(&app_state).await;
     // Restart leftovers: orphan sign/session dirs + cache cap.
     jas::server::api::cleanup_orphan_dirs(&app_state);
 

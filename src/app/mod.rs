@@ -464,6 +464,56 @@ pub async fn dashboard_summary() -> Result<Vec<DeviceSummary>, ServerFnError> {
     Ok(out)
 }
 
+#[cfg(feature = "ssr")]
+fn valid_bundle_id(bundle: &str) -> bool {
+    !bundle.is_empty()
+        && bundle.len() <= 255
+        && bundle.trim() == bundle
+        && !bundle.starts_with(['.', '-'])
+        && !bundle.ends_with(['.', '-'])
+        && !bundle.contains("..")
+        && bundle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+#[cfg(feature = "ssr")]
+async fn remove_unshared_ipa_file(
+    state: &crate::server::state::AppState,
+    path: &str,
+) {
+    let shared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
+        .bind(path)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(1);
+    if shared != 0 {
+        return;
+    }
+    let ipa_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir);
+    let target = std::path::PathBuf::from(path);
+    // Symlink: unlink only, never follow. Regular file: canonical
+    // parent must be inside canonical ipa_dir.
+    match tokio::fs::symlink_metadata(&target).await {
+        Ok(md) if md.file_type().is_symlink() => {
+            if target.starts_with(&ipa_dir) {
+                let _ = tokio::fs::remove_file(&target).await;
+            }
+        }
+        Ok(_) => {
+            if let (Ok(canon_dir), Ok(canon)) = (
+                tokio::fs::canonicalize(&ipa_dir).await,
+                tokio::fs::canonicalize(&target).await,
+            ) {
+                if canon.starts_with(&canon_dir) && canon != canon_dir {
+                    let _ = tokio::fs::remove_file(&canon).await;
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
 #[server]
 pub async fn register_device(
     ip: String,
@@ -491,11 +541,15 @@ pub async fn register_device(
         .await
         .map_err(|e| ServerFnError::new(format!("设备连接失败：{e}")))?;
 
-    let encrypted = state.crypto.encrypt(&pairing_bytes);
+    let udid = udid.trim().to_uppercase();
+    let encrypted = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_device_pairing(&udid),
+        &pairing_bytes,
+    );
 
-    let id = uuid::Uuid::new_v4().to_string();
-    db::insert_device(
-        &state.db, &id, &name, &udid, &ip, 49152, &encrypted, "static",
+    let proposed_id = uuid::Uuid::new_v4().to_string();
+    let id = db::insert_device(
+        &state.db, &proposed_id, &name, &udid, &ip, 49152, &encrypted, "static",
     )
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -509,9 +563,25 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    let device = db::get_device(&state.db, &id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let ipa_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT ipa_path FROM apps WHERE device_id = ? AND ipa_path IS NOT NULL",
+    )
+    .bind(&id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
     db::delete_device(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if let Some(device) = device {
+        crate::server::api::purge_sign_jobs_for_udid(&device.udid);
+    }
+    for path in &ipa_paths {
+        remove_unshared_ipa_file(&state, path).await;
+    }
     crate::server::api::clear_portal_caches(&state);
     Ok(())
 }
@@ -548,7 +618,7 @@ pub async fn begin_login(
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     // Apple ID trimmed; password exact (never trimmed).
-    apple_login::begin_login(&state, apple_id.trim().to_string(), password)
+    apple_login::begin_login(&state, apple_id.trim().to_lowercase(), password)
         .await
         .map_err(ServerFnError::new)
 }
@@ -654,7 +724,10 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
         .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
     let resp = dev_session
-        .list_app_ids(&team, None)
+        .list_app_ids(
+            &team,
+            isideload::dev::device_type::DeveloperDeviceType::Ios,
+        )
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
@@ -727,7 +800,10 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
 
     let pairing_bytes = state
         .crypto
-        .decrypt(&device.pairing_blob)
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_device_pairing(&device.udid),
+            &device.pairing_blob,
+        )
         .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
     let installed =
@@ -743,18 +819,56 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
+    // Incomplete installed list guard: if most known apps are
+    // missing, the list is untrustworthy — prune nothing.
+    let known: Vec<_> = rows.iter().filter(|r| r.installed_at.is_some()).collect();
+    let missing = known
+        .iter()
+        .filter(|r| !installed.contains(&r.bundle_id))
+        .count();
+    if known.len() >= 4 && missing * 2 > known.len() {
+        return Err(ServerFnError::new(
+            "设备返回的应用列表不完整，已跳过清理以免误删",
+        ));
+    }
     let mut pruned = 0usize;
     for r in rows {
         if r.installed_at.is_some() && !installed.contains(&r.bundle_id) {
+            // Same stale confirmation as the scheduler: only delete
+            // after 3 consecutive absences.
+            let stale: i64 = sqlx::query_scalar(
+                "UPDATE apps SET stale_count = stale_count + 1, \
+                 stale_since = COALESCE(stale_since, ?) WHERE id = ? \
+                 RETURNING stale_count",
+            )
+            .bind(crate::server::auth::now())
+            .bind(&r.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+            if stale < 3 {
+                continue;
+            }
             tracing::info!(
-                "Pruning {} ({}): not present on device",
+                "Pruning {} ({}): absent in {stale} consecutive reconciles",
                 r.display_name,
                 r.bundle_id
             );
+            let ipa_path = r.ipa_path.clone();
             db::delete_app(&state.db, &r.id)
                 .await
                 .map_err(|e| ServerFnError::new(e.to_string()))?;
+            if let Some(path) = ipa_path {
+                remove_unshared_ipa_file(&state, &path).await;
+            }
             pruned += 1;
+        } else if installed.contains(&r.bundle_id) {
+            let _ = sqlx::query(
+                "UPDATE apps SET stale_count = 0, stale_since = NULL WHERE id = ?",
+            )
+            .bind(&r.id)
+            .execute(&state.db)
+            .await;
         }
     }
     Ok(pruned)
@@ -814,9 +928,16 @@ pub async fn install_ipa(
         )));
     }
 
+    // 512MB cap checked on the encoded length before decoding.
+    if ipa_bytes_b64.len() > 700 * 1024 * 1024 {
+        return Err(ServerFnError::new("IPA 文件过大（上限 512MB）"));
+    }
     let ipa_bytes = base64::engine::general_purpose::STANDARD
         .decode(&ipa_bytes_b64)
         .map_err(|e| ServerFnError::new(format!("IPA 数据无效：{e}")))?;
+    if ipa_bytes.len() > 512 * 1024 * 1024 {
+        return Err(ServerFnError::new("IPA 文件过大（上限 512MB）"));
+    }
 
     if ipa_bytes.is_empty() {
         return Err(ServerFnError::new(
@@ -831,25 +952,57 @@ pub async fn install_ipa(
 
     let info = sideload::read_ipa_info(&ipa_bytes)
         .map_err(|e| ServerFnError::new(format!("无法读取 IPA 信息：{e}")))?;
+    if !valid_bundle_id(&info.bundle_id) {
+        return Err(ServerFnError::new(format!(
+            "IPA bundle ID 不合法：{}",
+            info.bundle_id
+        )));
+    }
+    // Active-job conflict check before writing anything.
+    let existing_app: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM apps WHERE device_id = ? AND bundle_id = ?",
+    )
+    .bind(&device_id)
+    .bind(&info.bundle_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if let Some(existing_id) = &existing_app {
+        if db::active_job_for_app(&state.db, existing_id).await.is_some() {
+            return Err(ServerFnError::new("此应用已有排队/运行中的任务"));
+        }
+    }
 
-    // Optionally persist the IPA.
-    let ipa_path = if store {
-        let dir = &state.config.storage.ipa_dir;
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-        let filename = format!("{dir}/{}.ipa", info.bundle_id);
-        tokio::fs::write(&filename, &ipa_bytes)
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-        Some(filename)
-    } else {
-        let tmp = format!("/tmp/jas_{}.ipa", uuid::Uuid::new_v4());
-        tokio::fs::write(&tmp, &ipa_bytes)
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-        Some(tmp)
-    };
+    // UUID filename under ipa_dir/apps (stored) or ipa_dir/tmp
+    // (one-shot; scheduler deletes after the job). Bundle IDs never
+    // touch the filesystem path. Write-then-rename.
+    let base_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir)
+        .join(if store { "apps" } else { "tmp" });
+    tokio::fs::create_dir_all(&base_dir)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let file_id = uuid::Uuid::new_v4().to_string();
+    let final_path = base_dir.join(format!("{file_id}.ipa"));
+    let staging_path = base_dir.join(format!(".{file_id}.uploading"));
+    tokio::fs::write(&staging_path, &ipa_bytes)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if let Err(e) = tokio::fs::rename(&staging_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&staging_path).await;
+        return Err(ServerFnError::new(e.to_string()));
+    }
+    // Canonical parent check (symlinked ipa_dir components).
+    let canon_dir = tokio::fs::canonicalize(&base_dir)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let canon_file = tokio::fs::canonicalize(&final_path)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if canon_file.parent() != Some(canon_dir.as_path()) {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        return Err(ServerFnError::new("IPA 保存路径校验失败"));
+    }
+    let ipa_path = Some(final_path.to_string_lossy().to_string());
 
     let proposed_app_id = uuid::Uuid::new_v4().to_string();
     let app_id = db::upsert_app(
@@ -870,6 +1023,7 @@ pub async fn install_ipa(
         .await
         .map_err(|e| ServerFnError::new(format!("创建任务失败 (app_id={app_id})：{e}")))?;
     if !inserted {
+        // Keep the app row/file for a later retry; only report.
         return Err(ServerFnError::new("此应用已有排队/运行中的任务"));
     }
 
@@ -884,11 +1038,9 @@ pub async fn install_ipa(
         },
     };
 
-    state
-        .job_tx
-        .send(req)
+    crate::server::scheduler::enqueue_job(&state, req)
         .await
-        .map_err(|_| ServerFnError::new("任务队列已满"))?;
+        .map_err(ServerFnError::new)?;
 
     Ok(job_id)
 }
@@ -930,17 +1082,18 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
         return Err(ServerFnError::new("此应用已有排队/运行中的任务"));
     }
 
-    state
-        .job_tx
-        .send(JobRequest {
+    crate::server::scheduler::enqueue_job(
+        &state,
+        JobRequest {
             job_id: job_id.clone(),
             app_id,
             device_id: app.device_id,
             account_id,
             kind: JobKind::Refresh,
-        })
-        .await
-        .map_err(|_| ServerFnError::new("任务队列已满"))?;
+        },
+    )
+    .await
+    .map_err(ServerFnError::new)?;
 
     Ok(job_id)
 }
@@ -990,9 +1143,9 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
             kind: JobKind::Refresh,
         };
 
-        match state.job_tx.send(req).await {
+        match crate::server::scheduler::enqueue_job(&state, req).await {
             Ok(()) => queued += 1,
-            Err(_) => return Err(ServerFnError::new("任务队列已满")),
+            Err(e) => return Err(ServerFnError::new(e)),
         }
     }
 
@@ -1087,7 +1240,10 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
 
         let pairing_bytes = state
             .crypto
-            .decrypt(&device.pairing_blob)
+            .decrypt_with_context(
+                &crate::server::crypto::ctx_device_pairing(&device.udid),
+                &device.pairing_blob,
+            )
             .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
         sideload::uninstall_app(
@@ -1104,18 +1260,8 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
     db::delete_app(&state.db, &app_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
-    // Remove the stored IPA when no other app references it and it
-    // lives under our IPA directory.
     if let Some(path) = ipa_path {
-        let shared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
-            .bind(&path)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(1);
-        let ipa_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir);
-        if shared == 0 && std::path::Path::new(&path).starts_with(&ipa_dir) {
-            let _ = tokio::fs::remove_file(&path).await;
-        }
+        remove_unshared_ipa_file(&state, &path).await;
     }
     Ok(())
 }
@@ -1135,7 +1281,10 @@ pub async fn export_pairing(device_id: String) -> Result<String, ServerFnError> 
 
     let bytes = state
         .crypto
-        .decrypt(&device.pairing_blob)
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_device_pairing(&device.udid),
+            &device.pairing_blob,
+        )
         .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
     Ok(BASE64_STANDARD.encode(&bytes))
@@ -1153,21 +1302,61 @@ pub async fn reimport_pairing(
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
-    db::get_device(&state.db, &device_id)
+    let device = db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
+    if pairing_blob_b64.len() > 2 * 1024 * 1024 {
+        return Err(ServerFnError::new("配对文件过大"));
+    }
     let bytes = BASE64_STANDARD
         .decode(&pairing_blob_b64)
         .map_err(|e| ServerFnError::new(format!("base64 无效：{e}")))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(ServerFnError::new("配对文件过大"));
+    }
 
     sideload::validate_pairing_bytes(&bytes).map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let encrypted = state.crypto.encrypt(&bytes);
+    // Ownership: the pairing must actually talk to this device and
+    // report the same UDID; otherwise refuse (wrong-device file or
+    // unreachable device both fail closed).
+    let (fetched_udid, _name) = sideload::fetch_device_identity(&device.ip, &bytes)
+        .await
+        .map_err(|e| ServerFnError::new(format!("无法用新配对文件连接设备验证归属：{e}")))?;
+    if fetched_udid.trim().to_uppercase() != device.udid.trim().to_uppercase() {
+        return Err(ServerFnError::new(
+            "配对文件属于另一台设备，已拒绝导入",
+        ));
+    }
+
+    let encrypted = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_device_pairing(&device.udid),
+        &bytes,
+    );
     db::update_device_pairing(&state.db, &device_id, &encrypted)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    let enc_pairing = state.crypto.encrypt_with_context(
+        &crate::server::crypto::ctx_pairing(&device.udid, "rppairing"),
+        &bytes,
+    );
+    let _ = sqlx::query(
+        "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
+         VALUES (?, 'rppairing', ?, ?) \
+         ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+         pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+    )
+    .bind(&device.udid)
+    .bind(&enc_pairing)
+    .bind(crate::server::auth::now())
+    .execute(&state.db)
+    .await;
+    db::clear_device_mdns(&state.db, &device_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    Ok(())
 }
 
 /// Update the static IP stored for a device.
@@ -1243,29 +1432,52 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
 
     let total = certs.len();
     let mut revoked = 0usize;
+    let mut failures: Vec<String> = Vec::new();
 
     for cert in certs {
-        if let Some(serial) = cert.serial_number {
-            if let Err(e) = dev_session
-                .revoke_development_cert(&team, &serial, None)
-                .await
-            {
-                tracing::warn!("吊销证书 {serial} 失败：{e}");
-            } else {
-                revoked += 1;
+        match cert.serial_number {
+            Some(serial) => {
+                if let Err(e) = dev_session
+                    .revoke_development_cert(&team, &serial, None)
+                    .await
+                {
+                    tracing::warn!("吊销证书 {serial} 失败：{e}");
+                    failures.push(format!("{serial}: {e}"));
+                } else {
+                    revoked += 1;
+                }
             }
+            None => failures.push("一张证书没有序列号，无法吊销".to_string()),
         }
     }
 
-    if revoked > 0 {
-        // Cached profiles name the revoked certificates and cached
-        // packages were signed with them; both are dead now.
-        crate::server::api::clear_portal_caches(&state);
+    // Local cert private key is dead weight once revocation was
+    // attempted: drop it (both email casings) and evict caches.
+    {
+        use sha2::Digest;
+        let prefix = crate::server::sideload::account_storage_prefix(&row.apple_id);
+        for email in [row.apple_id.clone(), row.apple_id.to_lowercase()] {
+            let hash = hex::encode(sha2::Sha256::digest(email.as_bytes()));
+            let key = format!("{prefix}/{hash}/key");
+            let _ = sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
+                .bind(&key)
+                .execute(&state.db)
+                .await;
+            crate::server::db::storage::evict_storage_key(&key);
+        }
     }
+    crate::server::api::clear_portal_caches(&state);
     tracing::info!(
         "已吊销 {} 的 {revoked}/{total} 张 iOS 开发证书",
         row.apple_id
     );
+    if !failures.is_empty() {
+        return Err(ServerFnError::new(format!(
+            "吊销了 {revoked}/{total} 张，失败 {} 张：{}",
+            failures.len(),
+            failures.join("；")
+        )));
+    }
     Ok(revoked)
 }
 
@@ -1368,7 +1580,8 @@ pub async fn set_anisette_url(url: String) -> Result<(), ServerFnError> {
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
-    let url = crate::server::auth::validate_anisette_url(&url)
+    let url = crate::server::auth::validate_anisette_url_resolved(&url)
+        .await
         .map_err(ServerFnError::new)?;
 
     sqlx::query!(
@@ -1381,6 +1594,10 @@ pub async fn set_anisette_url(url: String) -> Result<(), ServerFnError> {
     .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     *state.anisette_url.write().await = url;
+    // Provider identity changed: cached portal data and validated
+    // Xcode tokens were minted under the old anisette source.
+    crate::server::api::clear_portal_caches(&state);
+    crate::server::sideload::clear_validated_xcode_tokens();
     Ok(())
 }
 
