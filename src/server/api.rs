@@ -7,8 +7,11 @@
 //!                                 transport}（transport 为小助手下发的
 //!                                 传输模式 auto/direct/loopback，未设 null）
 //!   POST /device/backup/ack   {lastBackupAt}「我已备份」（旧 /backup/ack 同通）
-//!   POST /refresh-profiles    -> {profiles: [{bundleIdentifier, profileDataBase64}]}
+//!   POST /refresh-profiles    -> {profiles: [{bundleIdentifier, profileDataBase64,
+//!                                 warnings}], warnings}
 //!   POST /sign                -> 202 {jobId}   (multipart: ipa file + profiles JSON)
+//!                                 jobs persist in DB (sign_jobs): restart keeps
+//!                                 terminal jobs and resumes queued/running ones
 //!   GET  /sign/{jobId}        -> {jobId, status, error, bundleId, createdAt}
 //!   GET  /sign/{jobId}/download -> signed IPA bytes
 //!   POST /device/resign-sb    -> 202 {jobId}   (re-sign stored SideBridge IPA)
@@ -34,6 +37,7 @@ use isideload::{
         app_groups::AppGroupsApi, app_ids::AppIdsApi, certificates::CertificatesApi,
         developer_session::DeveloperSession, device_type::DeveloperDeviceType,
         teams::{DeveloperTeam, TeamsApi},
+        v1::{app_ids::V1AppIdsApi, capabilities::CapabilitiesApi},
     },
     sideload::{builder::MaxCertsBehavior, sideloader::Sideloader, SideloaderBuilder, TeamSelection},
     util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
@@ -617,6 +621,211 @@ struct RefreshItem {
 }
 
 // ---------------------------------------------------------------------------
+// Entitlement keys -> App ID capabilities.
+//
+// The client sends every entitlement key of the app. Three classes:
+// - inherent keys every team profile already carries (no capability);
+// - com.apple.security.application-groups (handled by the app-group
+//   feature + group assignment below);
+// - everything else needs the matching App ID capability enabled or
+//   the downloaded profile will not contain that entitlement.
+// Capability mapping comes from Apple's v1 capabilities list
+// (profileKey -> capability id), the same source isideload's sign
+// path uses; keys with no mapping, or mapped to a capability a free
+// team cannot use, are reported back as explicit warnings (response
+// + log) instead of being silently dropped.
+// ---------------------------------------------------------------------------
+
+const APP_GROUPS_ENTITLEMENT_KEY: &str = "com.apple.security.application-groups";
+
+const INHERENT_ENTITLEMENT_KEYS: &[&str] = &[
+    "application-identifier",
+    "com.apple.developer.team-identifier",
+    "get-task-allow",
+    "keychain-access-groups",
+];
+
+/// Capabilities a free (personal) team cannot enable; mirrors
+/// isideload's FREE_BLOCKED_CAPS so refresh and sign agree.
+const FREE_BLOCKED_CAPABILITIES: &[&str] = &[
+    "AUTOFILL_CREDENTIAL_PROVIDER",
+    "APPLE_ID_AUTH",
+    "MERCHANT_ACCESSIBILITY_CONTROL",
+    "ICLOUD",
+    "NETWORK_SLICING",
+    "ICLOUD_EXTENDED_SHARE_ACCESS",
+    "IN_APP_PURCHASE",
+    "MDM_MANAGED_ASSOCIATED_DOMAINS",
+    "JOURNALING_SUGGESTIONS",
+];
+
+#[derive(PartialEq)]
+enum EntitlementClass {
+    Inherent,
+    AppGroups,
+    NeedsCapability,
+}
+
+fn classify_entitlement_key(key: &str) -> EntitlementClass {
+    if key == APP_GROUPS_ENTITLEMENT_KEY {
+        EntitlementClass::AppGroups
+    } else if INHERENT_ENTITLEMENT_KEYS.contains(&key) {
+        EntitlementClass::Inherent
+    } else {
+        EntitlementClass::NeedsCapability
+    }
+}
+
+/// Pure planning: given (capability id, profile keys) pairs, decide
+/// which capabilities to enable for these entitlement keys and which
+/// keys cannot be satisfied (explicit warnings, never silent).
+/// When app groups are wanted, their capability rides along in the
+/// same update so a replace-style PATCH cannot drop it.
+fn plan_capabilities(
+    entitlement_keys: &[String],
+    capabilities: &[(String, Vec<String>)],
+    wants_groups: bool,
+) -> (Vec<String>, Vec<String>) {
+    let find_cap = |key: &str| {
+        capabilities
+            .iter()
+            .find(|(_, keys)| keys.iter().any(|k| k == key))
+            .map(|(id, _)| id.clone())
+    };
+    let mut enable: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for key in entitlement_keys {
+        if classify_entitlement_key(key) != EntitlementClass::NeedsCapability {
+            continue;
+        }
+        match find_cap(key) {
+            None => warnings.push(format!(
+                "entitlement {key} 无对应 capability，未启用，profile 可能不含该权限"
+            )),
+            Some(cap) if FREE_BLOCKED_CAPABILITIES.contains(&cap.as_str()) => {
+                warnings.push(format!(
+                    "entitlement {key} 对应 capability {cap} 免费团队不支持，未启用，profile 可能不含该权限"
+                ))
+            }
+            Some(cap) => {
+                if !enable.contains(&cap) {
+                    enable.push(cap);
+                }
+            }
+        }
+    }
+    if wants_groups && !enable.is_empty() {
+        if let Some(cap) = find_cap(APP_GROUPS_ENTITLEMENT_KEY) {
+            if !enable.contains(&cap) {
+                enable.push(cap);
+            }
+        }
+    }
+    (enable, warnings)
+}
+
+/// Enable the capabilities this item's entitlement keys need.
+/// Failures degrade to warnings (the profile is still returned, as
+/// before) but are never silent: response warnings + server log.
+/// The capabilities list is fetched once per refresh request.
+async fn apply_entitlement_capabilities(
+    session: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app_id: &isideload::dev::app_ids::AppId,
+    item: &RefreshItem,
+    wants_groups: bool,
+    caps_cache: &mut Option<Result<Vec<(String, Vec<String>)>, String>>,
+) -> Vec<String> {
+    let needs: Vec<&String> = item
+        .entitlement_keys
+        .iter()
+        .filter(|k| classify_entitlement_key(k) == EntitlementClass::NeedsCapability)
+        .collect();
+    if needs.is_empty() {
+        return Vec::new();
+    }
+    if caps_cache.is_none() {
+        *caps_cache = Some(
+            session
+                .v1_list_capabilities(team)
+                .await
+                .map(|resp| {
+                    resp.data
+                        .into_iter()
+                        .map(|cap| {
+                            let keys = cap
+                                .attributes
+                                .entitlements
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|e| e.profile_key)
+                                .collect();
+                            (cap.id, keys)
+                        })
+                        .collect()
+                })
+                .map_err(|e| auth::redact_sensitive(&e.to_string())),
+        );
+    }
+    let capabilities = match caps_cache.as_ref().unwrap() {
+        Ok(caps) => caps,
+        Err(e) => {
+            let warning = format!(
+                "entitlement capability 列表获取失败，未启用 {}：{e}",
+                needs
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
+            return vec![warning];
+        }
+    };
+    let (enable, mut warnings) =
+        plan_capabilities(&item.entitlement_keys, capabilities, wants_groups);
+    for warning in &warnings {
+        warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
+    }
+    if !enable.is_empty() {
+        match session.v1_update_app_id(team, app_id, enable.clone()).await {
+            Ok(_) => info!(
+                "API refresh-profiles: {} enabled capabilities {:?}",
+                item.bundle_identifier, enable
+            ),
+            Err(e) => {
+                let warning = format!(
+                    "entitlement capability 启用失败（{}）：{}",
+                    enable.join(", "),
+                    auth::redact_sensitive(&e.to_string())
+                );
+                warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
+                warnings.push(warning);
+            }
+        }
+    }
+    warnings
+}
+
+/// Flatten per-profile warnings into one top-level list (bundle id
+/// prefixed) for clients that only read the top level.
+fn collect_profile_warnings(profiles: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for profile in profiles {
+        let bundle = profile
+            .get("bundleIdentifier")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(warnings) = profile.get("warnings").and_then(|v| v.as_array()) {
+            for warning in warnings.iter().filter_map(|v| v.as_str()) {
+                out.push(format!("{bundle}: {warning}"));
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Profile cache: short-lived de-duplication only. A refresh must fetch
 // a fresh profile from Apple so the expiry moves forward; reusing a
 // still-valid profile for days would silently stop renewing. Entries
@@ -632,6 +841,9 @@ const PROFILE_CACHE_TTL_SECS: i64 = 180;
 struct CachedProfile {
     profile_b64: String,
     valid_until: i64,
+    /// Entitlement warnings from the fetch that produced this
+    /// profile; replayed on cache hits so they are not lost.
+    warnings: Vec<String>,
 }
 
 fn profile_cache() -> &'static Mutex<HashMap<String, CachedProfile>> {
@@ -666,10 +878,12 @@ fn profile_cache_key(
     .to_string()
 }
 
-fn cached_profile(key: &str) -> Option<String> {
+fn cached_profile(key: &str) -> Option<(String, Vec<String>)> {
     let mut cache = profile_cache().lock().unwrap_or_else(|p| p.into_inner());
     match cache.get(key) {
-        Some(entry) if entry.valid_until > auth::now() => Some(entry.profile_b64.clone()),
+        Some(entry) if entry.valid_until > auth::now() => {
+            Some((entry.profile_b64.clone(), entry.warnings.clone()))
+        }
         Some(_) => {
             cache.remove(key);
             None
@@ -689,7 +903,12 @@ fn profile_expiry_unix(bytes: &[u8]) -> Option<i64> {
         .map(|t| t.timestamp())
 }
 
-fn store_cached_profile(key: String, profile_b64: String, profile_bytes: &[u8]) {
+fn store_cached_profile(
+    key: String,
+    profile_b64: String,
+    profile_bytes: &[u8],
+    warnings: Vec<String>,
+) {
     // A few minutes at most, and never past the profile's own expiry
     // (one hour of margin). A profile already near expiry is not
     // cached at all, so the next refresh goes back to Apple.
@@ -716,6 +935,7 @@ fn store_cached_profile(key: String, profile_b64: String, profile_bytes: &[u8]) 
         CachedProfile {
             profile_b64,
             valid_until,
+            warnings,
         },
     );
 }
@@ -1166,17 +1386,19 @@ async fn refresh_profiles(
         .items
         .iter()
         .map(|item| {
-            cached_profile(&profile_cache_key(&row.apple_id, row.team_id.as_deref(), &req.device_type, device_udid.as_deref(), item)).map(|profile_b64| {
+            cached_profile(&profile_cache_key(&row.apple_id, row.team_id.as_deref(), &req.device_type, device_udid.as_deref(), item)).map(|(profile_b64, warnings)| {
                 json!({
                     "bundleIdentifier": item.bundle_identifier,
                     "profileDataBase64": profile_b64,
+                    "warnings": warnings,
                 })
             })
         })
         .collect();
     if profiles.iter().all(|p| p.is_some()) {
         let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
-        return Json(json!({ "profiles": profiles })).into_response();
+        let warnings = collect_profile_warnings(&profiles);
+        return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
     }
 
     let _portal_guard = match auth::acquire_portal_lock().await {
@@ -1249,6 +1471,8 @@ async fn refresh_profiles(
     // logged on rollback instead of silently forgotten).
     let mut created_groups: Vec<String> = Vec::new();
     let mut known_groups: Option<std::collections::HashSet<String>> = None;
+    // v1 capabilities list, fetched lazily once per request.
+    let mut caps_cache: Option<Result<Vec<(String, Vec<String>)>, String>> = None;
     let loop_result: Result<(), Response> = 'items: {
         for (index, item) in req.items.iter().enumerate() {
             if profiles[index].is_some() {
@@ -1324,7 +1548,7 @@ async fn refresh_profiles(
             || item
                 .entitlement_keys
                 .iter()
-                .any(|k| k == "com.apple.security.application-groups");
+                .any(|k| k == APP_GROUPS_ENTITLEMENT_KEY);
         if wants_groups {
             let pre_existing = !created_app_ids
                 .iter()
@@ -1406,6 +1630,22 @@ async fn refresh_profiles(
             }
         }
 
+        // Non-app-group entitlement keys: enable the matching App
+        // ID capabilities before downloading, so the profile
+        // actually carries them. Unmappable / free-blocked keys
+        // come back as explicit warnings, never silent drops.
+        // (Capability enables are additive; rollback below does not
+        // undo them on pre-existing AppIDs, same as created groups.)
+        let item_warnings = apply_entitlement_capabilities(
+            &mut session,
+            &team,
+            &app_id,
+            item,
+            wants_groups,
+            &mut caps_cache,
+        )
+        .await;
+
         let mut profile = None;
         let mut profile_err = None;
         for attempt in 1..=3u32 {
@@ -1468,11 +1708,13 @@ async fn refresh_profiles(
             cache_key.clone(),
             profile_b64.clone(),
             profile.encoded_profile.as_ref(),
+            item_warnings.clone(),
         );
         cached_keys.push(cache_key);
         profiles[index] = Some(json!({
             "bundleIdentifier": item.bundle_identifier,
             "profileDataBase64": profile_b64,
+            "warnings": item_warnings,
         }));
         }
         Ok(())
@@ -1533,7 +1775,8 @@ async fn refresh_profiles(
     }
 
     let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
-    Json(json!({ "profiles": profiles })).into_response()
+    let warnings = collect_profile_warnings(&profiles);
+    Json(json!({ "profiles": profiles, "warnings": warnings })).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,7 +1794,13 @@ struct SignJob {
     udid: Option<String>,
     confirm_cert_risk: bool,
     cancel_requested: bool,
+    /// Package cache key, persisted so a resumed job dedupes the
+    /// same way it did before the restart.
+    cache_key: Option<String>,
 }
+
+const JOB_NOT_FOUND_MSG: &str =
+    "签名任务不存在（ID 不对、已过期清理，或服务器重启后任务已失效），请重新提交签名";
 
 pub(crate) fn sign_job_cancel_requested(job_id: &str) -> bool {
     sign_jobs()
@@ -1562,27 +1811,260 @@ pub(crate) fn sign_job_cancel_requested(job_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Drop in-memory sign jobs for a deleted device (dirs included).
-pub(crate) fn purge_sign_jobs_for_udid(udid: &str) {
+/// Drop sign jobs for a deleted device (memory, DB rows, dirs).
+pub(crate) async fn purge_sign_jobs_for_udid(udid: &str) {
+    let mut ids = Vec::new();
     let mut dirs = Vec::new();
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
-        jobs.retain(|_, job| {
+        jobs.retain(|id, job| {
             let keep = job.udid.as_deref() != Some(udid);
             if !keep {
+                ids.push(id.clone());
                 dirs.push(job.dir.clone());
             }
             keep
         });
     }
+    delete_persisted_sign_jobs(&ids).await;
     for dir in dirs {
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 }
 
 fn sign_jobs() -> &'static Arc<Mutex<HashMap<String, SignJob>>> {
     static JOBS: OnceLock<Arc<Mutex<HashMap<String, SignJob>>>> = OnceLock::new();
     JOBS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+// ---------------------------------------------------------------------------
+// Sign-job persistence (migration 010, table sign_jobs).
+//
+// The in-memory map stays authoritative while running; every create
+// and status transition is written through to SQLite. On startup
+// init_sign_jobs reloads the table: terminal jobs stay queryable
+// (done jobs downloadable while signed.ipa is still on disk) and
+// queued/running jobs resume from their on-disk input, so a restart
+// no longer loses jobs. A job whose input/package is gone becomes
+// an explicit failed job telling the client to resubmit, instead of
+// a bare 404. Paths are derived from job id + kind, never trusted
+// from the row (a tampered/imported DB must not point downloads or
+// deletions outside sign-jobs/).
+// ---------------------------------------------------------------------------
+
+static SIGN_JOB_STATE: OnceLock<AppState> = OnceLock::new();
+
+fn sign_job_db() -> Option<sqlx::SqlitePool> {
+    SIGN_JOB_STATE.get().map(|state| state.db.clone())
+}
+
+/// Write-through upsert of the in-memory snapshot. Persistence
+/// failure only warns: the job still runs from memory (pre-010
+/// behaviour) rather than failing the client's sign request.
+async fn persist_sign_job(job_id: &str) {
+    let Some(db) = sign_job_db() else { return };
+    // Scope the guard: it must not live across the await below or
+    // every handler future awaiting this stops being Send.
+    let job = {
+        sign_jobs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(job_id)
+            .cloned()
+    };
+    let Some(job) = job else { return };
+    let error = job.error.as_ref().map(|e| e.to_string());
+    let result = sqlx::query(
+        "INSERT INTO sign_jobs (id, status, error, bundle_id, created_at, \
+         updated_at, kind, udid, confirm_cert_risk, cancel_requested, cache_key) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, \
+         error = excluded.error, bundle_id = excluded.bundle_id, \
+         updated_at = excluded.updated_at, \
+         cancel_requested = excluded.cancel_requested, \
+         cache_key = excluded.cache_key",
+    )
+    .bind(job_id)
+    .bind(job.status)
+    .bind(error)
+    .bind(&job.bundle_id)
+    .bind(job.created_at)
+    .bind(auth::now())
+    .bind(job.kind)
+    .bind(&job.udid)
+    .bind(job.confirm_cert_risk as i64)
+    .bind(job.cancel_requested as i64)
+    .bind(&job.cache_key)
+    .execute(&db)
+    .await;
+    if let Err(e) = result {
+        warn!(
+            "API sign job {} persist failed: {e}",
+            auth::mask_tail(job_id)
+        );
+    }
+}
+
+async fn delete_persisted_sign_jobs(ids: &[String]) {
+    let Some(db) = sign_job_db() else { return };
+    for id in ids {
+        if let Err(e) = sqlx::query("DELETE FROM sign_jobs WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+        {
+            warn!("API sign job {} delete failed: {e}", auth::mask_tail(id));
+        }
+    }
+}
+
+async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) {
+    set_job(job_id, update);
+    persist_sign_job(job_id).await;
+}
+
+/// Startup: register the DB handle, reload persisted jobs, resume
+/// the ones that were queued/running when the process died.
+/// Call before cleanup_orphan_dirs so restored job dirs count as
+/// known and are not aged out from under a resumed job.
+pub async fn init_sign_jobs(state: &AppState) {
+    let _ = SIGN_JOB_STATE.set(state.clone());
+    use sqlx::Row;
+    let rows = match sqlx::query(
+        "SELECT id, status, error, bundle_id, created_at, kind, udid, \
+         confirm_cert_risk, cancel_requested, cache_key FROM sign_jobs",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!("Sign job restore failed: {e}");
+            return;
+        }
+    };
+    let now = auth::now();
+    let mut resume: Vec<(String, PathBuf, PathBuf, Option<String>, bool)> = Vec::new();
+    let mut expired_ids: Vec<String> = Vec::new();
+    let mut expired_dirs: Vec<PathBuf> = Vec::new();
+    let mut restored = 0usize;
+    for row in rows {
+        let id: String = row.get("id");
+        // Only ids this server minted (uuid v4) may derive paths.
+        if uuid::Uuid::parse_str(&id).is_err() {
+            expired_ids.push(id);
+            continue;
+        }
+        let created_at: i64 = row.get("created_at");
+        let dir = PathBuf::from(&state.config.storage.ipa_dir)
+            .join("sign-jobs")
+            .join(&id);
+        let kind: &'static str = match row.get::<String, _>("kind").as_str() {
+            "sidebridge" => "sidebridge",
+            _ => "upload",
+        };
+        let mut status: &'static str = match row.get::<String, _>("status").as_str() {
+            "queued" => "queued",
+            "running" => "running",
+            "done" => "done",
+            "cancelled" => "cancelled",
+            _ => "failed",
+        };
+        let mut error: Option<Value> = row
+            .get::<Option<String>, _>("error")
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let cancel_requested: bool = row.get::<i64, _>("cancel_requested") != 0;
+        let confirm_cert_risk: bool = row.get::<i64, _>("confirm_cert_risk") != 0;
+        let cache_key: Option<String> = row.get("cache_key");
+        let terminal = matches!(status, "done" | "failed" | "cancelled");
+        if terminal && now - created_at >= SIGN_JOB_RETENTION_SECS {
+            expired_ids.push(id);
+            expired_dirs.push(dir);
+            continue;
+        }
+        match status {
+            "done" if !dir.join("signed.ipa").exists() => {
+                status = "failed";
+                error = Some(json!({
+                    "code": "job_expired",
+                    "message": "已签安装包已过期清理，请重新签名",
+                }));
+            }
+            "queued" | "running" if cancel_requested => {
+                status = "cancelled";
+                expired_dirs.push(dir.clone());
+            }
+            "queued" | "running" => {
+                let input = if kind == "sidebridge" {
+                    sidebridge_ipa_path(state)
+                } else {
+                    dir.join("input.ipa")
+                };
+                if input.exists() {
+                    status = "queued";
+                    resume.push((
+                        id.clone(),
+                        input,
+                        dir.clone(),
+                        cache_key.clone(),
+                        confirm_cert_risk,
+                    ));
+                } else {
+                    status = "failed";
+                    error = Some(json!({
+                        "code": "job_input_missing",
+                        "message": "签名任务输入包已丢失（服务器重启/清理），请重新提交签名",
+                    }));
+                }
+            }
+            _ => {}
+        }
+        let job = SignJob {
+            status,
+            error,
+            bundle_id: row.get("bundle_id"),
+            created_at,
+            dir,
+            kind,
+            udid: row.get("udid"),
+            confirm_cert_risk,
+            cancel_requested,
+            cache_key,
+        };
+        sign_jobs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), job);
+        restored += 1;
+        persist_sign_job(&id).await;
+    }
+    delete_persisted_sign_jobs(&expired_ids).await;
+    for dir in expired_dirs {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+    if restored > 0 || !resume.is_empty() {
+        info!(
+            "Restored {restored} sign job(s) from DB, resuming {}",
+            resume.len()
+        );
+    }
+    for (job_id, input, dir, cache_key, confirm_cert_risk) in resume {
+        // SideBridge-resign job dirs may have been cleaned while
+        // the stored IPA survived; signing writes into the dir.
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let inflight = register_sign_inflight(
+            cache_key.clone().unwrap_or_else(|| format!("job:{job_id}")),
+            confirm_cert_risk,
+        );
+        tokio::spawn(run_sign_job(
+            state.clone(),
+            job_id,
+            input,
+            dir,
+            Some(inflight),
+            cache_key,
+        ));
+    }
 }
 
 /// In-flight sign registry keyed by package cache key + confirm
@@ -1773,9 +2255,12 @@ pub(crate) fn spawn_background_cleanup(state: &AppState) {
         return;
     }
     let state = state.clone();
-    tokio::task::spawn_blocking(move || {
-        cleanup_expired_jobs();
-        cleanup_orphan_dirs(&state);
+    tokio::spawn(async move {
+        cleanup_expired_jobs().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_orphan_dirs(&state);
+        })
+        .await;
     });
 }
 
@@ -1895,24 +2380,27 @@ fn enforce_sign_cache_cap(state: &AppState) {
     }
 }
 
-fn cleanup_expired_jobs() {
+async fn cleanup_expired_jobs() {
     let now = chrono::Utc::now().timestamp();
+    let mut expired_ids = Vec::new();
     let mut expired_dirs = Vec::new();
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
-        jobs.retain(|_, job| {
+        jobs.retain(|id, job| {
             // Only terminal jobs expire; queued/running are never
             // deleted out from under the worker by age.
             let terminal = matches!(job.status, "done" | "failed" | "cancelled");
             let keep = !terminal || now - job.created_at < SIGN_JOB_RETENTION_SECS;
             if !keep {
+                expired_ids.push(id.clone());
                 expired_dirs.push(job.dir.clone());
             }
             keep
         });
     }
+    delete_persisted_sign_jobs(&expired_ids).await;
     for dir in expired_dirs {
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 }
 
@@ -2120,22 +2608,25 @@ async fn sign(
                 let _ = tokio::fs::remove_dir_all(&dir).await;
                 return resp;
             }
-            let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
-            jobs.insert(
-                job_id.clone(),
-                SignJob {
-                    status: "done",
-                    error: None,
-                    bundle_id: Some(bundle_id),
-                    created_at: chrono::Utc::now().timestamp(),
-                    dir: dir.clone(),
-                    kind: "upload",
-                    udid,
-                    confirm_cert_risk,
-                    cancel_requested: false,
-                },
-            );
-            drop(jobs);
+            {
+                let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+                jobs.insert(
+                    job_id.clone(),
+                    SignJob {
+                        status: "done",
+                        error: None,
+                        bundle_id: Some(bundle_id),
+                        created_at: chrono::Utc::now().timestamp(),
+                        dir: dir.clone(),
+                        kind: "upload",
+                        udid,
+                        confirm_cert_risk,
+                        cancel_requested: false,
+                        cache_key: cache_key.clone(),
+                    },
+                );
+            }
+            persist_sign_job(&job_id).await;
             return (
                 StatusCode::ACCEPTED,
                 Json(json!({ "jobId": job_id, "status": "done", "cached": true })),
@@ -2196,9 +2687,11 @@ async fn sign(
                 udid,
                 confirm_cert_risk,
                 cancel_requested: false,
+                cache_key: cache_key.clone(),
             },
         );
     }
+    persist_sign_job(&job_id).await;
     info!("API sign job {} queued", auth::mask_tail(&job_id));
     tokio::spawn(run_sign_job(
         state,
@@ -2225,14 +2718,14 @@ async fn run_sign_job(
     cache_key: Option<String>,
 ) {
     if sign_job_cancel_requested(&job_id) {
-        set_job(&job_id, |j| j.status = "cancelled");
+        set_job_persist(&job_id, |j| j.status = "cancelled").await;
         if let Some(guard) = inflight.as_mut() {
             guard.finish(&Err("sign_cancelled".to_string()));
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return;
     }
-    set_job(&job_id, |j| j.status = "running");
+    set_job_persist(&job_id, |j| j.status = "running").await;
     let job = get_job(&job_id);
     let confirm_cert_risk = job.as_ref().map(|j| j.confirm_cert_risk).unwrap_or(false);
     let rate = job.as_ref().map(|j| {
@@ -2270,7 +2763,7 @@ async fn run_sign_job(
     match result {
         Ok(bundle_id) => {
             if sign_job_cancel_requested(&job_id) {
-                set_job(&job_id, |j| j.status = "cancelled");
+                set_job_persist(&job_id, |j| j.status = "cancelled").await;
                 let _ = tokio::fs::remove_dir_all(&dir).await;
                 return;
             }
@@ -2279,23 +2772,25 @@ async fn run_sign_job(
                 auth::mask_tail(&job_id)
             );
             record_sb_resign(&state, &job_id, &bundle_id).await;
-            set_job(&job_id, |j| {
+            set_job_persist(&job_id, |j| {
                 j.status = "done";
                 j.bundle_id = Some(bundle_id);
-            });
+            })
+            .await;
         }
         Err(message) if message == "sign_cancelled" => {
-            set_job(&job_id, |j| j.status = "cancelled");
+            set_job_persist(&job_id, |j| j.status = "cancelled").await;
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
         Err(message) => {
             warn!("API sign job {} failed: {}", auth::mask_tail(&job_id), auth::redact_sensitive(&message));
             let (_, code) = map_portal_error(&message);
             let message = auth::redact_sensitive(&message);
-            set_job(&job_id, |j| {
+            set_job_persist(&job_id, |j| {
                 j.status = "failed";
                 j.error = Some(json!({ "code": code, "message": message }));
-            });
+            })
+            .await;
         }
     }
 }
@@ -2722,7 +3217,7 @@ fn get_job(job_id: &str) -> Option<SignJob> {
             )
             .is_ok()
     {
-        tokio::task::spawn_blocking(cleanup_expired_jobs);
+        tokio::spawn(cleanup_expired_jobs());
     }
     sign_jobs()
         .lock()
@@ -2752,7 +3247,7 @@ async fn sign_status(
         None => api_error(
             StatusCode::NOT_FOUND,
             "job_not_found",
-            "sign job not found (unknown id, expired after 24h, or server restarted)",
+            JOB_NOT_FOUND_MSG,
         ),
     }
 }
@@ -2770,7 +3265,7 @@ async fn sign_download(
         return api_error(
             StatusCode::NOT_FOUND,
             "job_not_found",
-            "sign job not found (unknown id, expired after 24h, or server restarted)",
+            JOB_NOT_FOUND_MSG,
         );
     };
     if job.status != "done" {
@@ -2798,16 +3293,18 @@ async fn sign_cancel(
         Err(resp) => return resp,
     };
     let mut dir_to_remove = None;
+    let mut cancel_applied = false;
     let response = {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         match jobs.get_mut(&job_id).filter(|job| job.udid == udid) {
             None => api_error(
                 StatusCode::NOT_FOUND,
                 "job_not_found",
-                "sign job not found (unknown id, expired after 24h, or server restarted)",
+                JOB_NOT_FOUND_MSG,
             ),
             Some(job) => match job.status {
                 "queued" => {
+                    cancel_applied = true;
                     job.cancel_requested = true;
                     job.status = "cancelled";
                     dir_to_remove = Some(job.dir.clone());
@@ -2819,6 +3316,7 @@ async fn sign_cancel(
                     .into_response()
                 }
                 "running" => {
+                    cancel_applied = true;
                     job.cancel_requested = true;
                     Json(json!({
                         "jobId": job_id,
@@ -2827,12 +3325,15 @@ async fn sign_cancel(
                     }))
                     .into_response()
                 }
-                "cancelled" => Json(json!({
-                    "jobId": job_id,
-                    "status": "cancelled",
-                    "cancelRequested": true,
-                }))
-                .into_response(),
+                "cancelled" => {
+                    cancel_applied = true;
+                    Json(json!({
+                        "jobId": job_id,
+                        "status": "cancelled",
+                        "cancelRequested": true,
+                    }))
+                    .into_response()
+                }
                 other => api_error(
                     StatusCode::CONFLICT,
                     "job_not_cancellable",
@@ -2841,6 +3342,11 @@ async fn sign_cancel(
             },
         }
     };
+    // Persist the cancel flag/status: a restart must not resurrect
+    // a cancelled job (init_sign_jobs honours cancel_requested).
+    if cancel_applied {
+        persist_sign_job(&job_id).await;
+    }
     if let Some(dir) = dir_to_remove {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
@@ -3006,9 +3512,11 @@ async fn resign_sb(
                 // resign-sb already required confirmCertRisk=true above.
                 confirm_cert_risk: true,
                 cancel_requested: false,
+                cache_key: Some(inflight_key.clone()),
             },
         );
     }
+    persist_sign_job(&job_id).await;
     info!(
         "API SideBridge resign job {} queued",
         auth::mask_tail(&job_id)
@@ -3046,5 +3554,87 @@ mod range_tests {
         // full-body fallback would bypass install accounting).
         assert_eq!(parse_range(Some("bytes= 1-"), 100), Some(Ok((1, 99))));
         assert_eq!(parse_range(Some("bytes=1 - 9"), 100), Some(Ok((1, 9))));
+    }
+}
+
+#[cfg(test)]
+mod entitlement_tests {
+    use super::{classify_entitlement_key, plan_capabilities, EntitlementClass};
+
+    fn caps() -> Vec<(String, Vec<String>)> {
+        vec![
+            (
+                "APP_GROUPS".to_string(),
+                vec!["com.apple.security.application-groups".to_string()],
+            ),
+            (
+                "PUSH_NOTIFICATIONS".to_string(),
+                vec!["aps-environment".to_string()],
+            ),
+            (
+                "ICLOUD".to_string(),
+                vec!["com.apple.developer.icloud-services".to_string()],
+            ),
+        ]
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn classify_keys() {
+        assert!(matches!(
+            classify_entitlement_key("application-identifier"),
+            EntitlementClass::Inherent
+        ));
+        assert!(matches!(
+            classify_entitlement_key("keychain-access-groups"),
+            EntitlementClass::Inherent
+        ));
+        assert!(matches!(
+            classify_entitlement_key("com.apple.security.application-groups"),
+            EntitlementClass::AppGroups
+        ));
+        assert!(matches!(
+            classify_entitlement_key("aps-environment"),
+            EntitlementClass::NeedsCapability
+        ));
+    }
+
+    #[test]
+    fn plan_maps_warns_and_rides_app_groups() {
+        let (enable, warnings) = plan_capabilities(
+            &keys(&[
+                "application-identifier",
+                "com.apple.security.application-groups",
+                "aps-environment",
+                "com.apple.developer.icloud-services",
+                "com.example.unknown-entitlement",
+            ]),
+            &caps(),
+            true,
+        );
+        // Push mapped, app-groups capability rides along.
+        assert_eq!(enable, vec!["PUSH_NOTIFICATIONS", "APP_GROUPS"]);
+        // iCloud free-blocked + unknown key: explicit warnings.
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("ICLOUD") && warnings[0].contains("免费团队不支持"));
+        assert!(warnings[1].contains("无对应 capability"));
+    }
+
+    #[test]
+    fn plan_noop_for_inherent_and_groups_only() {
+        let (enable, warnings) = plan_capabilities(
+            &keys(&[
+                "application-identifier",
+                "get-task-allow",
+                "com.apple.security.application-groups",
+            ]),
+            &caps(),
+            true,
+        );
+        assert!(enable.is_empty());
+        assert!(warnings.is_empty());
     }
 }

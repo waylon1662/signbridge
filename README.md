@@ -44,8 +44,10 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   自续签不走缓存，吊销证书后清缓存。免费 team 最多 2 张证书。
 - 门户单密码（照 SideRelay 做法补短板）：容器首次启动自动生成长随机管理员
   密码，只存加盐哈希到数据卷 `admin-password.hash`，日志只打印一次请立刻保存，
-  无默认弱口令；`/login` 登录、`/admin/password` 改密（只存哈希，改完旧登录
-  失效）；忘记密码删数据卷里 `admin-password.hash` 后重启重新生成，数据不动。
+  保存后请清理容器日志、别让明文长期留存（日志轮转不算清理保证），无默认弱口令；
+  `/login` 登录、`/admin/password` 改密（只存哈希，改完旧登录失效，日志里的初始
+  密码也随之失效）；忘记密码删数据卷里 `admin-password.hash` 后重启重新生成，
+  数据不动。
   反代登录（Authelia）与管理通道（本机/Tailscale）仍可直接进。
 - BridgeHelper-桥助手凭证：输配对码核对后服务端发一个只查签名状态、下载已签包的
   凭证（`X-Helper-Token`，只存哈希、随会话过期），不能注册、发令牌或触发
@@ -151,9 +153,11 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
 - Built-in single-password portal login (SideRelay-style, hardened): on
   first start the container generates a long random admin password, stores
   only its salted hash in the data volume (`admin-password.hash`), and
-  prints it to the log exactly once — save it immediately; there is no
-  default weak password. Log in at `/login`, change it at
-  `/admin/password` (hash only, old logins invalidated). Forgot it:
+  prints it to the log exactly once — save it immediately, then clear
+  the container log so the plaintext does not linger (log rotation is
+  not a cleanup guarantee); there is no default weak password. Log in
+  at `/login`, change it at `/admin/password` (hash only; old logins
+  and the logged initial password are invalidated). Forgot it:
   delete `admin-password.hash` from the data volume and restart to
   regenerate; other data is untouched. Reverse-proxy login (Authelia)
   and the management channel (localhost/Tailscale) still pass directly.

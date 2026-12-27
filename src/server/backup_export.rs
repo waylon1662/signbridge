@@ -310,6 +310,28 @@ async fn strip_tokens(pool: &sqlx::SqlitePool) -> Result<(), String> {
             .await
             .map_err(|e| format!("清理令牌失败，备份中止：{e}"))?;
     }
+    // Persisted sign jobs reference on-disk packages that are not
+    // in the backup; restoring them would resurrect dead jobs.
+    // Older backups (pre-migration-010) have no such table.
+    let has_sign_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sign_jobs'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("校验令牌清理失败，备份中止：{e}"))?;
+    if has_sign_jobs > 0 {
+        sqlx::query("DELETE FROM sign_jobs")
+            .execute(pool)
+            .await
+            .map_err(|e| format!("清理签名任务失败，备份中止：{e}"))?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sign_jobs")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| format!("校验令牌清理失败，备份中止：{e}"))?;
+        if count != 0 {
+            return Err("sign_jobs 未清理干净，备份中止".to_string());
+        }
+    }
     for (label, stmt) in [
         ("device_tokens", "SELECT COUNT(*) FROM device_tokens"),
         (

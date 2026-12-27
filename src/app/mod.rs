@@ -595,7 +595,7 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
         // A sign job may have started during the delete; never
         // purge a running job's directory under it.
         if !crate::server::api::active_sign_job_for_udid(&device.udid) {
-            crate::server::api::purge_sign_jobs_for_udid(&device.udid);
+            crate::server::api::purge_sign_jobs_for_udid(&device.udid).await;
         }
     }
     for path in &ipa_paths {

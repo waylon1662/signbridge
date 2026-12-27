@@ -3,10 +3,16 @@
 //! - First start with no password file: generate a long random
 //!   password, store only its salted iterated hash in the data
 //!   volume, and print the plaintext to the log exactly once with a
-//!   "save it now" prompt. There is no default/weak password.
+//!   "save it now, then clear the log" prompt. There is no
+//!   default/weak password. The log line is the only plaintext copy
+//!   and log rotation is not a cleanup guarantee: after saving,
+//!   clear/truncate the container log, or change the password —
+//!   changing it immediately invalidates the logged initial
+//!   password, so the old log line can no longer log in.
 //! - Change it at `/admin/password` (current password required);
 //!   only the new hash is stored, never plaintext. Changing it
-//!   invalidates existing login cookies.
+//!   invalidates existing login cookies and the initial password
+//!   printed in the first-start log.
 //! - Forgot it: delete the password file
 //!   (`admin-password.hash` next to the database, override with
 //!   `SIGNBRIDGE_ADMIN_PASSWORD_FILE`) and restart — a fresh one is
@@ -198,11 +204,16 @@ fn ensure_password() {
     match write_hash_line(&make_hash_line(&password)) {
         Ok(()) => {
             // Printed exactly once, SR-style. Only the hash is stored.
+            // One line carries the plaintext (not two): fewer copies
+            // sitting in the log until the operator clears it.
             info!("============================================================");
             info!("SignBridge 门户管理员密码（首次生成，只显示这一次，请立刻保存）:");
             info!("  {password}");
-            info!("Portal admin password (generated once, save it now): {password}");
-            info!("改密: 登录后打开 /admin/password");
+            info!("Portal admin password (generated once, save it now).");
+            info!("保存后请清理容器日志，日志里这行明文不要长期留存；");
+            info!("或登录后打开 /admin/password 改密——改密后日志里的初始密码立即失效。");
+            info!("Clear the container log after saving, or change the password");
+            info!("at /admin/password: the logged initial password then stops working.");
             info!(
                 "忘记密码: 删除 {:?} 后重启，会重新生成，数据不动",
                 file_path()
@@ -818,7 +829,8 @@ async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response
              <label>管理员密码 / Admin password\
              <input type=\"password\" name=\"password\" autocomplete=\"current-password\" autofocus required></label>\
              <button type=\"submit\">登录 / Log in</button></form>\
-             <p class=\"muted\">首次密码在容器日志里，只显示一次。忘记了删数据卷里的 \
+             <p class=\"muted\">首次密码在容器日志里，只显示一次；保存后请清理日志，\
+             或登录后改密使日志里的初始密码失效。忘记了删数据卷里的 \
              admin-password.hash 后重启重新生成。</p>"
         ),
     )
@@ -867,7 +879,10 @@ async fn logout(headers: HeaderMap) -> Response {
 
 async fn change_page(Query(q): Query<LoginQuery>) -> Response {
     let done = if q.error.as_deref() == Some("done") {
-        "<p class=\"ok\">密码已修改 / Password changed</p>"
+        "<p class=\"ok\">密码已修改，旧密码（含首次生成时日志里的初始密码）已失效。\
+         仍建议清理含初始密码的旧容器日志。 / Password changed; the old password, \
+         including the initial one printed in the first-start log, no longer works. \
+         Clearing that old log is still recommended.</p>"
     } else if q.error.is_some() {
         "<p class=\"err\">改密失败：当前密码不对、新密码太短（至少 12 位）或两次不一致</p>"
     } else {
@@ -885,7 +900,8 @@ async fn change_page(Query(q): Query<LoginQuery>) -> Response {
              <label>再输一次 / Confirm\
              <input type=\"password\" name=\"confirm\" autocomplete=\"new-password\" required></label>\
              <button type=\"submit\">修改 / Change</button></form>\
-             <p class=\"muted\">只存哈希不存明文；改完旧登录失效。忘记密码删数据卷里的 \
+             <p class=\"muted\">只存哈希不存明文；改完旧登录失效，首次生成时打在容器日志里的\
+             初始密码也随之失效（仍建议清理旧日志，别让明文长期留存）。忘记密码删数据卷里的 \
              admin-password.hash 后重启重新生成，数据不动。</p>"
         ),
     )
@@ -922,7 +938,10 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
         Ok(()) => {
             bump_session_epoch();
             auth::rate_limit_clear(&bucket);
-            info!("Portal admin password changed");
+            info!(
+                "Portal admin password changed; the initial password from the \
+                 first-start log is now invalid (clearing that old log is still recommended)"
+            );
             let mut resp = Redirect::to("/admin/password?error=done").into_response();
             if let Ok(value) = make_cookie(&headers).parse() {
                 resp.headers_mut().insert(header::SET_COOKIE, value);

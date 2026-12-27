@@ -18,9 +18,11 @@ services:
       JAS_REQUIRE_DEVICE_TOKEN: "1"
     volumes:
       # First start generates the portal admin password, prints it to
-      # the container log exactly once (save it), and stores only its
-      # hash as data/admin-password.hash. Forgot it: delete that file
-      # and restart to regenerate; other data is untouched.
+      # the container log exactly once (save it, then clear the log so
+      # the plaintext does not linger; changing the password at
+      # /admin/password also invalidates the logged initial one), and
+      # stores only its hash as data/admin-password.hash. Forgot it:
+      # delete that file and restart to regenerate; data is untouched.
       # JAS only ever writes inside its own data directory.
       - ./data:/var/lib/jas
     restart: unless-stopped

@@ -6,7 +6,7 @@ pub mod storage;
 
 /// Highest migration this build knows; backup import rejects DBs
 /// migrated by a newer build.
-pub const KNOWN_MIGRATION_MAX: i64 = 9;
+pub const KNOWN_MIGRATION_MAX: i64 = 10;
 
 /// (version, checksum hex) for every migration this build knows;
 /// backup import verifies an imported DB's migration records
