@@ -32,7 +32,10 @@ pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
         .filename(db_path)
         .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        // Concurrent writers (scheduler, sign jobs, mDNS) must
+        // queue briefly instead of failing with SQLITE_BUSY.
+        .busy_timeout(std::time::Duration::from_secs(5));
 
     let pool = SqlitePool::connect_with(opts).await?;
 
@@ -217,7 +220,10 @@ pub async fn delete_device(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
         .bind(id)
         .fetch_optional(pool)
         .await?;
-    let mut tx = pool.begin().await?;
+    // IMMEDIATE: the active-job check and the delete must not
+    // interleave with a concurrent job insert (deferred tx would
+    // only take the write lock at the first DELETE).
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs j JOIN apps a ON a.id = j.app_id \
          WHERE a.device_id = ? AND j.status IN ('queued', 'running')",
@@ -509,7 +515,10 @@ pub async fn delete_account(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
             .bind(id)
             .fetch_optional(pool)
             .await?;
-    let mut tx = pool.begin().await?;
+    // IMMEDIATE: the active-job check and the delete must not
+    // interleave with a concurrent job insert (deferred tx would
+    // only take the write lock at the first DELETE).
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs j JOIN apps a ON a.id = j.app_id \
          WHERE a.account_id = ? AND j.status IN ('queued', 'running')",
@@ -593,7 +602,7 @@ pub async fn upsert_app(
            VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(device_id, bundle_id) DO UPDATE SET
              display_name = excluded.display_name,
-             version = excluded.version,
+             version = COALESCE(excluded.version, apps.version),
              ipa_path = COALESCE(excluded.ipa_path, apps.ipa_path),
              account_id = COALESCE(excluded.account_id, apps.account_id)
            RETURNING id"#,
@@ -739,7 +748,10 @@ async fn mark_app_installed_tx(
 pub async fn delete_app(pool: &SqlitePool, app_id: &str) -> sqlx::Result<()> {
     // Check + delete in one transaction: a job inserted between
     // them would otherwise be cascade-deleted under its worker.
-    let mut tx = pool.begin().await?;
+    // IMMEDIATE: the active-job check and the delete must not
+    // interleave with a concurrent job insert (deferred tx would
+    // only take the write lock at the first DELETE).
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs WHERE app_id = ? \
          AND status IN ('queued', 'running')",
@@ -861,10 +873,15 @@ pub async fn update_job_progress(
     progress: i64,
     stage: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query("UPDATE jobs SET progress = ?, stage = ? WHERE id = ?")
+    // Monotonic: progress callbacks spawn unordered writes, a late
+    // low value must not rewind a job that already advanced.
+    sqlx::query(
+        "UPDATE jobs SET progress = ?, stage = ? WHERE id = ? AND progress <= ?",
+    )
         .bind(progress)
         .bind(stage)
         .bind(id)
+        .bind(progress)
         .execute(pool)
         .await?;
     Ok(())

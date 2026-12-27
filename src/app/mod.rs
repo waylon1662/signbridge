@@ -917,6 +917,16 @@ pub async fn install_ipa(
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
+    // The IPA arrives base64 in memory (up to ~700MB encoded +
+    // 512MB decoded): one portal upload at a time, or concurrent
+    // uploads OOM the 2g container.
+    static UPLOAD_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+        std::sync::OnceLock::new();
+    let _upload_permit = UPLOAD_SEM
+        .get_or_init(|| tokio::sync::Semaphore::new(1))
+        .try_acquire()
+        .map_err(|_| ServerFnError::new("已有安装包在上传处理中，稍后再试"))?;
+
     if device_id.is_empty() {
         return Err(ServerFnError::new(
             "device_id is empty, form submission bug",
@@ -1399,8 +1409,18 @@ pub async fn reimport_pairing(
     // Ownership: the pairing must actually talk to this device and
     // report the same UDID; otherwise refuse (wrong-device file or
     // unreachable device both fail closed).
-    let (fetched_udid, _name) = sideload::fetch_device_identity(&device.ip, &bytes)
-        .await
+    // Manual IP first, mDNS address as fallback (onboard-created
+    // devices may have no manual IP at all).
+    let fetched = match sideload::fetch_device_identity(&device.ip, &bytes).await {
+        Ok(v) => Ok(v),
+        Err(manual_err) => match device.mdns_ip.as_deref().filter(|ip| *ip != device.ip) {
+            Some(ip) => sideload::fetch_device_identity(ip, &bytes).await.map_err(|e| {
+                format!("{manual_err}（mDNS 地址也失败：{e}）")
+            }),
+            None => Err(manual_err.to_string()),
+        },
+    };
+    let (fetched_udid, _name) = fetched
         .map_err(|e| ServerFnError::new(format!("无法用新配对文件连接设备验证归属：{e}")))?;
     if fetched_udid.trim().to_uppercase() != device.udid.trim().to_uppercase() {
         return Err(ServerFnError::new(

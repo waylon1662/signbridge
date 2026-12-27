@@ -149,14 +149,28 @@ fn write_hash_line(line: &str) -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
         }
     }
-    let tmp = path.with_extension("hash.tmp");
-    std::fs::write(&tmp, format!("{line}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    // Unique temp name: concurrent password changes must not
+    // write through the same staging file.
+    let tmp = path.with_extension(format!("hash.tmp-{}", uuid::Uuid::new_v4()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(format!("{line}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, &path)
+    write
 }
 
 fn generate_password() -> String {
@@ -250,11 +264,33 @@ pub fn verify_password(password: &str) -> bool {
         hash_password_legacy(password, parts[2], iterations)
     };
     let ok = constant_time_eq(candidate.as_bytes(), parts[3].as_bytes());
+    if !ok {
+        *failed_cache().lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((line.clone(), pw_hash.clone(), auth::now() + 10));
+    }
     if ok {
         *verified_cache().lock().unwrap_or_else(|p| p.into_inner()) =
             Some((line, pw_hash, auth::now() + 300));
     }
     ok
+}
+
+fn failed_cache() -> &'static Mutex<Option<(String, String, i64)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, String, i64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// True when this exact password just failed verification (10s):
+/// the gate and the CSRF check can both ask about the same bogus
+/// Basic credential in one request; the second ask must not burn
+/// another rate-limit reservation and another 600k-round KDF.
+pub fn password_recently_failed(password: &str) -> bool {
+    let Some(line) = read_hash_line() else {
+        return false;
+    };
+    let pw_hash = auth::hash_hex(password);
+    let cache = failed_cache().lock().unwrap_or_else(|p| p.into_inner());
+    matches!(cache.as_ref(), Some((l, p, exp)) if l == &line && p == &pw_hash && *exp > auth::now())
 }
 
 /// True when this exact password was verified moments ago (cache
@@ -305,7 +341,15 @@ fn session_epoch() -> u64 {
 
 fn bump_session_epoch() {
     let next = session_epoch() + 1;
-    let _ = std::fs::write(epoch_path(), next.to_string());
+    // Atomic replace: a crash mid-write must not truncate the
+    // epoch back to a parse failure (= 0, reviving old cookies).
+    let path = epoch_path();
+    let tmp = path.with_extension(format!("epoch.tmp-{}", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp, next.to_string()).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 fn session_mac(expiry: i64) -> String {
@@ -391,6 +435,9 @@ async fn basic_or_header_valid(headers: &HeaderMap) -> bool {
     };
     if password_recently_verified(&pw) {
         return true;
+    }
+    if password_recently_failed(&pw) {
+        return false;
     }
     let bucket = format!("admin-cred:{}", auth::client_ip(headers));
     // Reserve before the KDF: concurrent guesses cannot all pass a
@@ -597,6 +644,10 @@ fn add_security_headers(resp: &mut Response, path: &str) {
         "nosniff".parse().unwrap(),
     );
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        "SAMEORIGIN".parse().unwrap(),
+    );
     if path.starts_with("/onboard")
         || path.starts_with("/helper")
         || path.starts_with("/admin")

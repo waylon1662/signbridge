@@ -159,10 +159,31 @@ async fn main() {
         let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
         // ConnectInfo peer address drives channel classification
         // (management vs public); Host headers are never trusted.
+        // Graceful shutdown on SIGTERM/SIGINT: stop accepting and
+        // let in-flight requests finish instead of being killed
+        // mid-sign / mid-upload by the container runtime.
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(async {
+            #[cfg(unix)]
+            {
+                let mut term = tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )
+                .expect("SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            info!("Shutdown signal received, draining connections");
+        })
         .await
         .unwrap();
     }

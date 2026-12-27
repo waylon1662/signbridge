@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO apps (id, device_id, bundle_id, display_name, version, ipa_path, account_id)\n           VALUES (?, ?, ?, ?, ?, ?, ?)\n           ON CONFLICT(device_id, bundle_id) DO UPDATE SET\n             display_name = excluded.display_name,\n             version = COALESCE(excluded.version, apps.version),\n             ipa_path = COALESCE(excluded.ipa_path, apps.ipa_path),\n             account_id = COALESCE(excluded.account_id, apps.account_id)\n           RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ab815d95ae8a37528843b3c3bba8bc405069ec359611f69975a6ab46f47ca1f8"
+}

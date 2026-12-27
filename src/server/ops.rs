@@ -253,9 +253,10 @@ pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option
     // not be inferred as the free limit: no warning, max reported 0
     // with maxKnown/warningUnknown flags for the client.
     let max_known = max.is_some();
-    let max_eff = max.unwrap_or(0).max(0);
-    let used = used.map(|u| u.max(0));
-    let available = available.map(|a| a.max(0));
+    // Clamp absurd snapshot values so u * 100 below cannot overflow.
+    let max_eff = max.unwrap_or(0).clamp(0, 1_000_000);
+    let used = used.map(|u| u.clamp(0, 1_000_000));
+    let available = available.map(|a| a.clamp(0, 1_000_000));
     let avail_eff = available.or_else(|| {
         if max_known {
             used.map(|u| (max_eff - u).max(0))

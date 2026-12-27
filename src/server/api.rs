@@ -879,9 +879,16 @@ fn free_disk_bytes(path: &PathBuf) -> Option<u64> {
 }
 
 fn free_disk_bytes_uncached(path: &PathBuf) -> Option<u64> {
+    // ipa_dir may not exist yet on a fresh install: df the nearest
+    // existing ancestor instead of giving up (which disabled the
+    // disk waterline exactly when the disk could be full).
+    let mut probe = path.as_path();
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
     let out = std::process::Command::new("df")
         .arg("-Pk")
-        .arg(path)
+        .arg(probe)
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -907,6 +914,10 @@ pub(crate) fn parse_range(
         return None;
     }
     let (start_s, end_s) = raw.split_once('-')?;
+    // Trim both sides: "bytes= 1-" must parse as the resume range
+    // it is, not fall back to a full-body 200 that install-link
+    // accounting treats as an uncounted resume.
+    let (start_s, end_s) = (start_s.trim(), end_s.trim());
     if start_s.is_empty() {
         // Suffix range: last N bytes.
         let n: u64 = end_s.parse().ok()?;
@@ -1794,7 +1805,24 @@ pub fn cleanup_orphan_dirs(state: &AppState) {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
-                if !path.is_dir() || known.contains(&path) {
+                if known.contains(&path) {
+                    continue;
+                }
+                // Stale top-level files (interrupted uploads) age
+                // out on the same clock as directories.
+                if !path.is_dir() {
+                    let old = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .map(|t| {
+                            now.duration_since(t)
+                                .map(|d| d.as_secs() > max_age_secs)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if old {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     continue;
                 }
                 let old = entry
@@ -1956,11 +1984,6 @@ async fn sign(
     let mut confirm_cert_risk = false;
     let mut field_count = 0usize;
     loop {
-        field_count += 1;
-        if field_count > 16 {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            return bad_request("multipart fields too many");
-        }
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
@@ -1969,6 +1992,11 @@ async fn sign(
                 return bad_request(format!("multipart error: {e}"));
             }
         };
+        field_count += 1;
+        if field_count > 16 {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return bad_request("multipart fields too many");
+        }
         let name = field.name().unwrap_or_default().to_string();
         match name.as_str() {
             // The unsigned IPA. Streamed to disk; IPAs can be hundreds of MB.
@@ -2478,6 +2506,22 @@ pub(crate) async fn sign_ipa_guarded(
                         if let Some(bundle_id) =
                             sign_cache_hit(state, key, dir).await
                         {
+                            // A follower copy is a full package
+                            // retained like a cache hit: it counts
+                            // against the hourly quota too, or
+                            // concurrent duplicates bypass it.
+                            if let Some((udid, kind)) = &rate {
+                                if record_sign_rate(udid.as_deref(), kind).is_err() {
+                                    let _ = tokio::fs::remove_file(
+                                        dir.join("signed.ipa"),
+                                    )
+                                    .await;
+                                    return Err(
+                                        "rate_limited: 签名太频繁，稍后再试"
+                                            .to_string(),
+                                    );
+                                }
+                            }
                             return Ok(bundle_id);
                         }
                     }
@@ -2998,5 +3042,9 @@ mod range_tests {
         assert_eq!(parse_range(Some("bytes=100-"), 100), Some(Err(())));
         assert_eq!(parse_range(Some("bytes=0-1,3-4"), 100), None);
         assert_eq!(parse_range(Some("items=0-9"), 100), None);
+        // Whitespace around the dash still parses as a range (a
+        // full-body fallback would bypass install accounting).
+        assert_eq!(parse_range(Some("bytes= 1-"), 100), Some(Ok((1, 99))));
+        assert_eq!(parse_range(Some("bytes=1 - 9"), 100), Some(Ok((1, 9))));
     }
 }

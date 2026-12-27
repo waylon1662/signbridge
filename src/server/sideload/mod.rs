@@ -107,6 +107,13 @@ async fn open_cdtunnel_inner(
             .map_err(|e| anyhow::anyhow!("create_tcp_listener failed: {e:?}"))
     })
     .await?;
+    // The device names this port; never connect to a privileged
+    // service port on it at its say-so.
+    if tunnel_port < 1024 {
+        return Err(anyhow::anyhow!(
+            "CDTunnel listener port {tunnel_port} is privileged, refusing"
+        ));
+    }
     info!("CDTunnel listener on {}:{tunnel_port}", mask_tail(device_ip));
 
     let tunnel_stream = stage(10, "CDTunnel TCP connect", async {
@@ -134,6 +141,9 @@ async fn open_cdtunnel_inner(
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid tunnel server IP: {e}"))?;
     let mtu = tunnel.info.mtu;
+    if !(576..=9000).contains(&mtu) {
+        return Err(anyhow::anyhow!("CDTunnel MTU {mtu} out of range"));
+    }
     let rsd_port = tunnel.info.server_rsd_port;
     info!("CDTunnel up: client={} server={} rsd={rsd_port} mtu={mtu}", mask_tail(&client_ip.to_string()), mask_tail(&server_ip.to_string()));
 
@@ -884,11 +894,23 @@ pub fn create_ipa(app_path: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// Stream the IPA zip straight to a file (no whole-package Vec).
 pub fn create_ipa_file(app_path: &Path, out_path: &Path) -> anyhow::Result<u64> {
-    let file = std::fs::File::create(out_path)?;
-    let mut writer = std::io::BufWriter::new(file);
-    write_ipa_zip(app_path, &mut writer)?;
-    writer.flush()?;
-    Ok(std::fs::metadata(out_path)?.len())
+    // Temp + rename: a failed zip must not truncate a previously
+    // signed package sitting at out_path.
+    let tmp = out_path.with_extension(format!("ipa.tmp-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<u64> {
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = std::io::BufWriter::new(file);
+        write_ipa_zip(app_path, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        let len = std::fs::metadata(&tmp)?.len();
+        std::fs::rename(&tmp, out_path)?;
+        Ok(len)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn write_ipa_zip<W: Write + std::io::Seek>(app_path: &Path, out: W) -> anyhow::Result<()> {
@@ -975,6 +997,13 @@ fn add_to_zip_inner<W: Write + std::io::Seek>(
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(mode);
+        if !file_type.is_dir() && !file_type.is_file() {
+            // FIFO/socket/device node: opening it could block the
+            // zip forever; a real bundle never contains one.
+            return Err(anyhow::anyhow!(
+                "Refusing non-regular file in app bundle: {zip_path}"
+            ));
+        }
         if file_type.is_dir() {
             zip.add_directory(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to add directory to IPA zip: {e}"))?;
@@ -1090,7 +1119,13 @@ fn read_ipa_info_from<R: std::io::Read + std::io::Seek>(reader: R) -> anyhow::Re
         .get("CFBundleShortVersionString")
         .and_then(|v| v.as_string())
         .or_else(|| dict.get("CFBundleVersion").and_then(|v| v.as_string()))
-        .map(|s| s.to_string());
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
 
     Ok(IpaInfo {
         bundle_id,
@@ -1212,7 +1247,15 @@ pub async fn install_ipa(
 
     info!("Zipping {} into {}", app_name, ipa_name);
     progress_cb(0, "zipping");
-    let tmp_ipa = std::env::temp_dir().join(format!("sb-install-{}.ipa", uuid::Uuid::new_v4()));
+    // Next to the signed bundle (data volume), not env temp_dir:
+    // in the container /tmp is a 512MB tmpfs and a large IPA zip
+    // would eat RAM / fail outright.
+    let tmp_ipa = signed_path
+        .parent()
+        .map(|p| p.join(format!("sb-install-{}.ipa", uuid::Uuid::new_v4())))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("sb-install-{}.ipa", uuid::Uuid::new_v4()))
+        });
     let ipa_size = match tokio::task::spawn_blocking({
         let signed_path = signed_path.clone();
         let tmp_ipa = tmp_ipa.clone();

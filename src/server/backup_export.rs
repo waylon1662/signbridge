@@ -618,8 +618,12 @@ async fn export_backup(
             Source::Bytes(bytes) => plain.extend_from_slice(&bytes),
             Source::Path(path, expected) => {
                 use std::io::Read;
-                let copied = std::fs::File::open(&path)
-                    .and_then(|mut f| f.read_to_end(&mut plain));
+                // Cap the read at expected+1: a file growing during
+                // export must not balloon memory before the size
+                // check below rejects it.
+                let copied = std::fs::File::open(&path).and_then(|f| {
+                    f.take(expected + 1).read_to_end(&mut plain)
+                });
                 match copied {
                     Ok(n) if n as u64 == expected => {}
                     Ok(_) => {

@@ -119,6 +119,12 @@ pub async fn begin_login(
     use std::sync::Arc;
 
     let apple_id = apple_id.trim().to_lowercase();
+    if apple_id.is_empty() || apple_id.len() > 254 {
+        return Err("Apple ID 不合法".to_string());
+    }
+    if password.is_empty() || password.len() > 1024 {
+        return Err("密码不合法（为空或太长）".to_string());
+    }
     // CAS-reserve a thread slot up front: check-then-add let racing
     // begins overshoot the cap.
     let reserved = active_login_threads().try_update(

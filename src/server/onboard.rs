@@ -580,6 +580,15 @@ async fn code_verify(
             "配对码尝试太频繁，10 分钟后再试",
         );
     }
+    if req.code.trim().len() != 6
+        || !req.code.trim().bytes().all(|b| b.is_ascii_digit())
+    {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "onboard_code_mismatch",
+            "一次性配对码不对或已过期，请核对向导页的 6 位数字",
+        );
+    }
     let Some(session) = load_session_by_code(&state, &req.code).await else {
         return api_error(
             StatusCode::UNAUTHORIZED,
@@ -1297,10 +1306,12 @@ async fn session_state(
         // place the plaintext is handed out, so re-storing its
         // hash here keeps the handed-out link valid.
         let _ = sqlx::query(
-            "UPDATE onboard_sessions SET download_token_hash = ?              WHERE id = ? AND step = 'signed'",
+            "UPDATE onboard_sessions SET download_token_hash = ? \
+             WHERE id = ? AND step = 'signed' AND install_token_version = ?",
         )
         .bind(auth::hash_hex(token))
         .bind(&session.id)
+        .bind(session.install_token_version)
         .execute(&state.db)
         .await;
     }
@@ -1345,6 +1356,13 @@ async fn register_team(
             "还没锁定设备 UDID，先完成配对上传",
         );
     };
+    if !auth::rate_limit_ok(&format!("register-team:{}", session.id), 10, 600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "注册设备太频繁，稍后再试",
+        );
+    }
     let name = session
         .device_name
         .clone()

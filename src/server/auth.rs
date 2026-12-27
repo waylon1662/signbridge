@@ -421,20 +421,24 @@ pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
     // hop; earlier hops are client-supplied and forgeable. Taking
     // the first hop would let a public client claim a tailnet IP.
     // Single-value forwarders (Tailscale Serve) are unaffected.
-    let xff_client = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
+    // Last header instance wins: an append-style proxy may add its
+    // own X-Forwarded-* header after a client-supplied one instead
+    // of merging, and HeaderMap::get would return the forged first.
+    fn last_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .last()
+    }
+    let xff_client = last_header(headers, "x-forwarded-for")
         .and_then(|v| v.rsplit(',').next())
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
         .map(normalize_ip);
-    let forwarded_host = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
+    let forwarded_host = last_header(headers, "x-forwarded-host")
         .map(|s| s.trim().to_string())
         .filter(|s| valid_host(s));
-    let forwarded_proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
+    let forwarded_proto = last_header(headers, "x-forwarded-proto")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s == "http" || s == "https");
     let forwarded_present = FORWARDED_HEADERS.iter().any(|h| headers.contains_key(*h))
@@ -622,6 +626,26 @@ pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
     if authority.contains('@') {
         return Err("Anisette 地址不能带账号密码".into());
+    }
+    // Bracketed IPv6 authority: validate the optional :port too
+    // (valid_host only runs for non-IP hosts below).
+    if let Some(rest) = authority.strip_prefix('[') {
+        let tail = rest.split_once(']').map(|(_, t)| t).unwrap_or("?");
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .map(|p| {
+                    !p.is_empty()
+                        && p.len() <= 5
+                        && p.chars().all(|c| c.is_ascii_digit())
+                        && p.parse::<u32>()
+                            .map(|n| (1..=65535).contains(&n))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        if !port_ok {
+            return Err("Anisette 地址端口不合法".into());
+        }
     }
     let host = authority
         .strip_prefix('[')
@@ -860,9 +884,11 @@ pub const DEVICE_TOKEN_TTL_SECS: i64 = 365 * 24 * 3600;
 /// exactly once; only its hash is stored.
 pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
     sqlx::query_scalar::<_, i64>(
-        "SELECT 1 FROM device_tokens WHERE udid = ?",
+        "SELECT 1 FROM device_tokens WHERE udid = ? AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?)",
     )
     .bind(udid)
+    .bind(now())
     .fetch_optional(&state.db)
     .await
     .ok()
@@ -1000,6 +1026,11 @@ fn maybe_prune(shard_idx: usize, map: &mut HashMap<String, Vec<i64>>, cutoff: i6
     let due = now - last[idx].load(std::sync::atomic::Ordering::Relaxed) >= 60;
     if due || map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
         last[idx].store(now, std::sync::atomic::Ordering::Relaxed);
+        // Never prune tighter than the longest quota window
+        // (7 days, AppID creation): a short-window caller's prune
+        // must not erase another bucket's older entries and reset
+        // its quota early.
+        let cutoff = cutoff.min(now - 7 * 86400);
         map.retain(|_, v| {
             v.retain(|t| *t > cutoff);
             !v.is_empty()
@@ -1229,6 +1260,8 @@ mod tests {
         // IPv4-mapped IPv6 must not bypass metadata/link-local checks.
         assert!(validate_device_ip("::ffff:169.254.169.254").is_err());
         assert!(validate_anisette_url("https://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_anisette_url("https://[2606:4700::1]:99999/").is_err());
+        assert!(validate_anisette_url("https://[2606:4700::1]:8443/").is_ok());
         assert_eq!(
             validate_device_ip("::ffff:192.168.1.50").unwrap().to_string(),
             "192.168.1.50"

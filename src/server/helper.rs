@@ -210,7 +210,11 @@ async fn login(
     let now = auth::now();
     let expires_at = now + TOKEN_TTL_SECS;
     // Opportunistic cleanup so the table cannot grow without bound.
-    let _ = sqlx::query("DELETE FROM helper_admin_tokens WHERE expires_at <= ?")
+    let _ = sqlx::query(
+        "DELETE FROM helper_admin_tokens WHERE expires_at <= ? \
+         OR (revoked_at IS NOT NULL AND revoked_at < ? - 30 * 86400)",
+    )
+        .bind(now)
         .bind(now)
         .execute(&state.db)
         .await;

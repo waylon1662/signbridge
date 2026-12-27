@@ -375,12 +375,14 @@ async fn execute_job(
                 warn!(
                     "Job {job_id} attempt {attempt}/{max_attempts} failed: {e}; retrying"
                 );
-                let _ = db::update_job_progress(
-                    &state.db,
-                    job_id,
-                    0,
-                    &format!("refresh_retry_{attempt}_of_{max_attempts}"),
+                // Direct reset: update_job_progress is monotonic
+                // and would refuse to rewind to 0 for the retry.
+                let _ = sqlx::query(
+                    "UPDATE jobs SET progress = 0, stage = ? WHERE id = ?",
                 )
+                .bind(format!("refresh_retry_{attempt}_of_{max_attempts}"))
+                .bind(job_id)
+                .execute(&state.db)
                 .await;
                 let delay = if attempt == 1 { 20 } else { 60 };
                 // Release the worker slot while backing off.
