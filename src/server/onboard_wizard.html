@@ -3,30 +3,36 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SideBridge 首次接入向导</title>
+<title>SignBridge-首次接入向导</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<script>(function(){var t=localStorage.getItem("sb-theme");if(t!=="light"&&t!=="dark")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.setAttribute("data-theme",t);})();</script>
 <style>
-  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-         max-width: 640px; margin: 0 auto; padding: 20px 16px 60px; line-height: 1.6; color: #1c1c1e; }
+  :root { --bg:#fff; --text:#1c1c1e; --border:#ddd; --muted:#666; --code-bg:#f2f2f7;
+          --done-bg:#f2fbf4; --warn-bg:#fff8e6; --warn-border:#f0c040; --input-border:#ccc; }
+  :root[data-theme="dark"] { --bg:#0f1117; --text:#e2e4ed; --border:#2a2d3e; --muted:#9aa0b4;
+          --code-bg:#1a1d27; --done-bg:#12291a; --warn-bg:#2b2410; --warn-border:#8a6d1f; --input-border:#2a2d3e; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg);
+         max-width: 640px; margin: 0 auto; padding: 20px 16px 60px; line-height: 1.6; color: var(--text); }
   h1 { font-size: 22px; }
-  .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin: 14px 0; }
-  .card.done { border-color: #34c759; background: #f2fbf4; }
+  .card { border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 14px 0; }
+  .card.done { border-color: #34c759; background: var(--done-bg); }
   .card.active { border-color: #007aff; }
   .card h2 { font-size: 17px; margin: 0 0 8px; }
   button, .btn { display: inline-block; background: #007aff; color: #fff; border: 0;
     border-radius: 10px; padding: 10px 18px; font-size: 16px; cursor: pointer; text-decoration: none; }
   button:disabled { background: #bbb; }
-  .warn { background: #fff8e6; border: 1px solid #f0c040; border-radius: 12px; padding: 14px 16px; }
+  .warn { background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 12px; padding: 14px 16px; }
   .err { color: #d70015; }
   .ok { color: #248a3d; }
-  .muted { color: #666; font-size: 14px; }
-  code { background: #f2f2f7; padding: 1px 6px; border-radius: 6px; word-break: break-all; }
+  .muted { color: var(--muted); font-size: 14px; }
+  code { background: var(--code-bg); padding: 1px 6px; border-radius: 6px; word-break: break-all; }
   .big-code { font-size: 30px; letter-spacing: 6px; font-weight: 600; }
-  input[type="text"] { font-size: 16px; padding: 8px; border: 1px solid #ccc; border-radius: 8px; width: 100%; box-sizing: border-box; }
+  input[type="text"] { font-size: 16px; padding: 8px; border: 1px solid var(--input-border); border-radius: 8px; width: 100%; box-sizing: border-box; background: var(--bg); color: var(--text); }
 </style>
 </head>
 <body>
-<h1>SideBridge 首次接入向导</h1>
-<p><button id="btn-lang" type="button">English</button></p>
+<h1>SignBridge-首次接入向导</h1>
+<p><button id="btn-lang" type="button">English</button> <button id="btn-theme" type="button">深色</button></p>
 
 <div class="warn">
   <b>先看清再继续</b>
@@ -267,7 +273,7 @@ document.getElementById('btn-sign').addEventListener('click', async () => {
 // 语言选择：只中文和英文，记住选择（localStorage sb-lang，与门户共用）。
 (function () {
   const dict = {
-    "SideBridge 首次接入向导": "SideBridge First-Time Setup",
+    "SignBridge-首次接入向导": "SignBridge - First-Time Setup", "浅色": "Light", "深色": "Dark",
     "先看清再继续": "Read this first",
     "这是自建服务器方案：Apple ID 登录态、配对文件、签名私钥只存在你自己的服务器上，不要把服务器给别人共用。": "Self-hosted: your Apple ID session, pairing files and signing key live only on your own server. Do not share the server.",
     "免费 Apple ID 上限：同时最多 3 个 App、10 个 App ID、最多 2 张证书、签名 7 天过期需续签。": "Free Apple ID limits: 3 apps at once, 10 App IDs, 2 certificates, signatures expire after 7 days.",
@@ -333,7 +339,7 @@ document.getElementById('btn-sign').addEventListener('click', async () => {
       for (const [zh, en] of Object.entries(dict)) v = v.split(zh).join(en);
       if (v !== t.nodeValue) t.nodeValue = v;
     }
-    document.title = "SideBridge First-Time Setup";
+    document.title = "SignBridge - First-Time Setup";
     document.documentElement.lang = "en";
   }
   function apply() {
@@ -347,6 +353,21 @@ document.getElementById('btn-sign').addEventListener('click', async () => {
   });
   apply();
   new MutationObserver(() => translate(document.body)).observe(document.body, { childList: true, subtree: true, characterData: true });
+})();
+</script>
+<script>
+// 浅色/深色切换：localStorage sb-theme 记住选择（与门户共用），没选过跟系统。
+(function () {
+  const btn = document.getElementById("btn-theme");
+  const cur = () => document.documentElement.getAttribute("data-theme") || "light";
+  const label = () => { btn.textContent = cur() === "dark" ? "浅色" : "深色"; };
+  label();
+  btn.addEventListener("click", () => {
+    const next = cur() === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem("sb-theme", next);
+    label();
+  });
 })();
 </script>
 </body>
