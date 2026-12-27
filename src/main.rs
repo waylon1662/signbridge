@@ -98,7 +98,8 @@ async fn main() {
         let leptos_options = leptos_options.clone();
         // SideBridge REST API (/status, /refresh-profiles, /sign) shares the
         // listener with the portal; clients reach it via Tailscale Serve.
-        let api_router = jas::server::api::router(app_state.clone());
+        let api_router = jas::server::api::router(app_state.clone())
+            .merge(jas::server::onboard::router(app_state.clone()));
         let leptos_router = Router::new()
             .leptos_routes_with_context(
                 &leptos_options,
