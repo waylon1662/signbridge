@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/version", get(version))
+        .route("/backup/ack", post(backup_ack))
         .route("/refresh-profiles", post(refresh_profiles))
         .route(
             "/sign",
@@ -69,11 +70,7 @@ pub fn router(state: AppState) -> Router {
 // ---------------------------------------------------------------------------
 
 fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({ "error": { "code": code, "message": message.into() } })),
-    )
-        .into_response()
+    auth::api_error(status, code, message)
 }
 
 fn bad_request(message: impl Into<String>) -> Response {
@@ -124,7 +121,7 @@ fn map_portal_error(message: &str) -> (StatusCode, &'static str) {
 
 fn portal_error(context: &str, err: impl std::fmt::Display) -> Response {
     let message = format!("{context}: {err}");
-    warn!("API portal error: {message}");
+    warn!("API portal error: {}", auth::redact_sensitive(&message));
     let (status, code) = map_portal_error(&message);
     api_error(status, code, message)
 }
@@ -201,11 +198,25 @@ pub(crate) async fn fetch_team(
 // GET /status
 // ---------------------------------------------------------------------------
 
-async fn version(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// Read-only version info, no sensitive data: reachable without the
+/// portal login or a device token so clients can check compatibility.
+async fn version() -> Response {
+    Json(ops::version_info()).into_response()
+}
+
+/// "我已备份": record the acknowledgement server-side (30-day cycle).
+async fn backup_ack(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = auth::require_device_auth(&state, &headers).await {
         return resp;
     }
-    Json(ops::version_info()).into_response()
+    ops::record_backup_ack(&state.db).await;
+    let notices = ops::notices(&state, None).await;
+    Json(json!({
+        "ok": true,
+        "backup": notices["backup"].clone(),
+        "notices": notices["messages"].clone(),
+    }))
+    .into_response()
 }
 
 async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -224,7 +235,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         return Json(json!({
             "loggedIn": false, "account": null, "team": null,
             "deviceAuth": device_auth,
-            "deviceTokenRequired": auth::token_required(&headers),
+            "deviceTokenRequired": true,
             "sidebridge": sidebridge,
             "version": ops::version_info(),
             "appIdUsage": notices["appIdUsage"].clone(),
@@ -309,11 +320,11 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
     Json(json!({
         "loggedIn": true,
-        "account": { "appleID": row.apple_id, "identifier": row.id },
+        "account": { "appleID": auth::mask_email(&row.apple_id), "identifier": row.id },
         "team": team,
         "sessionValid": session_valid,
         "deviceAuth": device_auth,
-        "deviceTokenRequired": auth::token_required(&headers),
+        "deviceTokenRequired": true,
         "sidebridge": sidebridge,
         "version": ops::version_info(),
         "appIdUsage": notices["appIdUsage"].clone(),
@@ -345,9 +356,6 @@ struct RefreshItem {
     app_groups: Vec<String>,
     #[serde(default)]
     entitlement_keys: Vec<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    is_extension: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +458,13 @@ fn sign_cache_dir(state: &AppState) -> PathBuf {
     PathBuf::from(&state.config.storage.ipa_dir).join("sign-cache")
 }
 
+/// Record a client refresh failure as a notice (no job row is created
+/// on this path) and return the portal error response.
+async fn refresh_failure(state: &AppState, context: &str, err: impl std::fmt::Display) -> Response {
+    ops::record_client_refresh_failure(&state.db, &format!("{context}: {err}")).await;
+    portal_error(context, err)
+}
+
 async fn refresh_profiles(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -510,11 +525,17 @@ async fn refresh_profiles(
     };
     let mut session = match dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => {
+            ops::record_client_refresh_failure(&state.db, "刷新失败：开发者会话失效，请重新登录 Apple ID").await;
+            return resp;
+        }
     };
     let team = match fetch_team(&mut session, &row).await {
         Ok(t) => t,
-        Err(resp) => return resp,
+        Err(resp) => {
+            ops::record_client_refresh_failure(&state.db, "刷新失败：获取团队失败").await;
+            return resp;
+        }
     };
 
     // 刷新失败自动重试（有限次）：列 AppID / 下 profile 是最常见的
@@ -545,7 +566,7 @@ async fn refresh_profiles(
         }
     }
     if let Some(e) = list_err {
-        return portal_error("list app ids（已自动重试 3 次）", e);
+        return refresh_failure(&state, "list app ids（已自动重试 3 次）", e).await;
     }
 
     for (index, item) in req.items.iter().enumerate() {
@@ -569,10 +590,12 @@ async fn refresh_profiles(
                 {
                     Ok(created) => created,
                     Err(e) => {
-                        return portal_error(
+                        return refresh_failure(
+                            &state,
                             &format!("add app id {}", item.bundle_identifier),
                             e,
                         )
+                        .await;
                     }
                 }
             }
@@ -585,7 +608,7 @@ async fn refresh_profiles(
                 .any(|k| k == "com.apple.security.application-groups");
         if wants_groups {
             if let Err(e) = app_id.ensure_group_feature(&mut session, &team).await {
-                return portal_error("enable app group feature", e);
+                return refresh_failure(&state, "enable app group feature", e).await;
             }
             for group_id in &item.app_groups {
                 let group_name = if item.name.is_empty() {
@@ -598,13 +621,13 @@ async fn refresh_profiles(
                     .await
                 {
                     Ok(g) => g,
-                    Err(e) => return portal_error(&format!("ensure app group {group_id}"), e),
+                    Err(e) => return refresh_failure(&state, &format!("ensure app group {group_id}"), e).await,
                 };
                 if let Err(e) = session
                     .assign_app_group(&team, &group, &app_id, DeveloperDeviceType::Ios)
                     .await
                 {
-                    return portal_error(&format!("assign app group {group_id}"), e);
+                    return refresh_failure(&state, &format!("assign app group {group_id}"), e).await;
                 }
             }
         }
@@ -635,13 +658,15 @@ async fn refresh_profiles(
         let profile = match profile {
             Some(p) => p,
             None => {
-                return portal_error(
+                return refresh_failure(
+                    &state,
                     &format!(
                         "download profile for {}（已自动重试 3 次）",
                         item.bundle_identifier
                     ),
                     profile_err.unwrap(),
                 )
+                .await;
             }
         };
         info!(
@@ -724,11 +749,11 @@ async fn sign(
     cleanup_expired_jobs();
 
     // Fail fast when there is no account to sign with.
-    match first_account(&state).await {
-        Ok(Some(_)) => {}
+    let account_row = match first_account(&state).await {
+        Ok(Some((row, _))) => row,
         Ok(None) => return not_logged_in(),
         Err(resp) => return resp,
-    }
+    };
 
     let job_id = uuid::Uuid::new_v4().to_string();
     let dir = PathBuf::from(&state.config.storage.ipa_dir)
@@ -830,6 +855,35 @@ async fn sign(
         }
     }
 
+    // Same package signed earlier today: de-duplicate BEFORE enqueue
+    // (and before the cert check, which takes the portal lock), so a
+    // concurrent/duplicate request never queues behind the first sign
+    // only to hit portal_busy.
+    if let Some(key) = ipa_cache_key(&account_row.apple_id, account_row.team_id.as_deref(), &ipa_path).await {
+        if let Some(bundle_id) = sign_cache_hit(&state, &key, &dir).await {
+            let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+            jobs.insert(
+                job_id.clone(),
+                SignJob {
+                    status: "done",
+                    error: None,
+                    bundle_id: Some(bundle_id),
+                    created_at: chrono::Utc::now().timestamp(),
+                    dir: dir.clone(),
+                    kind: "upload",
+                    udid,
+                    confirm_cert_risk,
+                },
+            );
+            drop(jobs);
+            return (
+                StatusCode::ACCEPTED,
+                Json(json!({ "jobId": job_id, "status": "done", "cached": true })),
+            )
+                .into_response();
+        }
+    }
+
     // Without explicit confirmation signing never revokes a certificate.
     // When the team is already at its limit and this server has no
     // certificate of its own to reuse, say so now (400) instead of
@@ -900,8 +954,9 @@ async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: P
             });
         }
         Err(message) => {
-            warn!("API sign job {} failed: {message}", auth::mask_tail(&job_id));
+            warn!("API sign job {} failed: {}", auth::mask_tail(&job_id), auth::redact_sensitive(&message));
             let (_, code) = map_portal_error(&message);
+            let message = auth::redact_sensitive(&message);
             set_job(&job_id, |j| {
                 j.status = "failed";
                 j.error = Some(json!({ "code": code, "message": message }));
@@ -986,6 +1041,19 @@ async fn ipa_cache_key(apple_id: &str, team_id: Option<&str>, ipa_path: &PathBuf
 /// certificate revocation, keyed by IPA hash so a changed package
 /// never hits. SideBridge self-resign never reads this cache (see
 /// sign_ipa): renewing must produce a newly signed package.
+/// Write via a temp file + rename so readers never see a partial file.
+async fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    tokio::fs::write(&tmp, bytes).await?;
+    match tokio::fs::rename(&tmp, path).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            Err(e)
+        }
+    }
+}
+
 async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<String> {
     let cache_dir = sign_cache_dir(state).join(key);
     let signed_at: i64 = tokio::fs::read_to_string(cache_dir.join("signed_at.txt"))
@@ -1000,9 +1068,8 @@ async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<St
     let bundle_id = tokio::fs::read_to_string(cache_dir.join("bundle_id.txt"))
         .await
         .ok()?;
-    tokio::fs::copy(cache_dir.join("signed.ipa"), dir.join("signed.ipa"))
-        .await
-        .ok()?;
+    let bytes = tokio::fs::read(cache_dir.join("signed.ipa")).await.ok()?;
+    write_atomic(&dir.join("signed.ipa"), &bytes).await.ok()?;
     info!("API sign cache hit {}", auth::mask_tail(key));
     Some(bundle_id.trim().to_string())
 }
@@ -1038,11 +1105,43 @@ pub(crate) async fn sign_ipa(
         }
     }
 
-    // One portal operation at a time (signing included). Queue wait
-    // is capped (portal_busy, retry later); signing itself is not.
-    let _portal_guard = auth::acquire_portal_lock()
-        .await
-        .map_err(|e| e.to_string())?;
+    // One portal operation at a time (signing included). A duplicate
+    // of an in-flight sign waits for the first one's cache entry
+    // instead of failing portal_busy; other work keeps the capped
+    // queue wait.
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    let _portal_guard = loop {
+        match auth::acquire_portal_lock().await {
+            Ok(guard) => break guard,
+            Err(e) => {
+                if use_cache {
+                    if let Some(key) = &cache_key {
+                        // Poll for the in-flight duplicate's result.
+                        let deadline = wait_deadline;
+                        let mut hit = None;
+                        while tokio::time::Instant::now() < deadline {
+                            if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+                                hit = Some(bundle_id);
+                                break;
+                            }
+                            if auth::portal_lock().try_lock().is_ok() {
+                                break; // queue drained without a cache hit: sign ourselves
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                        if let Some(bundle_id) = hit {
+                            return Ok(bundle_id);
+                        }
+                        if tokio::time::Instant::now() >= wait_deadline {
+                            return Err(e.to_string());
+                        }
+                        continue;
+                    }
+                }
+                return Err(e.to_string());
+            }
+        }
+    };
     if use_cache {
         if let Some(key) = &cache_key {
             if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
@@ -1103,7 +1202,7 @@ pub(crate) async fn sign_ipa(
         .map(|info| info.bundle_id)
         .unwrap_or_default();
 
-    tokio::fs::write(dir.join("signed.ipa"), &ipa_bytes)
+    write_atomic(&dir.join("signed.ipa"), &ipa_bytes)
         .await
         .map_err(|e| format!("write signed IPA: {e}"))?;
 
@@ -1116,11 +1215,13 @@ pub(crate) async fn sign_ipa(
     if let Some(key) = &cache_key {
         let cache_dir = sign_cache_dir(state).join(key);
         if tokio::fs::create_dir_all(&cache_dir).await.is_ok() {
-            let _ = tokio::fs::write(cache_dir.join("signed.ipa"), &ipa_bytes).await;
-            let _ = tokio::fs::write(cache_dir.join("bundle_id.txt"), &bundle_id).await;
-            let _ = tokio::fs::write(
-                cache_dir.join("signed_at.txt"),
-                auth::now().to_string(),
+            // Atomic per file; signed_at.txt last as the commit marker
+            // a cache hit checks first.
+            let _ = write_atomic(&cache_dir.join("signed.ipa"), &ipa_bytes).await;
+            let _ = write_atomic(&cache_dir.join("bundle_id.txt"), bundle_id.as_bytes()).await;
+            let _ = write_atomic(
+                &cache_dir.join("signed_at.txt"),
+                auth::now().to_string().as_bytes(),
             )
             .await;
         }

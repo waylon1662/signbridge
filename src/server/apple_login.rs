@@ -10,6 +10,44 @@
 
 use crate::app::{LoginProgress, LoginStep, TwoFactorAction, TwoFactorPrompt};
 
+/// Last finished login (success, failure or abort), so status polls
+/// after the pending entry is gone still report a terminal state with
+/// progress instead of "in progress" forever.
+#[derive(Clone)]
+pub struct TerminalLogin {
+    pub key: String,
+    pub progress: LoginProgress,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+fn terminal_login() -> &'static std::sync::Mutex<Option<TerminalLogin>> {
+    static TERMINAL: std::sync::OnceLock<std::sync::Mutex<Option<TerminalLogin>>> =
+        std::sync::OnceLock::new();
+    TERMINAL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn record_terminal(key: &str, progress: LoginProgress, error: Option<String>, done: bool) {
+    *terminal_login().lock().unwrap_or_else(|p| p.into_inner()) = Some(TerminalLogin {
+        key: key.to_string(),
+        progress,
+        error: error.map(|e| crate::server::auth::redact_sensitive(&e)),
+        done,
+    });
+}
+
+pub fn login_terminal(session_key: &str) -> Option<TerminalLogin> {
+    terminal_login()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .filter(|t| t.key == session_key)
+}
+
+pub fn latest_terminal() -> Option<TerminalLogin> {
+    terminal_login().lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 pub const LOGIN_RETRY_MESSAGE: &str = "服务器正在自动重试，请稍等，不要反复点登录";
 use crate::server::state::AppState;
 
@@ -48,13 +86,24 @@ pub async fn begin_login(
         }),
         result: result_cell.clone(),
         finalized: std::sync::atomic::AtomicBool::new(false),
+        cancelled: std::sync::atomic::AtomicBool::new(false),
     });
 
     {
         let mut logins = state.pending_logins.lock().await;
-        // Drop sessions that already reached a result but were never collected
-        // (the user closed the tab mid-2FA), so the map can't grow without bound.
-        logins.retain(|_, p| p.result.try_lock().map(|r| r.is_none()).unwrap_or(true));
+        // A new login supersedes any old one: abort it (2FA callback
+        // wakes with Abort; otherwise the cancelled flag stops it
+        // between attempts / before finalizing) instead of letting
+        // two logins race the same identity.
+        for (old_key, old) in logins.drain() {
+            old.cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = old.action_sender.try_send(TwoFactorAction::Abort);
+            let mut progress = old.progress.lock().unwrap().clone();
+            progress.retrying = false;
+            progress.message = "已取消登录（已开始新的登录）".to_string();
+            record_terminal(&old_key, progress, Some("已取消登录（已开始新的登录）".to_string()), false);
+        }
         logins.insert(session_key.clone(), pending.clone());
     }
 
@@ -74,6 +123,19 @@ pub async fn begin_login(
         // Catch panics so the UI gets an error instead of polling forever.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rt.block_on(async move {
+                // Login takes the same serial portal lock as signing:
+                // concurrent login/sign must not race the identity.
+                {
+                    let mut prog = pending_clone.progress.lock().unwrap();
+                    prog.message = "排队等待其他签名/登录任务…".to_string();
+                }
+                let _portal_guard = crate::server::auth::portal_lock().lock().await;
+                if pending_clone
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err("已取消登录".to_string());
+                }
                 let anisette_url = state_clone.anisette_url.read().await.clone();
 
                 // Apple permanently rejects most newly provisioned anisette
@@ -87,6 +149,12 @@ pub async fn begin_login(
                 let mut attempt: u32 = 0;
                 let mut reset_45061_done = false;
                 let mut account = loop {
+                    if pending_clone
+                        .cancelled
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err("已取消登录".to_string());
+                    }
                     attempt += 1;
                     // 每次尝试一套身份（client_info + user_agent 一起换）；
                     // 第 1 次用上次成功保存的身份。
@@ -246,6 +314,12 @@ pub async fn begin_login(
                     }
                 };
 
+                if pending_clone
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err("已取消登录".to_string());
+                }
                 // Serialize session.
                 let spd = account
                     .spd
@@ -324,12 +398,27 @@ async fn await_login_step(
         let outcome = pending.result.lock().await.clone();
         if let Some(outcome) = outcome {
             state.pending_logins.lock().await.remove(session_key);
-            let data = outcome?;
+            let data = match outcome {
+                Ok(data) => data,
+                Err(message) => {
+                    let mut progress = pending.progress.lock().unwrap().clone();
+                    progress.retrying = false;
+                    progress.message = message.clone();
+                    record_terminal(session_key, progress, Some(message.clone()), false);
+                    return Err(crate::server::auth::redact_sensitive(&message));
+                }
+            };
+            if pending.cancelled.load(Ordering::SeqCst) {
+                let progress = pending.progress.lock().unwrap().clone();
+                record_terminal(session_key, progress, Some("已取消登录".to_string()), false);
+                return Err("已取消登录".to_string());
+            }
             // Guard against two in-flight pollers both inserting the account.
             if !pending.finalized.swap(true, Ordering::SeqCst) {
                 finalize_login(state, &data).await?;
             }
             let progress = pending.progress.lock().unwrap().clone();
+            record_terminal(session_key, progress.clone(), None, true);
             return Ok(LoginStep::Complete { progress });
         }
 
@@ -407,6 +496,23 @@ pub async fn submit_two_factor(
         lookup_login(&logins, &session_key)?
     };
 
+    let aborting = action == TwoFactorAction::Abort;
+    if aborting {
+        // Abort works whether or not a 2FA prompt is outstanding:
+        // flag it, wake the callback if parked, drop the session.
+        pending
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = pending.prompt.lock().unwrap().take();
+        let _ = pending.action_sender.try_send(TwoFactorAction::Abort);
+        let mut progress = pending.progress.lock().unwrap().clone();
+        progress.retrying = false;
+        progress.message = "已取消登录".to_string();
+        record_terminal(&session_key, progress.clone(), Some("已取消登录".to_string()), false);
+        state.pending_logins.lock().await.remove(&session_key);
+        return Ok(LoginStep::Pending { progress });
+    }
+
     // Taking the prompt both clears it and proves a callback is actually waiting,
     // so a double submit can't leave a stale action buffered for the next round.
     let waiting = pending.prompt.lock().unwrap().take().is_some();
@@ -414,19 +520,10 @@ pub async fn submit_two_factor(
         return Err("无待处理的双重认证请求".to_string());
     }
 
-    let aborting = action == TwoFactorAction::Abort;
-
     pending
         .action_sender
         .send(action)
         .map_err(|_| "登录会话已关闭".to_string())?;
-
-    // Nothing more to wait for: the login thread will unwind on its own.
-    if aborting {
-        let progress = pending.progress.lock().unwrap().clone();
-        state.pending_logins.lock().await.remove(&session_key);
-        return Ok(LoginStep::Pending { progress });
-    }
 
     await_login_step(state, &session_key, &pending).await
 }
@@ -441,21 +538,64 @@ pub async fn login_progress(state: &AppState, session_key: &str) -> Option<Login
         .map(|p| p.progress.lock().unwrap().clone())
 }
 
-/// 最近一次登录的实时快照（key + 进度 + 待答 2FA 提示）：begin 还没
-/// 返回 loginKey 时（它先等 2 秒看是否直接出结果），调用方靠这个
-/// 拿实时进度。不等待、不推进、不收尾登录。无进行中登录返回 None。
-pub async fn latest_login(
-    state: &AppState,
-) -> Option<(String, LoginProgress, Option<TwoFactorPrompt>)> {
-    let logins = state.pending_logins.lock().await;
-    logins
-        .iter()
-        .max_by_key(|(_, p)| p.started_at)
-        .map(|(key, p)| {
-            (
-                key.clone(),
-                p.progress.lock().unwrap().clone(),
-                p.prompt.lock().unwrap().clone(),
-            )
-        })
+/// 最近一次登录的快照：进行中返回实时进度；已结束（成功/失败/取消）
+/// 返回终局 done/error + 进度，调用方不会永远等“进行中”。
+pub struct LatestLogin {
+    pub key: String,
+    pub progress: LoginProgress,
+    pub prompt: Option<TwoFactorPrompt>,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+pub async fn latest_login(state: &AppState) -> Option<LatestLogin> {
+    let latest = {
+        let logins = state.pending_logins.lock().await;
+        logins
+            .iter()
+            .max_by_key(|(_, p)| p.started_at)
+            .map(|(key, p)| (key.clone(), p.clone()))
+    };
+    if let Some((key, pending)) = latest {
+        let finished = pending
+            .result
+            .try_lock()
+            .map(|r| r.is_some())
+            .unwrap_or(false);
+        if finished {
+            // Collect it (finalizes a success, records the terminal).
+            return match await_login_step(state, &key, &pending).await {
+                Ok(step) => Some(LatestLogin {
+                    key,
+                    progress: step.progress().clone(),
+                    prompt: None,
+                    done: matches!(step, LoginStep::Complete { .. }),
+                    error: None,
+                }),
+                Err(message) => Some(LatestLogin {
+                    progress: login_terminal(&key)
+                        .map(|t| t.progress)
+                        .unwrap_or_else(|| pending.progress.lock().unwrap().clone()),
+                    key,
+                    prompt: None,
+                    done: false,
+                    error: Some(message),
+                }),
+            };
+        }
+        return Some(LatestLogin {
+            key,
+            progress: pending.progress.lock().unwrap().clone(),
+            prompt: pending.prompt.lock().unwrap().clone(),
+            done: false,
+            error: None,
+        });
+    }
+    latest_terminal().map(|t| LatestLogin {
+        key: t.key,
+        progress: t.progress,
+        prompt: None,
+        done: t.done,
+        error: t.error,
+    })
 }

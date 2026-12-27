@@ -15,12 +15,10 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Backup reminder period: fixed 30 days, server is the source of
+/// truth (clients read `backup.remindDays`, no local override).
 pub fn backup_remind_days() -> i64 {
-    std::env::var("SIGNBRIDGE_BACKUP_REMIND_DAYS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|d| *d > 0)
-        .unwrap_or(BACKUP_REMIND_DAYS_DEFAULT)
+    BACKUP_REMIND_DAYS_DEFAULT
 }
 
 async fn ensure_ops_table(pool: &SqlitePool) {
@@ -59,6 +57,30 @@ pub async fn record_backup_export(pool: &SqlitePool) {
     ops_set(pool, "last_backup_export_at", &now().to_string()).await;
 }
 
+/// "我已备份" acknowledgement from a client: counts like an export for
+/// the 30-day reminder, recorded server-side so every client agrees.
+pub async fn record_backup_ack(pool: &SqlitePool) {
+    ops_set(pool, "last_backup_ack_at", &now().to_string()).await;
+}
+
+/// Client-side refresh (/refresh-profiles) failures create no job row,
+/// so record them here or the failure notice would never fire.
+pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
+    let mut items: Vec<Value> = ops_get(pool, "client_refresh_failures")
+        .await
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    items.insert(0, json!({
+        "jobId": "",
+        "appName": "",
+        "deviceName": "",
+        "error": crate::server::auth::redact_sensitive(message),
+        "finishedAt": now(),
+    }));
+    items.truncate(5);
+    ops_set(pool, "client_refresh_failures", &Value::Array(items).to_string()).await;
+}
+
 /// 保存最近一次 AppID 用量快照（门户忙/查不到时 /status 用它提醒）。
 pub async fn record_app_id_usage(pool: &SqlitePool, used: i64, max: Option<i64>, available: Option<i64>) {
     let v = json!({
@@ -88,15 +110,17 @@ pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option
     } else {
         None
     };
+    // Client contract: used/max/freeLimit/warning/message always
+    // present with concrete types (no nulls to fail decoding).
     json!({
-        "used": used_eff,
-        "max": max,
-        "available": avail_eff,
+        "used": used_eff.unwrap_or(0),
+        "max": max_eff,
+        "available": avail_eff.unwrap_or(max_eff),
         "freeLimit": APP_ID_FREE_LIMIT,
         "windowDays": APP_ID_WINDOW_DAYS,
         "warning": warning,
-        "message": message,
-        "checkedAt": checked_at,
+        "message": message.unwrap_or_default(),
+        "checkedAt": checked_at.unwrap_or(0),
     })
 }
 
@@ -122,16 +146,19 @@ pub fn version_info() -> Value {
         "gitSha": git_sha,
         "upgrade": {
             "preserveDataVolume": true,
-            "dataVolume": "/var/lib/jas",
-            "message": "升级只换镜像：保留数据卷 /var/lib/jas 和 .env，不要删 data 目录；先备份导出，再改 JAS_IMAGE_TAG 拉新镜像重启。",
+            "message": "升级只换镜像：保留数据卷和 .env，不要删 data 目录；先备份导出，再拉新镜像重启。",
         },
     })
 }
 
 async fn backup_value(pool: &SqlitePool) -> Value {
-    let last: Option<i64> = ops_get(pool, "last_backup_export_at")
+    let exported: Option<i64> = ops_get(pool, "last_backup_export_at")
         .await
         .and_then(|v| v.trim().parse().ok());
+    let acked: Option<i64> = ops_get(pool, "last_backup_ack_at")
+        .await
+        .and_then(|v| v.trim().parse().ok());
+    let last = [exported, acked].into_iter().flatten().max();
     let remind_days = backup_remind_days();
     let due = match last {
         None => true,
@@ -148,11 +175,13 @@ async fn backup_value(pool: &SqlitePool) -> Value {
     } else {
         None
     };
+    // Client contract: lastExportAt/message always concrete (0 / "").
     json!({
-        "lastExportAt": last,
+        "lastExportAt": exported.unwrap_or(0),
+        "lastAckAt": acked.unwrap_or(0),
         "remindDays": remind_days,
         "reminderDue": due,
-        "message": message,
+        "message": message.unwrap_or_default(),
     })
 }
 
@@ -168,25 +197,38 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    let items: Vec<Value> = rows
+    let mut items: Vec<Value> = rows
         .iter()
         .map(|r| {
             json!({
                 "jobId": r.try_get::<String, _>("id").unwrap_or_default(),
                 "appName": r.try_get::<String, _>("app_name").unwrap_or_default(),
                 "deviceName": r.try_get::<String, _>("device_name").unwrap_or_default(),
-                "error": r.try_get::<Option<String>, _>("error").unwrap_or_default(),
-                "finishedAt": r.try_get::<Option<i64>, _>("finished_at").unwrap_or_default(),
+                "error": crate::server::auth::redact_sensitive(
+                    &r.try_get::<Option<String>, _>("error").unwrap_or_default().unwrap_or_default()),
+                "finishedAt": r.try_get::<Option<i64>, _>("finished_at").unwrap_or_default().unwrap_or_default(),
             })
         })
         .collect();
+    // Client refresh failures (no job row) recorded via ops_state.
+    if let Some(raw) = ops_get(pool, "client_refresh_failures").await {
+        if let Ok(Value::Array(client_items)) = serde_json::from_str::<Value>(&raw) {
+            for item in client_items {
+                if item.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0) > now() - 7 * 86400 {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    items.sort_by_key(|i| std::cmp::Reverse(i.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0)));
+    items.truncate(5);
     let count = items.len();
     json!({
         "failedLast7Days": count,
         "warning": count > 0,
         "message": if count > 0 {
-            Some(format!("最近 7 天有 {count} 次续签失败（已自动重试仍失败），请看队列页详情。"))
-        } else { None },
+            format!("最近 7 天有 {count} 次续签失败（已自动重试仍失败），请看队列页详情。")
+        } else { String::new() },
         "recent": items,
     })
 }
@@ -205,7 +247,10 @@ pub async fn notices(state: &AppState, live_app_id: Option<Value>) -> Value {
     let mut messages: Vec<String> = Vec::new();
     for v in [&app_id, &backup, &refresh] {
         if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
-            messages.push(m.to_string());
+            // Skip empties and de-duplicate repeated notices.
+            if !m.is_empty() && !messages.iter().any(|x| x == m) {
+                messages.push(m.to_string());
+            }
         }
     }
     json!({
@@ -232,6 +277,6 @@ mod tests {
     fn version_has_upgrade_note() {
         let v = version_info();
         assert_eq!(v["upgrade"]["preserveDataVolume"], json!(true));
-        assert!(v["upgrade"]["message"].as_str().unwrap().contains("/var/lib/jas"));
+        assert!(!v["upgrade"]["message"].as_str().unwrap().contains("/var/lib"));
     }
 }

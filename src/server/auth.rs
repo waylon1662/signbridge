@@ -31,9 +31,68 @@ use crate::server::state::AppState;
 pub fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
-        Json(json!({ "error": { "code": code, "message": message.into() } })),
+        Json(json!({ "error": { "code": code, "message": redact_sensitive(&message.into()) } })),
     )
         .into_response()
+}
+
+/// Mask an email / Apple ID for client-facing payloads: `a***@example.com`.
+pub fn mask_email(value: &str) -> String {
+    match value.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+            format!("{}***@{}", &local[..local.char_indices().nth(1).map(|(i, _)| i).unwrap_or(local.len())], domain)
+        }
+        _ => mask_tail(value),
+    }
+}
+
+/// Redact secrets from text that leaves the server (errors, diagnostics):
+/// emails, bearer/password assignments, and long token-like runs including
+/// punctuation-joined tokens (`abc-def.ghi_jkl...`), which a plain
+/// alphanumeric scan would miss. Short codes (e.g. -29004) survive.
+pub fn redact_sensitive(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let (word, ws) = match token.strip_suffix(|c: char| c.is_whitespace()) {
+            Some(w) => (w, &token[w.len()..]),
+            None => (token, ""),
+        };
+        out.push_str(&redact_word(word));
+        out.push_str(ws);
+    }
+    out
+}
+
+fn redact_word(word: &str) -> String {
+    // key=value / key: value secrets, whatever the value looks like.
+    let lower = word.to_lowercase();
+    for key in ["password", "passwd", "token", "secret", "authorization", "cookie", "api_key", "apikey"] {
+        if lower.starts_with(key) {
+            if let Some(pos) = word.find(|c| c == '=' || c == ':') {
+                if pos <= key.len() + 2 {
+                    return format!("{}***", &word[..=pos]);
+                }
+            }
+        }
+    }
+    // Trim surrounding punctuation for the checks, keep it in output.
+    let start = word.find(|c: char| c.is_alphanumeric()).unwrap_or(word.len());
+    let end = word.rfind(|c: char| c.is_alphanumeric()).map(|i| i + word[i..].chars().next().unwrap().len_utf8()).unwrap_or(start);
+    if start >= end {
+        return word.to_string();
+    }
+    let core = &word[start..end];
+    if core.contains('@') && core.split('@').all(|p| !p.is_empty()) {
+        return format!("{}{}{}", &word[..start], mask_email(core), &word[end..]);
+    }
+    let token_like = core.len() >= 20
+        && core.chars().all(|c| c.is_ascii_alphanumeric() || "._~+/=-".contains(c))
+        && core.chars().any(|c| c.is_ascii_digit())
+        && core.chars().any(|c| c.is_ascii_alphabetic());
+    if token_like {
+        return format!("{}***{}", &word[..start], &word[end..]);
+    }
+    word.to_string()
 }
 
 pub fn hash_hex(input: &str) -> String {
@@ -75,8 +134,15 @@ pub fn is_public_request(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let host = host.rsplit(':').next_back().unwrap_or(host);
-    let host = host.trim_matches(|c| c == '[' || c == ']');
+    // Strip the port (Host: example.com:8443 / [::1]:8443); a bare
+    // IPv6 literal keeps its colons.
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or(host)
+    } else {
+        host
+    };
     !(host.is_empty()
         || host == "localhost"
         || host.starts_with("127.")
@@ -90,7 +156,7 @@ pub fn is_public_request(headers: &HeaderMap) -> bool {
 /// forward_auth) injects the identity as Remote-* headers; requests
 /// that bypassed that layer carry none and are rejected. The
 /// management channel (localhost / Tailscale Serve) is already
-/// authenticated by the channel itself, matching `token_required`.
+/// authenticated by the channel itself.
 /// The proxy must strip client-supplied Remote-*, X-Forwarded-User
 /// and X-Auth-Request-* headers on any path that bypasses its login
 /// layer (code verification, pairing upload, helper state/download,
@@ -185,33 +251,14 @@ pub fn portal_busy_response() -> Response {
     )
 }
 
-pub fn token_required(_headers: &HeaderMap) -> bool {
-    // Clients all send X-Device-Token (unified request builder +
-    // download); required on every channel, management included.
-    true
-}
-
-/// Strict admin check with NO management-channel bypass: built-in
-/// admin login (cookie/Basic/header) or reverse-proxy identity.
-/// For sensitive routes (backup export) reachable via localhost/TS.
+/// Strict admin check with NO management-channel bypass and NO trust in
+/// client-forgeable identity headers (Remote-*, X-Forwarded-User,
+/// X-Auth-Request-*): only the built-in admin login (cookie/Basic/
+/// header) counts. For sensitive routes (backup export) reachable via
+/// localhost/TS or a proxy bypass path, where a forged Remote-User
+/// must never pass.
 pub fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
-    let proxy_identity = [
-        "remote-user",
-        "remote-email",
-        "remote-name",
-        "x-forwarded-user",
-        "x-auth-request-user",
-        "x-auth-request-email",
-    ]
-    .iter()
-    .any(|name| {
-        headers
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-    });
-    if crate::server::admin::admin_logged_in(headers) || proxy_identity {
+    if crate::server::admin::admin_logged_in(headers) {
         Ok(())
     } else {
         Err(api_error(
@@ -295,12 +342,12 @@ pub async fn require_device_auth(
                 "设备令牌不对或已被更换，请在向导页重新生成并填进 SideBridge",
             )),
         },
-        None if token_required(headers) => Err(api_error(
+        // Device token is required on every channel, management included.
+        None => Err(api_error(
             StatusCode::UNAUTHORIZED,
             "device_token_required",
             "需要设备令牌（X-Device-Token），请先在向导页生成并填进 SideBridge",
         )),
-        None => Ok(None),
     }
 }
 
@@ -328,4 +375,32 @@ pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
     }
     entry.push(now());
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_with_port_not_public_for_local() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "localhost:8443".parse().unwrap());
+        assert!(!is_public_request(&h));
+        h.insert(header::HOST, "[::1]:8443".parse().unwrap());
+        assert!(!is_public_request(&h));
+        h.insert(header::HOST, "sr.example.com:8443".parse().unwrap());
+        assert!(is_public_request(&h));
+        h.insert(header::HOST, "box.tail1234.ts.net:8443".parse().unwrap());
+        assert!(!is_public_request(&h));
+    }
+
+    #[test]
+    fn redact_punctuated_token_and_email() {
+        let out = redact_sensitive("fail user@example.com token=abc-def.ghi_jkl0123456789 Bearer xyz-0123456789.abcdef_ghi code -29004");
+        assert!(!out.contains("user@example.com"), "{out}");
+        assert!(!out.contains("abc-def"), "{out}");
+        assert!(!out.contains("xyz-0123"), "{out}");
+        assert!(out.contains("-29004"), "{out}");
+        assert_eq!(mask_email("user@example.com"), "u***@example.com");
+    }
 }

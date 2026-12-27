@@ -76,7 +76,7 @@
   <p id="token-status">生成后填进 SideBridge，公网 HTTPS 访问服务器时用它鉴权。令牌只显示一次，服务器只存哈希。</p>
   <p><button id="btn-token" disabled>生成设备令牌</button></p>
   <p id="token-value"></p>
-  <p class="muted">重新生成会让旧令牌失效，SideBridge 里要同步更换。走 Tailscale 管理通道时可以不填。</p>
+  <p class="muted">重新生成会让旧令牌失效，SideBridge 里要同步更换。所有通道（直连与 Tailscale 回环）都必须填设备令牌。</p>
 </div>
 
 <div class="card" id="card-sign">
@@ -295,7 +295,7 @@ document.getElementById('btn-sign').addEventListener('click', async () => {
     "4. 设备令牌（公网直连用）": "4. Device token (public access)",
     "生成后填进 SideBridge，公网 HTTPS 访问服务器时用它鉴权。令牌只显示一次，服务器只存哈希。": "Put it in SideBridge to authenticate public HTTPS access. Shown once; the server stores only a hash.",
     "生成设备令牌": "Generate device token",
-    "重新生成会让旧令牌失效，SideBridge 里要同步更换。走 Tailscale 管理通道时可以不填。": "Regenerating invalidates the old token; update SideBridge too. Optional over Tailscale.",
+    "重新生成会让旧令牌失效，SideBridge 里要同步更换。所有通道（直连与 Tailscale 回环）都必须填设备令牌。": "Regenerating invalidates the old token; update SideBridge too. The device token is required on every channel (direct and Tailscale loopback).",
     "5. 签名 SideBridge": "5. Sign SideBridge",
     "证书状态检测中…": "Checking certificates…",
     "我知道证书满时旧证书会被吊销，确认签名": "I understand a full certificate quota revokes an old certificate; sign anyway",

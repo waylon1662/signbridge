@@ -20,6 +20,9 @@ pub struct PendingLogin {
     /// Set once the account has been written to the database, so concurrent
     /// pollers can't insert it twice.
     pub finalized: AtomicBool,
+    /// Set on abort / superseded by a new login; the login thread
+    /// checks it between attempts and before finalizing.
+    pub cancelled: AtomicBool,
 }
 
 #[derive(Clone)]

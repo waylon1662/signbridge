@@ -48,7 +48,7 @@ pub fn validate_export_password(pw: &str) -> Result<(), String> {
 }
 
 // ---- 路由：POST /admin/backup/export ----
-// 只认管理员：处理函数验 require_admin_login（管理员密码/反代登录，
+// 只认管理员：处理函数验 require_admin_login（仅管理员密码，不信可伪造的 Remote-* 头，
 // 本机/TS 管理通道也不放行），helper 令牌单独
 // 拿来会被拒。导出包用导出密码派生密钥 AES-GCM 加密（复用 crypto），
 // 包内是数据目录文件原样（登录态/配对本已加密落盘）。
@@ -89,6 +89,53 @@ fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
+/// Snapshot the database for export: checkpoint the WAL first (so no
+/// committed data is left only in -wal), copy via VACUUM INTO, then
+/// strip token tables from the copy — device/helper/onboard tokens are
+/// never exported; migration re-issues them.
+async fn snapshot_db(state: &AppState, db_path: &std::path::Path) -> Option<Vec<u8>> {
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&state.db)
+        .await;
+    let dir = db_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let snap = dir.join(format!(".backup-snapshot-{}.db", uuid::Uuid::new_v4()));
+    let vacuumed = sqlx::query("VACUUM INTO ?")
+        .bind(snap.to_string_lossy().as_ref())
+        .execute(&state.db)
+        .await
+        .is_ok();
+    if !vacuumed && std::fs::copy(db_path, &snap).is_err() {
+        return None;
+    }
+    // Strip tokens from the snapshot copy only.
+    if let Ok(opts) = format!("sqlite:{}", snap.to_string_lossy())
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .map(|o| o.journal_mode(sqlx::sqlite::SqliteJournalMode::Delete))
+    {
+        if let Ok(pool) = sqlx::SqlitePool::connect_with(opts).await {
+            for stmt in [
+                "DELETE FROM device_tokens",
+                "DELETE FROM helper_admin_tokens",
+                "UPDATE onboard_sessions SET token_hash = '', code_hash = '',                  helper_token_hash = NULL, download_token_hash = NULL",
+            ] {
+                let _ = sqlx::query(stmt).execute(&pool).await;
+            }
+            let _ = sqlx::query("VACUUM").execute(&pool).await;
+            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await;
+            pool.close().await;
+        }
+    }
+    let bytes = std::fs::read(&snap).ok();
+    let _ = std::fs::remove_file(&snap);
+    let _ = std::fs::remove_file(snap.with_extension("db-wal"));
+    let _ = std::fs::remove_file(snap.with_extension("db-shm"));
+    bytes
+}
+
 fn collect_files(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -98,7 +145,11 @@ fn collect_files(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(S
         } else if let Ok(rel) = path.strip_prefix(base) {
             let name = rel.to_string_lossy().replace('\\', "/");
             // 跳过 sqlite 临时文件与导出临时包
-            if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with(".tmp") {
+            if name.ends_with("-wal")
+                || name.ends_with("-shm")
+                || name.ends_with(".tmp")
+                || name.contains(".backup-snapshot-")
+            {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&path) {
@@ -127,6 +178,32 @@ async fn export_backup(
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let mut files = Vec::new();
     collect_files(&data_dir, &data_dir, &mut files);
+    // Replace the live database file with the checkpointed,
+    // token-stripped snapshot; fail closed if we cannot snapshot.
+    let db_name = db_path
+        .strip_prefix(&data_dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| {
+            db_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+    if !db_name.is_empty() {
+        match snapshot_db(&state, &db_path).await {
+            Some(bytes) => {
+                files.retain(|(n, _)| n != &db_name);
+                files.push((db_name, bytes));
+            }
+            None => {
+                return auth::api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "backup_snapshot_failed",
+                    "数据库快照失败，备份已取消，请稍后重试",
+                );
+            }
+        }
+    }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let total: usize = files.iter().map(|(_, b)| b.len()).sum();
     if total > 200 * 1024 * 1024 {
@@ -149,6 +226,7 @@ async fn export_backup(
         "createdAtUnix": manifest.created_at_unix,
         "deviceCount": manifest.device_count,
         "hasLoginState": manifest.has_login_state,
+        "tokensExcluded": true,
         "files": files.iter().map(|(n, b)| serde_json::json!({"path": n, "size": b.len()})).collect::<Vec<_>>(),
     })
     .to_string();

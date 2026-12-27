@@ -57,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/login", post(login))
         .route("/helper/api/logout", post(logout))
         .route("/helper/api/status", get(status))
+        .route("/helper/api/backup/ack", post(backup_ack))
         .route("/helper/api/onboard/sessions", post(onboard_session))
         .route("/helper/api/apple-login", post(apple_login_begin))
         .route("/helper/api/apple-login/2fa", post(apple_login_2fa))
@@ -296,7 +297,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let notices = ops::notices(&state, None).await;
     Json(json!({
         "appleIdLoggedIn": account.is_some(),
-        "appleId": account,
+        "appleId": account.as_deref().map(auth::mask_email),
         "devices": devices,
         "certCount": cert_count,
         "certLimit": cert_limit,
@@ -417,11 +418,26 @@ fn progress_json(progress: &crate::app::LoginProgress) -> Value {
     })
 }
 
+async fn backup_ack(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    ops::record_backup_ack(&state.db).await;
+    let notices = ops::notices(&state, None).await;
+    Json(json!({
+        "ok": true,
+        "backup": notices["backup"].clone(),
+        "notices": notices["messages"].clone(),
+    }))
+    .into_response()
+}
+
 fn step_response(step: &LoginStep) -> Response {
     let (done, needs_2fa, prompt) = step_fields(step);
     let progress = progress_json(step.progress());
     Json(json!({
         "done": done,
+        "finished": done,
         "needs2fa": needs_2fa,
         "prompt": prompt,
         "error": Value::Null,
@@ -431,14 +447,24 @@ fn step_response(step: &LoginStep) -> Response {
     .into_response()
 }
 
+/// Terminal failure still carries the final progress (attempts +
+/// masked identities), never an empty loginProgress.
 fn step_error(message: String) -> Response {
+    step_error_with(message, None)
+}
+
+fn step_error_with(
+    message: String,
+    progress: Option<&crate::app::LoginProgress>,
+) -> Response {
     Json(json!({
         "done": false,
+        "finished": true,
         "needs2fa": false,
         "prompt": Value::Null,
-        "error": message,
-        "message": Value::Null,
-        "loginProgress": Value::Null,
+        "error": auth::redact_sensitive(&message),
+        "message": auth::redact_sensitive(&message),
+        "loginProgress": progress.map(progress_json).unwrap_or(Value::Null),
     }))
     .into_response()
 }
@@ -492,7 +518,10 @@ async fn apple_login_begin(
             }))
             .into_response()
         }
-        Err(message) => api_error(StatusCode::BAD_GATEWAY, "apple_login_failed", message),
+        Err(message) => {
+            let terminal = apple_login::latest_terminal();
+            step_error_with(message, terminal.as_ref().map(|t| &t.progress))
+        }
     }
 }
 
@@ -571,22 +600,24 @@ async fn apple_login_status(
         return resp;
     }
     let Some(login_key) = q.login_key.filter(|s| !s.trim().is_empty()) else {
-        // 无 loginKey：返回最近一次登录的实时进度。begin 先等 2 秒才
-        // 返回 loginKey，这期间调用方靠无参轮询看实时进度并拿到 key。
+        // 无 loginKey：返回最近一次登录的实时进度或终局（done/error +
+        // 进度）；从未登录也给终局，调用方不会永远轮询“进行中”。
         return match apple_login::latest_login(&state).await {
-            Some((key, progress, prompt)) => Json(json!({
-                "loginKey": key,
-                "done": false,
-                "needs2fa": prompt.is_some(),
-                "prompt": prompt.as_ref().map(prompt_json).unwrap_or(Value::Null),
-                "error": Value::Null,
-                "message": progress.message,
-                "loginProgress": progress_json(&progress),
+            Some(latest) => Json(json!({
+                "loginKey": latest.key,
+                "done": latest.done,
+                "finished": latest.done || latest.error.is_some(),
+                "needs2fa": latest.prompt.is_some(),
+                "prompt": latest.prompt.as_ref().map(prompt_json).unwrap_or(Value::Null),
+                "error": latest.error,
+                "message": latest.progress.message,
+                "loginProgress": progress_json(&latest.progress),
             }))
             .into_response(),
             None => Json(json!({
                 "loginKey": Value::Null,
                 "done": false,
+                "finished": true,
                 "needs2fa": false,
                 "prompt": Value::Null,
                 "error": Value::Null,
@@ -596,9 +627,16 @@ async fn apple_login_status(
             .into_response(),
         };
     };
-    let _snapshot = apple_login::login_progress(&state, &login_key).await;
-    match apple_login::poll_login(&state, login_key).await {
+    let snapshot = apple_login::login_progress(&state, &login_key).await;
+    match apple_login::poll_login(&state, login_key.clone()).await {
         Ok(step) => step_response(&step),
-        Err(message) => step_error(message),
+        Err(message) => {
+            let terminal = apple_login::login_terminal(&login_key);
+            let progress = terminal
+                .as_ref()
+                .map(|t| &t.progress)
+                .or(snapshot.as_ref());
+            step_error_with(message, progress)
+        }
     }
 }

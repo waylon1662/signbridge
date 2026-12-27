@@ -275,6 +275,10 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
         path,
         "/login" | "/logout" | "/favicon.svg" | "/favicon.ico"
     ) || path == "/status"
+        // Read-only version info (no sensitive data) and the
+        // device-token-authenticated backup acknowledgement.
+        || path == "/version"
+        || path == "/backup/ack"
         || path == "/refresh-profiles"
         || path == "/sign"
         || path.starts_with("/sign/")

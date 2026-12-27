@@ -88,7 +88,6 @@ fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
 struct Session {
     id: String,
     step: String,
-    pairing_blob: Option<Vec<u8>>,
     udid: Option<String>,
     device_name: Option<String>,
     bundle_id: Option<String>,
@@ -99,14 +98,13 @@ struct Session {
     code_used_at: Option<i64>,
 }
 
-const SESSION_COLS: &str = "id, step, pairing_blob, udid, device_name, bundle_id, \
+const SESSION_COLS: &str = "id, step, udid, device_name, bundle_id, \
      error, created_at, pairing_uploaded_at, code_verified_at, code_used_at";
 
 fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
     Session {
         id: row.get("id"),
         step: row.get("step"),
-        pairing_blob: row.get("pairing_blob"),
         udid: row.get("udid"),
         device_name: row.get("device_name"),
         bundle_id: row.get("bundle_id"),
@@ -486,7 +484,7 @@ async fn helper_state(State(state): State<AppState>, headers: HeaderMap) -> Resp
         "bundleId": session.bundle_id,
         "deviceName": session.device_name,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
-        "error": session.error,
+        "error": session.error.as_deref().map(auth::redact_sensitive),
     }))
     .into_response()
 }
@@ -559,6 +557,15 @@ async fn pairing_session(
         .map(|s| s.trim().to_string())
         .or_else(|| code_hint.map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty());
+    // Pairing upload always requires the one-time code, session token
+    // or not (client contract: X-Onboard-Code header or JSON `code`).
+    let Some(code) = code else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "pairing_code_missing",
+            "缺少一次性配对码：请带 X-Onboard-Code 头或 JSON code 字段（向导页显示的 6 位数字），有会话令牌也要带",
+        ));
+    };
 
     // A presented device token must always be valid.
     let mut token_udid = None;
@@ -588,36 +595,27 @@ async fn pairing_session(
                 "向导会话不存在或已过期，请重新运行小助手",
             )
         })?;
-        // With a session token the code is a cross-check when presented.
-        if let Some(code) = &code {
-            let ok: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM onboard_sessions WHERE id = ? AND code_hash = ?",
-            )
-            .bind(&session.id)
-            .bind(auth::hash_hex(code))
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-            if ok.is_none() {
-                return Err(api_error(
-                    StatusCode::UNAUTHORIZED,
-                    "onboard_code_mismatch",
-                    "一次性配对码不对，请核对小助手显示的 6 位数字",
-                ));
-            }
+        // Code is mandatory and cross-checked against the session.
+        let ok: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM onboard_sessions WHERE id = ? AND code_hash = ?",
+        )
+        .bind(&session.id)
+        .bind(auth::hash_hex(&code))
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        if ok.is_none() {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "onboard_code_mismatch",
+                "一次性配对码不对，请核对向导页/小助手显示的 6 位数字（X-Onboard-Code 头或 JSON code 字段）",
+            ));
         }
         return Ok((session, token_udid));
     }
 
     // No session token: the one-time code itself is the credential.
-    let Some(code) = code else {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "pairing_code_missing",
-            "缺少一次性配对码（X-Onboard-Code）",
-        ));
-    };
     if !auth::rate_limit_ok(&format!("code:{ip}"), 20, 600) {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -951,10 +949,8 @@ async fn session_state(
         Ok(a) => a.map(|(row, _)| row.apple_id),
         Err(_) => None,
     };
-    // Reaching here means portal login or a valid helper admin token
-    // (the scoped helper-token view returned above), so the Apple ID
-    // itself may be shown.
-    let apple_id = account.clone();
+    // Apple ID is masked in client-facing payloads.
+    let apple_id = account.as_deref().map(auth::mask_email);
     let pairing_types: Vec<String> = match &session.udid {
         Some(udid) => sqlx::query_scalar(
             "SELECT pairing_type FROM device_pairings WHERE udid = ? ORDER BY pairing_type",
@@ -989,7 +985,7 @@ async fn session_state(
         "deviceTokenIssued": token_issued,
         "bundleId": session.bundle_id,
         "installToken": install_token,
-        "error": session.error,
+        "error": session.error.as_deref().map(auth::redact_sensitive),
     }))
     .into_response()
 }

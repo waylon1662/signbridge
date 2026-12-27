@@ -119,7 +119,7 @@ async fn open_cdtunnel_preferring_mdns(
         if ip != manual_ip {
             match open_cdtunnel(ip, pairing_bytes).await {
                 Ok(out) => return Ok(out),
-                Err(e) => {
+                Err(_e) => {
                     info!("mDNS IP {} failed; falling back to manual IP {}", mask_tail(ip), mask_tail(manual_ip));
                 }
             }
