@@ -1,5 +1,8 @@
 services:
   jas:
+    # Upgrade: only change JAS_IMAGE_TAG in .env and pull/recreate.
+    # Keep ./data (mounted at /var/lib/jas) and .env — never delete
+    # the data volume on upgrade; export a backup first.
     # Pull the GHCR image built by Actions; pin the commit-sha tag of
     # the release you deploy (JAS_IMAGE_TAG in .env), never build here.
     image: ghcr.io/waylon1662/jas-fork:${JAS_IMAGE_TAG:?set JAS_IMAGE_TAG to a commit sha tag}

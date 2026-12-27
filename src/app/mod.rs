@@ -231,15 +231,50 @@ pub enum TwoFactorAction {
     Abort,
 }
 
+/// 一次登录尝试用的身份（脱敏）：只给型号/系统版本，完整
+/// client_info / user_agent 串里的标识绝不外露。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct LoginIdentityInfo {
+    pub attempt: u32,
+    /// 脱敏 client_info，如 `<MacBookPro18,3> <Mac OS X;27.2.1;…> <…AuthKit/1…>`
+    pub client_info_masked: String,
+    /// 脱敏 user_agent，如 `akd/1.0 CFNetwork/… Darwin/27.2.0`
+    pub user_agent_masked: String,
+}
+
+/// 登录实时进度：当前第几次、已换身份列表（脱敏）、提示文案。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct LoginProgress {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub retrying: bool,
+    pub message: String,
+    pub identities: Vec<LoginIdentityInfo>,
+}
+
 /// Where a login attempt currently stands.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LoginStep {
-    /// Still talking to Apple; poll again.
-    Pending,
+    /// Still talking to Apple; poll again. Progress is live
+    /// (attempt count + masked identities tried so far).
+    Pending { progress: LoginProgress },
     /// Blocked on the user, who should be shown `prompt`.
-    TwoFactor { prompt: TwoFactorPrompt },
+    TwoFactor {
+        prompt: TwoFactorPrompt,
+        progress: LoginProgress,
+    },
     /// Logged in and the account has been saved.
-    Complete,
+    Complete { progress: LoginProgress },
+}
+
+impl LoginStep {
+    pub fn progress(&self) -> &LoginProgress {
+        match self {
+            LoginStep::Pending { progress }
+            | LoginStep::TwoFactor { progress, .. }
+            | LoginStep::Complete { progress } => progress,
+        }
+    }
 }
 
 #[cfg(feature = "ssr")]
@@ -301,6 +336,8 @@ pub struct JobInfo {
     pub finished_at: Option<i64>,
     pub progress: i64,
     pub stage: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -317,6 +354,8 @@ pub struct QueueEntry {
     pub finished_at: Option<i64>,
     pub progress: i64,
     pub stage: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
 }
 
 #[server]
@@ -856,6 +895,9 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
         .account_id
         .ok_or_else(|| ServerFnError::new("此应用未关联账号"))?;
 
+    if let Some(existing) = db::active_job_for_app(&state.db, &app_id).await {
+        return Ok(existing);
+    }
     let job_id = uuid::Uuid::new_v4().to_string();
     db::insert_job(&state.db, &job_id, &app_id, "refresh")
         .await
@@ -900,7 +942,9 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
         let Some(account_id) = app.account_id.clone() else {
             continue;
         };
-
+        if db::active_job_for_app(&state.db, &app.id).await.is_some() {
+            continue;
+        }
         let job_id = uuid::Uuid::new_v4().to_string();
         if let Err(e) = db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
             tracing::warn!("refresh_device: insert_job for {} failed: {e}", app.id);
@@ -949,6 +993,7 @@ pub async fn list_jobs() -> Result<Vec<QueueEntry>, ServerFnError> {
             finished_at: r.finished_at,
             progress: r.progress,
             stage: r.stage,
+            attempts: r.attempts,
         })
         .collect())
 }
@@ -974,6 +1019,7 @@ pub async fn job_status(job_id: String) -> Result<JobInfo, ServerFnError> {
         finished_at: row.finished_at,
         progress: row.progress,
         stage: row.stage,
+        attempts: row.attempts,
     })
 }
 
@@ -1295,4 +1341,40 @@ pub async fn set_anisette_url(url: String) -> Result<(), ServerFnError> {
 
     *state.anisette_url.write().await = url;
     Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct OpsNotices {
+    pub messages: Vec<String>,
+    pub version_label: String,
+}
+
+/// 门户概览页提醒：续签失败 / AppID 用量 / 备份周期 + 版本信息。
+#[server]
+pub async fn ops_notices() -> Result<OpsNotices, ServerFnError> {
+    use crate::server::{ops, state::AppState};
+    use leptos::prelude::use_context;
+
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    let notices = ops::notices(&state, None).await;
+    let messages = notices["messages"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let version = ops::version_info();
+    let sha = version["gitSha"].as_str().unwrap_or("unknown");
+    let sha_short: String = sha.chars().take(7).collect();
+    Ok(OpsNotices {
+        messages,
+        version_label: format!(
+            "SignBridge {} ({}) · {}",
+            version["version"].as_str().unwrap_or(""),
+            sha_short,
+            version["upgrade"]["message"].as_str().unwrap_or("")
+        ),
+    })
 }

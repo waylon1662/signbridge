@@ -128,6 +128,10 @@ async fn check_and_enqueue(state: &AppState) {
             }
         };
 
+        if let Some(existing) = db::active_job_for_app(&state.db, &app.id).await {
+            info!("Scheduler: refresh already queued for app {} ({existing}), skipping", app.id);
+            continue;
+        }
         let job_id = uuid::Uuid::new_v4().to_string();
         if let Err(e) = db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
             error!("Scheduler: failed to insert job: {e}");
@@ -185,7 +189,43 @@ async fn execute_job(state: AppState, req: JobRequest) {
         return;
     }
 
-    let result = run_job(&state, &req).await;
+    // 续签（定时/手动都走这里）失败自动重试：最多 3 次，
+    // 间隔 20s/60s；每次都记 attempts，队列页与 /status 可查。
+    // 安装任务不重试（用户在场，失败直接报）。
+    let max_attempts: u32 = match &req.kind {
+        JobKind::Refresh => 3,
+        JobKind::Install { .. } => 1,
+    };
+    let mut attempt: u32 = 0;
+    let result = loop {
+        attempt += 1;
+        let _ = sqlx::query(
+            "UPDATE jobs SET attempts = ?, last_attempt_at = ? WHERE id = ?",
+        )
+        .bind(attempt as i64)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(job_id)
+        .execute(&state.db)
+        .await;
+        match run_job(&state, &req).await {
+            Ok(v) => break Ok(v),
+            Err(e) if attempt < max_attempts => {
+                warn!(
+                    "Job {job_id} attempt {attempt}/{max_attempts} failed: {e}; retrying"
+                );
+                let _ = db::update_job_progress(
+                    &state.db,
+                    job_id,
+                    0,
+                    &format!("refresh_retry_{attempt}_of_{max_attempts}"),
+                )
+                .await;
+                let delay = if attempt == 1 { 20 } else { 60 };
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            Err(e) => break Err(e),
+        }
+    };
 
     match result {
         Ok(real_bundle_id) => {
@@ -194,7 +234,11 @@ async fn execute_job(state: AppState, req: JobRequest) {
             info!("Job {job_id} complete (bundle id: {real_bundle_id})");
         }
         Err(e) => {
-            let msg = e.to_string();
+            let msg = if max_attempts > 1 {
+                format!("续签失败（已自动重试 {max_attempts} 次）：{e}")
+            } else {
+                e.to_string()
+            };
             error!("Job {job_id} failed: {msg}");
             let _ = db::update_job_status(&state.db, job_id, "failed", Some(&msg)).await;
         }

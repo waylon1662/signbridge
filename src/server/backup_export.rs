@@ -63,7 +63,7 @@ use axum::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::server::{auth, crypto::Crypto, state::AppState};
+use crate::server::{auth, crypto::Crypto, ops, state::AppState};
 
 #[derive(Deserialize)]
 struct ExportRequest {
@@ -165,6 +165,8 @@ async fn export_backup(
     rand::thread_rng().fill_bytes(&mut salt);
     let cipher = Crypto::new(derive_key(&req.password, &salt));
     let encrypted = cipher.encrypt(&plain);
+    // 记下导出时间，超周期后 /status 与门户提醒再备份。
+    ops::record_backup_export(&state.db).await;
     let mut out = Vec::with_capacity(5 + 16 + encrypted.len());
     out.extend_from_slice(b"SBBK1");
     out.extend_from_slice(&salt);

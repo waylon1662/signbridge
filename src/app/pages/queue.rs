@@ -110,6 +110,7 @@ pub fn Queue() -> impl IntoView {
                                                     let progress = j.progress;
                                                     let stage = j.stage.clone();
                                                     let error = j.error.clone();
+                                                    let attempts = j.attempts;
                                                     view! {
                                                         <tr>
                                                             <td>{j.app_name}</td>
@@ -152,6 +153,9 @@ pub fn Queue() -> impl IntoView {
                                                                             </div>
                                                                         }
                                                                     })}
+                                                                {(attempts > 1).then(|| view! {
+                                                                    <div class="muted">{format!("已尝试 {attempts} 次")}</div>
+                                                                })}
                                                                 {error
                                                                     .map(|e| {
                                                                         view! {

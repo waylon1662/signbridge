@@ -16,6 +16,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp -r target/site /out/
 
 FROM debian:bookworm-slim
+ARG GIT_SHA=unknown
+ENV SIGNBRIDGE_GIT_SHA=$GIT_SHA
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/* \

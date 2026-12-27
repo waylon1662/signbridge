@@ -47,7 +47,7 @@ use sqlx::Row;
 use tracing::info;
 
 use crate::app::{LoginStep, TwoFactorAction, TwoFactorPrompt};
-use crate::server::{admin, api, apple_login, auth, onboard, state::AppState};
+use crate::server::{admin, api, apple_login, auth, onboard, ops, state::AppState};
 
 const TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 
@@ -292,6 +292,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     } else {
         (Value::Null, Value::Null, None)
     };
+    let notices = ops::notices(&state, None).await;
     Json(json!({
         "appleIdLoggedIn": account.is_some(),
         "appleId": account,
@@ -299,6 +300,11 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "certCount": cert_count,
         "certLimit": cert_limit,
         "certError": cert_error,
+        "version": ops::version_info(),
+        "appIdUsage": notices["appIdUsage"].clone(),
+        "backup": notices["backup"].clone(),
+        "refreshFailures": notices["refreshFailures"].clone(),
+        "notices": notices["messages"].clone(),
     }))
     .into_response()
 }
@@ -386,19 +392,40 @@ fn prompt_json(prompt: &TwoFactorPrompt) -> Value {
 
 fn step_fields(step: &LoginStep) -> (bool, bool, Value) {
     match step {
-        LoginStep::Complete => (true, false, Value::Null),
-        LoginStep::TwoFactor { prompt } => (false, true, prompt_json(prompt)),
-        LoginStep::Pending => (false, false, Value::Null),
+        LoginStep::Complete { .. } => (true, false, Value::Null),
+        LoginStep::TwoFactor { prompt, .. } => (false, true, prompt_json(prompt)),
+        LoginStep::Pending { .. } => (false, false, Value::Null),
     }
+}
+
+/// 实时登录进度 JSON：当前第几次、已换身份列表（client_info /
+/// user_agent 均脱敏截断，绝不露完整串）。
+fn progress_json(progress: &crate::app::LoginProgress) -> Value {
+    json!({
+        "attempt": progress.attempt,
+        "maxAttempts": progress.max_attempts,
+        "retrying": progress.retrying,
+        "message": progress.message,
+        "identities": progress.identities.iter().map(|i| json!({
+            "attempt": i.attempt,
+            "clientInfo": i.client_info_masked,
+            "client_info": i.client_info_masked,
+            "userAgent": i.user_agent_masked,
+            "user_agent": i.user_agent_masked,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn step_response(step: &LoginStep) -> Response {
     let (done, needs_2fa, prompt) = step_fields(step);
+    let progress = progress_json(step.progress());
     Json(json!({
         "done": done,
         "needs2fa": needs_2fa,
         "prompt": prompt,
         "error": Value::Null,
+        "message": step.progress().message,
+        "loginProgress": progress,
     }))
     .into_response()
 }
@@ -409,6 +436,8 @@ fn step_error(message: String) -> Response {
         "needs2fa": false,
         "prompt": Value::Null,
         "error": message,
+        "message": Value::Null,
+        "loginProgress": Value::Null,
     }))
     .into_response()
 }
@@ -457,6 +486,8 @@ async fn apple_login_begin(
                 "needs2fa": needs_2fa,
                 "prompt": prompt,
                 "done": done,
+                "message": step.progress().message,
+                "loginProgress": progress_json(step.progress()),
             }))
             .into_response()
         }
@@ -541,6 +572,7 @@ async fn apple_login_status(
     let Some(login_key) = q.login_key.filter(|s| !s.trim().is_empty()) else {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 loginKey");
     };
+    let _snapshot = apple_login::login_progress(&state, &login_key).await;
     match apple_login::poll_login(&state, login_key).await {
         Ok(step) => step_response(&step),
         Err(message) => step_error(message),

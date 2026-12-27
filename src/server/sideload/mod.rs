@@ -282,20 +282,160 @@ pub fn account_storage_prefix(apple_id: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// 登录身份 = client_info + user_agent。-29004 时每重试一次换一套，
+/// 并同时重置 anisette 状态（新身份重新 provision）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoginIdentity {
+    pub client_info: String,
+    pub user_agent: String,
+}
+
+const LOGIN_IDENTITIES: &[(&str, &str, &str, &str)] = &[
+    // (型号, macOS版本;构建号, CFNetwork, Darwin)
+    ("MacBookPro17,1", "27.2.1;26B131", "3896.200.61", "27.2.0"),
+    ("MacBookPro18,3", "27.2.1;26B131", "3896.200.62", "27.2.0"),
+    ("MacBookPro18,4", "27.2.0;26B100", "3896.200.41", "27.2.0"),
+    ("MacBookAir10,1", "27.1.1;26A343", "3896.100.51", "27.1.0"),
+    ("Macmini9,1", "27.1.0;26A335", "3896.100.31", "27.1.0"),
+    ("iMac21,1", "27.0.1;26A434", "3896.60.41", "27.0.0"),
+    ("MacBookPro16,2", "26.2.0;25C56", "3860.200.71", "25.2.0"),
+    ("MacBookAir9,1", "26.1.0;25B78", "3860.100.51", "25.1.0"),
+    ("Macmini8,1", "26.0.1;25A362", "3860.60.41", "25.0.0"),
+    ("iMac20,1", "25.7.0;24G84", "3826.600.41", "24.6.0"),
+];
+
+pub const LOGIN_MAX_ATTEMPTS: u32 = 10;
+const CLIENT_IDENTITY_KEY: &str = "client_identity_v1";
+
+fn identity_from_tuple(t: &(&str, &str, &str, &str)) -> LoginIdentity {
+    LoginIdentity {
+        client_info: format!(
+            "<{}> <Mac OS X;{}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+            t.0, t.1
+        ),
+        user_agent: format!("akd/1.0 CFNetwork/{} Darwin/{}", t.2, t.3),
+    }
+}
+
+/// 第 attempt 次（1 起）用的身份。第 1 次优先用上次登录成功保存的
+/// 身份；之后按表轮换，保证每次 client_info 与 user_agent 都换。
+pub fn login_identity_for_attempt(attempt: u32, saved: Option<&LoginIdentity>) -> LoginIdentity {
+    if attempt <= 1 {
+        if let Some(s) = saved {
+            return s.clone();
+        }
+        return identity_from_tuple(&LOGIN_IDENTITIES[0]);
+    }
+    // 从第一套的下一套起依次轮换、跳过 saved，保证相邻两次必换。
+    let first_idx = saved
+        .and_then(|s| {
+            LOGIN_IDENTITIES
+                .iter()
+                .position(|t| &identity_from_tuple(t) == s)
+        })
+        .unwrap_or(0);
+    let mut idx = first_idx;
+    let mut cand = identity_from_tuple(&LOGIN_IDENTITIES[idx]);
+    for _ in 1..attempt {
+        loop {
+            idx = (idx + 1) % LOGIN_IDENTITIES.len();
+            cand = identity_from_tuple(&LOGIN_IDENTITIES[idx]);
+            if Some(&cand) != saved {
+                break;
+            }
+        }
+    }
+    cand
+}
+
+/// 脱敏：client_info 只留型号与系统版本，构建号掩码；
+/// user_agent 只留 akd 与 Darwin 版本，CFNetwork 细节掩码。
+pub fn mask_login_identity(attempt: u32, id: &LoginIdentity) -> crate::app::LoginIdentityInfo {
+    let model = id
+        .client_info
+        .split('>')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('<');
+    let os_ver = id
+        .client_info
+        .split("Mac OS X;")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .unwrap_or("");
+    let darwin = id
+        .user_agent
+        .split("Darwin/")
+        .nth(1)
+        .unwrap_or("")
+        .trim();
+    crate::app::LoginIdentityInfo {
+        attempt,
+        client_info_masked: format!("<{model}> <Mac OS X;{os_ver};…> <com.apple.AuthKit/1 (…)>"),
+        user_agent_masked: format!("akd/1.0 CFNetwork/… Darwin/{darwin}"),
+    }
+}
+
+pub async fn load_saved_login_identity(
+    pool: &SqlitePool,
+    apple_id: &str,
+) -> Option<LoginIdentity> {
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+        .await
+        .ok()?;
+    let raw = storage.retrieve(CLIENT_IDENTITY_KEY).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+pub async fn save_login_identity(
+    pool: &SqlitePool,
+    apple_id: &str,
+    identity: &LoginIdentity,
+) -> anyhow::Result<()> {
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+        .await
+        .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
+    let raw = serde_json::to_string(identity)?;
+    storage
+        .store(CLIENT_IDENTITY_KEY, &raw)
+        .map_err(|e| anyhow::anyhow!("Save client identity failed: {e}"))?;
+    Ok(())
+}
+
 /// Build an anisette provider that persists its state in our SQLite DB,
-/// scoped to `apple_id`
+/// scoped to `apple_id`. Uses the identity saved at last successful
+/// login when there is one, so later sessions match the login.
 pub async fn build_anisette_provider(
     pool: &SqlitePool,
     apple_id: &str,
     anisette_url: &str,
+) -> anyhow::Result<RemoteV3AnisetteProvider> {
+    let saved = load_saved_login_identity(pool, apple_id).await;
+    build_anisette_provider_with_identity(pool, apple_id, anisette_url, saved.as_ref()).await
+}
+
+pub async fn build_anisette_provider_with_identity(
+    pool: &SqlitePool,
+    apple_id: &str,
+    anisette_url: &str,
+    identity: Option<&LoginIdentity>,
 ) -> anyhow::Result<RemoteV3AnisetteProvider> {
     let prefix = account_storage_prefix(apple_id);
     let storage = DbStorage::load(pool.clone(), &prefix)
         .await
         .map_err(|e| anyhow::anyhow!("Anisette storage load failed: {e}"))?;
 
-    RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage), "0".to_string())
-        .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))
+    let provider = RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage), "0".to_string())
+        .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))?;
+    Ok(match identity {
+        Some(id) => provider.set_client_info_override(Some(
+            isideload::anisette::AnisetteClientInfo {
+                client_info: id.client_info.clone(),
+                user_agent: id.user_agent.clone(),
+            },
+        )),
+        None => provider,
+    })
 }
 
 /// Discard the persisted anisette identity for `apple_id` so the next login
@@ -826,4 +966,35 @@ pub async fn refresh_provisioning_profile(
 
     info!("Refresh complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn each_retry_changes_both_strings() {
+        for saved_idx in [None, Some(0), Some(2), Some(9)] {
+            let saved = saved_idx.map(|i| identity_from_tuple(&LOGIN_IDENTITIES[i]));
+            let mut prev: Option<LoginIdentity> = None;
+            for attempt in 1..=LOGIN_MAX_ATTEMPTS {
+                let id = login_identity_for_attempt(attempt, saved.as_ref());
+                if let Some(p) = &prev {
+                    assert_ne!(p.client_info, id.client_info, "attempt {attempt}");
+                    assert_ne!(p.user_agent, id.user_agent, "attempt {attempt}");
+                }
+                prev = Some(id);
+            }
+        }
+    }
+
+    #[test]
+    fn masked_identity_hides_build_and_cfnetwork_detail() {
+        let id = login_identity_for_attempt(1, None);
+        let masked = mask_login_identity(1, &id);
+        assert!(masked.client_info_masked.contains("MacBookPro17,1"));
+        assert!(!masked.client_info_masked.contains("26B131"));
+        assert!(!masked.user_agent_masked.contains("3896"));
+        assert!(masked.user_agent_masked.contains("Darwin/27.2.0"));
+    }
 }

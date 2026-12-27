@@ -2,17 +2,28 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 
 use crate::app::components::round_up_duration;
-use crate::app::{dashboard_summary, DeviceSummary, RefreshDevice};
+use crate::app::{dashboard_summary, ops_notices, DeviceSummary, RefreshDevice};
 
 #[component]
 pub fn Dashboard() -> impl IntoView {
     let summaries = Resource::new(|| (), |_| dashboard_summary());
+    let notices = Resource::new(|| (), |_| ops_notices());
 
     view! {
         <div class="page">
             <div class="page-header">
                 <h1>"概览"</h1>
             </div>
+            <Suspense fallback=|| view! { <span></span> }>
+                {move || notices.get().and_then(|r| r.ok()).map(|n| view! {
+                    <div>
+                        {n.messages.iter().map(|m| view! {
+                            <p class="error">{m.clone()}</p>
+                        }).collect_view()}
+                        <p class="muted">{n.version_label.clone()}</p>
+                    </div>
+                })}
+            </Suspense>
 
             <Suspense fallback=|| {
                 view! { <p class="loading">"设备加载中…"</p> }

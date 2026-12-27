@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::server::{
-    auth,
+    auth, ops,
     db::{self, storage::DbStorage, AccountRow},
     sideload,
     state::AppState,
@@ -52,6 +52,7 @@ const SIGN_UPLOAD_LIMIT: usize = 512 * 1024 * 1024;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/status", get(status))
+        .route("/version", get(version))
         .route("/refresh-profiles", post(refresh_profiles))
         .route(
             "/sign",
@@ -200,6 +201,13 @@ pub(crate) async fn fetch_team(
 // GET /status
 // ---------------------------------------------------------------------------
 
+async fn version(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
+        return resp;
+    }
+    Json(ops::version_info()).into_response()
+}
+
 async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let device_udid = match auth::require_device_auth(&state, &headers).await {
         Ok(u) => u,
@@ -212,11 +220,17 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Err(resp) => return resp,
     };
     let Some((row, encrypted_spd)) = account else {
+        let notices = ops::notices(&state, None).await;
         return Json(json!({
             "loggedIn": false, "account": null, "team": null,
             "deviceAuth": device_auth,
             "deviceTokenRequired": auth::token_required(&headers),
             "sidebridge": sidebridge,
+            "version": ops::version_info(),
+            "appIdUsage": notices["appIdUsage"].clone(),
+            "backup": notices["backup"].clone(),
+            "refreshFailures": notices["refreshFailures"].clone(),
+            "notices": notices["messages"].clone(),
         }))
         .into_response();
     };
@@ -233,38 +247,56 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         let mut session = dev_session(&state, &row, &encrypted_spd).await.ok()?;
         let teams = session.list_teams().await.ok()?;
         let team = pick_team(teams, row.team_id.as_deref())?;
-        // Free vs paid: portal type string first, App ID quota as fallback
-        // (free teams are capped at 10 App IDs).
+        // AppID 用量每次都查（免费上限 10/7天提醒），顺带判 free/paid。
+        let app_ids = session
+            .list_app_ids(&team, DeveloperDeviceType::Ios)
+            .await
+            .ok();
+        let usage = app_ids.as_ref().map(|resp| {
+            (
+                resp.app_ids.len() as i64,
+                resp.max_quantity.map(|q| q as i64),
+                resp.available_quantity,
+            )
+        });
         let ty = match team.r#type.as_deref() {
             Some(t) if t.to_lowercase().contains("free") => Some("free"),
-            _ => match session.list_app_ids(&team, DeveloperDeviceType::Ios).await {
-                Ok(resp) => match resp.max_quantity {
-                    Some(q) if q <= 10 => Some("free"),
-                    Some(_) => Some("paid"),
-                    None => None,
-                },
-                Err(_) => None,
+            _ => match app_ids.as_ref().and_then(|r| r.max_quantity) {
+                Some(q) if q <= 10 => Some("free"),
+                Some(_) => Some("paid"),
+                None => None,
             },
         };
-        Some((team, ty))
+        Some((team, ty, usage))
     };
     // Portal operations run one at a time; /status never queues behind
     // a signing job, it just skips the live enrichment while one runs.
+    let mut live_usage: Option<Value> = None;
     if let Ok(_portal_guard) = auth::portal_lock().try_lock() {
         match tokio::time::timeout(std::time::Duration::from_secs(30), enrich).await {
-            Ok(Some((team, ty))) => {
+            Ok(Some((team, ty, usage))) => {
                 session_valid = Some(true);
                 team_id = Some(team.team_id);
                 if team.name.is_some() {
                     team_name = team.name;
                 }
                 team_type = ty;
+                if let Some((used, max, avail)) = usage {
+                    ops::record_app_id_usage(&state.db, used, max, avail).await;
+                    live_usage = Some(ops::app_id_usage_value(
+                        Some(used),
+                        max,
+                        avail,
+                        Some(auth::now()),
+                    ));
+                }
             }
             _ => {
                 session_valid = Some(false);
             }
         }
     }
+    let notices = ops::notices(&state, live_usage).await;
 
     let team = match (team_id, team_name) {
         (Some(id), name) => json!({
@@ -283,6 +315,11 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "deviceAuth": device_auth,
         "deviceTokenRequired": auth::token_required(&headers),
         "sidebridge": sidebridge,
+        "version": ops::version_info(),
+        "appIdUsage": notices["appIdUsage"].clone(),
+        "backup": notices["backup"].clone(),
+        "refreshFailures": notices["refreshFailures"].clone(),
+        "notices": notices["messages"].clone(),
     }))
     .into_response()
 }
@@ -480,10 +517,36 @@ async fn refresh_profiles(
         Err(resp) => return resp,
     };
 
-    let existing = match session.list_app_ids(&team, DeveloperDeviceType::Ios).await {
-        Ok(resp) => resp.app_ids,
-        Err(e) => return portal_error("list app ids", e),
-    };
+    // 刷新失败自动重试（有限次）：列 AppID / 下 profile 是最常见的
+    // 瞬时失败点，各重试 3 次、间隔递增；最终失败才返回错误，
+    // 失败状态经 /status 的 refreshFailures 与队列页可见。
+    let mut existing = Vec::new();
+    let mut list_err = None;
+    for attempt in 1..=3u32 {
+        match session.list_app_ids(&team, DeveloperDeviceType::Ios).await {
+            Ok(resp) => {
+                ops::record_app_id_usage(
+                    &state.db,
+                    resp.app_ids.len() as i64,
+                    resp.max_quantity.map(|q| q as i64),
+                    resp.available_quantity,
+                )
+                .await;
+                existing = resp.app_ids;
+                list_err = None;
+                break;
+            }
+            Err(e) => {
+                list_err = Some(e);
+                if attempt < 3 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2 * attempt as u64)).await;
+                }
+            }
+        }
+    }
+    if let Some(e) = list_err {
+        return portal_error("list app ids（已自动重试 3 次）", e);
+    }
 
     for (index, item) in req.items.iter().enumerate() {
         if profiles[index].is_some() {
@@ -546,15 +609,38 @@ async fn refresh_profiles(
             }
         }
 
-        let profile = match session
-            .download_team_provisioning_profile(&team, &app_id, DeveloperDeviceType::Ios)
-            .await
-        {
-            Ok(p) => p,
-            Err(e) => {
+        let mut profile = None;
+        let mut profile_err = None;
+        for attempt in 1..=3u32 {
+            match session
+                .download_team_provisioning_profile(&team, &app_id, DeveloperDeviceType::Ios)
+                .await
+            {
+                Ok(p) => {
+                    profile = Some(p);
+                    profile_err = None;
+                    break;
+                }
+                Err(e) => {
+                    profile_err = Some(e);
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            2 * attempt as u64,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
+        let profile = match profile {
+            Some(p) => p,
+            None => {
                 return portal_error(
-                    &format!("download profile for {}", item.bundle_identifier),
-                    e,
+                    &format!(
+                        "download profile for {}（已自动重试 3 次）",
+                        item.bundle_identifier
+                    ),
+                    profile_err.unwrap(),
                 )
             }
         };
@@ -864,15 +950,24 @@ async fn cert_full_without_own_cert(state: &AppState) -> Result<bool, Response> 
     })
 }
 
-const SIGN_CACHE_TTL_SECS: i64 = 24 * 3600;
+/// 签名缓存只在同一天（北京时间）内复用：跨天必须重签，
+/// 否则 profile 到期不往后推、等于没续期。
+fn same_cst_day(a: i64, b: i64) -> bool {
+    let day = |t: i64| (t + 8 * 3600).div_euclid(86400);
+    day(a) == day(b)
+}
 
-/// sha256 of account + IPA bytes: the signing-result cache key.
-async fn ipa_cache_key(apple_id: &str, ipa_path: &PathBuf) -> Option<String> {
+/// sha256 of account + team + IPA bytes: 同包同团队多设备只签一次；
+/// 换团队/换包不命中。profile 覆盖团队已注册设备，新设备注册后
+/// clear_portal_caches 会清掉缓存，不会拿旧 profile 糊弄新设备。
+async fn ipa_cache_key(apple_id: &str, team_id: Option<&str>, ipa_path: &PathBuf) -> Option<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(ipa_path).await.ok()?;
     let mut hasher = Sha256::new();
     hasher.update(apple_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(team_id.unwrap_or("").as_bytes());
     hasher.update([0u8]);
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -886,8 +981,8 @@ async fn ipa_cache_key(apple_id: &str, ipa_path: &PathBuf) -> Option<String> {
 }
 
 /// Copy a still-fresh cached signed package into the job directory.
-/// Cache invalidation: 24-hour TTL (well inside the ~7-day profile
-/// life), dropped when a device registers on the team and after any
+/// Cache invalidation: same-CST-day only (cross-day must re-sign
+/// so the profile expiry moves), dropped when a device registers on the team and after any
 /// certificate revocation, keyed by IPA hash so a changed package
 /// never hits. SideBridge self-resign never reads this cache (see
 /// sign_ipa): renewing must produce a newly signed package.
@@ -899,7 +994,7 @@ async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<St
         .trim()
         .parse()
         .ok()?;
-    if auth::now() - signed_at > SIGN_CACHE_TTL_SECS {
+    if !same_cst_day(signed_at, auth::now()) {
         return None;
     }
     let bundle_id = tokio::fs::read_to_string(cache_dir.join("bundle_id.txt"))
@@ -934,7 +1029,7 @@ pub(crate) async fn sign_ipa(
         .map_err(|_| "failed to load account".to_string())?
         .ok_or_else(|| "not_logged_in: no Apple ID account stored".to_string())?;
 
-    let cache_key = ipa_cache_key(&row.apple_id, ipa_path).await;
+    let cache_key = ipa_cache_key(&row.apple_id, row.team_id.as_deref(), ipa_path).await;
     if use_cache {
         if let Some(key) = &cache_key {
             if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {

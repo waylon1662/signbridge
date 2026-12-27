@@ -9,6 +9,7 @@ pub mod db;
 pub mod helper;
 pub mod mdns;
 pub mod onboard;
+pub mod ops;
 pub mod scheduler;
 pub mod sideload;
 pub mod state;

@@ -73,6 +73,8 @@ pub struct JobRow {
     pub finished_at: Option<i64>,
     pub progress: i64,
     pub stage: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
 }
 
 pub async fn list_devices(pool: &SqlitePool) -> sqlx::Result<Vec<DeviceRow>> {
@@ -399,6 +401,8 @@ pub struct JobWithContext {
     pub finished_at: Option<i64>,
     pub progress: i64,
     pub stage: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
 }
 
 /// Lists jobs for the queue view, most-recently-created first, with active
@@ -407,7 +411,7 @@ pub async fn list_jobs(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<JobWit
     let rows = sqlx::query(
         "SELECT j.id, j.app_id, a.display_name as app_name, a.device_id as device_id, \
                 d.name as device_name, j.kind, j.status, j.error, j.started_at, \
-                j.finished_at, j.progress, j.stage \
+                j.finished_at, j.progress, j.stage, j.attempts \
          FROM jobs j \
          JOIN apps a ON a.id = j.app_id \
          JOIN devices d ON d.id = a.device_id \
@@ -436,6 +440,7 @@ pub async fn list_jobs(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<JobWit
                 finished_at: r.get("finished_at"),
                 progress: r.get("progress"),
                 stage: r.get("stage"),
+                attempts: r.try_get("attempts").unwrap_or(0),
             }
         })
         .collect())
@@ -443,7 +448,7 @@ pub async fn list_jobs(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<JobWit
 
 pub async fn get_job(pool: &SqlitePool, id: &str) -> sqlx::Result<Option<JobRow>> {
     let row = sqlx::query(
-        "SELECT id, app_id, kind, status, error, started_at, finished_at, progress, stage \
+        "SELECT id, app_id, kind, status, error, started_at, finished_at, progress, stage, attempts \
          FROM jobs WHERE id = ?",
     )
     .bind(id)
@@ -462,6 +467,7 @@ pub async fn get_job(pool: &SqlitePool, id: &str) -> sqlx::Result<Option<JobRow>
             finished_at: r.get("finished_at"),
             progress: r.get("progress"),
             stage: r.get("stage"),
+            attempts: r.try_get("attempts").unwrap_or(0),
         }
     }))
 }
@@ -544,4 +550,18 @@ pub async fn apps_needing_refresh(
     )
     .fetch_all(pool)
     .await
+}
+
+/// 已有排队/运行中的同应用任务时返回其 id，避免定时+手动重复入队
+/// 把同一包签两遍（签名队列串行也挡不住重复任务本身）。
+pub async fn active_job_for_app(pool: &SqlitePool, app_id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE app_id = ? AND status IN ('queued', 'running') \
+         ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
 }

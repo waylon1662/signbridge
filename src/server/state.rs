@@ -11,6 +11,8 @@ pub struct PendingLogin {
     /// What Apple is currently asking for. Set by the login thread before it
     /// blocks; taken by whoever answers it.
     pub prompt: std::sync::Mutex<Option<crate::app::TwoFactorPrompt>>,
+    /// 实时登录进度（第几次、已换身份脱敏列表），状态接口直接读。
+    pub progress: std::sync::Mutex<crate::app::LoginProgress>,
     pub result: Arc<Mutex<Option<Result<LoginData, String>>>>,
     /// Set once the account has been written to the database, so concurrent
     /// pollers can't insert it twice.

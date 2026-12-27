@@ -4,7 +4,7 @@ use crate::app::components::{confirm, round_up_duration};
 use crate::app::{
     begin_login, list_account_app_ids, list_accounts, poll_login, submit_two_factor,
     AppIdsResult, DeleteAccount, LoginStep, RevokeAllCerts, TrustedNumberInfo, TwoFactorAction,
-    TwoFactorPrompt,
+    LoginProgress, TwoFactorPrompt,
 };
 
 #[component]
@@ -199,10 +199,17 @@ pub fn Accounts() -> impl IntoView {
                             }
                             _ => format!("{} registered", data.entries.len()),
                         };
+                        let app_id_warning = match (data.max_quantity, data.available_quantity) {
+                            (Some(max), Some(avail)) if avail <= 2 || (max > 0 && max.saturating_sub(avail.max(0) as u64) * 100 >= max * 80) => {
+                                Some(format!("AppID 用量接近免费上限（7 天内最多 10 个），剩余 {avail} 个；新签不同包可能失败。"))
+                            }
+                            _ => None,
+                        };
                         view! {
                             <section class="card">
                                 <h2>"App IDs — " {label}</h2>
                                 <p class="muted" style="margin-bottom:12px">{summary}</p>
+                                {app_id_warning.map(|w| view! { <p class="error">{w}</p> })}
                                 {if data.entries.is_empty() {
                                     view! {
                                         <p class="muted">"尚未注册 App ID。"</p>
@@ -278,6 +285,7 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
     let tfa_code = RwSignal::new(String::new());
     let error_msg = RwSignal::<Option<String>>::new(None);
     let pending = RwSignal::new(false);
+    let login_progress = RwSignal::<Option<LoginProgress>>::new(None);
 
     // Advance the login, polling through any `Pending` steps, until it either
     // completes or parks on something the user has to answer.
@@ -286,7 +294,8 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
             let mut step = Ok(first);
             loop {
                 match step {
-                    Ok(LoginStep::Complete) => {
+                    Ok(LoginStep::Complete { progress }) => {
+                        login_progress.set(Some(progress));
                         session_key.set(None);
                         prompt.set(None);
                         tfa_code.set(String::new());
@@ -294,7 +303,8 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                         on_success.run(());
                         break;
                     }
-                    Ok(LoginStep::TwoFactor { prompt: p }) => {
+                    Ok(LoginStep::TwoFactor { prompt: p, progress }) => {
+                        login_progress.set(Some(progress));
                         // A fresh prompt means the previous code was rejected or a
                         // new one was sent; clear the stale input either way.
                         tfa_code.set(String::new());
@@ -302,7 +312,8 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                         prompt.set(Some(p));
                         break;
                     }
-                    Ok(LoginStep::Pending) => {
+                    Ok(LoginStep::Pending { progress }) => {
+                        login_progress.set(Some(progress));
                         session_key.set(Some(key.clone()));
                         prompt.set(None);
                         step = poll_login(key.clone()).await;
@@ -426,9 +437,21 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                 match prompt.get() {
                     // Waiting on Apple between steps.
                     None => {
+                        let prog = login_progress.get();
                         view! {
                             <div class="tfa-step">
                                 <p class="hint">"正在联系 Apple…"</p>
+                                {prog.map(|pr| view! {
+                                    <div>
+                                        <p class="hint">{pr.message.clone()}</p>
+                                        <p class="hint">{format!("第 {}/{} 次尝试", pr.attempt, pr.max_attempts)}</p>
+                                        <ul>
+                                            {pr.identities.iter().map(|i| view! {
+                                                <li class="hint">{format!("第{}次：{} / {}", i.attempt, i.client_info_masked, i.user_agent_masked)}</li>
+                                            }).collect_view()}
+                                        </ul>
+                                    </div>
+                                })}
                             </div>
                         }
                             .into_any()
