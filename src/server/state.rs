@@ -6,6 +6,9 @@ use crate::server::{config::Config, crypto::Crypto};
 
 /// A login in flight, possibly parked waiting on the user for two-factor auth.
 pub struct PendingLogin {
+    /// When this login began; lets the status endpoint report the most
+    /// recent login when the caller doesn't have a loginKey yet.
+    pub started_at: std::time::Instant,
     /// Delivers the user's answer to the login thread blocked in the 2FA callback.
     pub action_sender: std::sync::mpsc::SyncSender<crate::app::TwoFactorAction>,
     /// What Apple is currently asking for. Set by the login thread before it

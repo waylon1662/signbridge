@@ -14,6 +14,7 @@
 //!                                     -> {done, needs2fa, prompt, error}
 //!   GET  /helper/api/apple-login/status?loginKey=
 //!                                     -> {done, needs2fa, prompt, error}
+//!        (no loginKey -> latest login's live progress + its loginKey)
 //!
 //! Auth: `X-Helper-Admin-Token`, issued at login, hash-only in
 //! `helper_admin_tokens`, 30-day expiry, revocable, and bound to the
@@ -570,7 +571,30 @@ async fn apple_login_status(
         return resp;
     }
     let Some(login_key) = q.login_key.filter(|s| !s.trim().is_empty()) else {
-        return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 loginKey");
+        // 无 loginKey：返回最近一次登录的实时进度。begin 先等 2 秒才
+        // 返回 loginKey，这期间调用方靠无参轮询看实时进度并拿到 key。
+        return match apple_login::latest_login(&state).await {
+            Some((key, progress, prompt)) => Json(json!({
+                "loginKey": key,
+                "done": false,
+                "needs2fa": prompt.is_some(),
+                "prompt": prompt.as_ref().map(prompt_json).unwrap_or(Value::Null),
+                "error": Value::Null,
+                "message": progress.message,
+                "loginProgress": progress_json(&progress),
+            }))
+            .into_response(),
+            None => Json(json!({
+                "loginKey": Value::Null,
+                "done": false,
+                "needs2fa": false,
+                "prompt": Value::Null,
+                "error": Value::Null,
+                "message": "无进行中的登录",
+                "loginProgress": Value::Null,
+            }))
+            .into_response(),
+        };
     };
     let _snapshot = apple_login::login_progress(&state, &login_key).await;
     match apple_login::poll_login(&state, login_key).await {

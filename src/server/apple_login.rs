@@ -36,6 +36,7 @@ pub async fn begin_login(
         Arc::new(tokio::sync::Mutex::new(None));
 
     let pending = Arc::new(PendingLogin {
+        started_at: std::time::Instant::now(),
         action_sender: action_tx,
         prompt: std::sync::Mutex::new(None),
         progress: std::sync::Mutex::new(LoginProgress {
@@ -438,4 +439,23 @@ pub async fn login_progress(state: &AppState, session_key: &str) -> Option<Login
     logins
         .get(session_key)
         .map(|p| p.progress.lock().unwrap().clone())
+}
+
+/// 最近一次登录的实时快照（key + 进度 + 待答 2FA 提示）：begin 还没
+/// 返回 loginKey 时（它先等 2 秒看是否直接出结果），调用方靠这个
+/// 拿实时进度。不等待、不推进、不收尾登录。无进行中登录返回 None。
+pub async fn latest_login(
+    state: &AppState,
+) -> Option<(String, LoginProgress, Option<TwoFactorPrompt>)> {
+    let logins = state.pending_logins.lock().await;
+    logins
+        .iter()
+        .max_by_key(|(_, p)| p.started_at)
+        .map(|(key, p)| {
+            (
+                key.clone(),
+                p.progress.lock().unwrap().clone(),
+                p.prompt.lock().unwrap().clone(),
+            )
+        })
 }
