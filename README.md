@@ -1,18 +1,97 @@
-# JAS（SideBridge 服务器端）
+# SignBridge（原 jas-fork，仓库待改名）
 
-服务器端签名服务。SideBridge 是一套三件套，本仓库是服务器端：
+## 中文
+
+SignBridge 是三件套的服务器端，基于上游 JAS，自建在自己 VPS 上。
+Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID。
 
 | 组件 | 仓库 | 作用 |
 | --- | --- | --- |
-| 手机端 SideBridge | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge)（develop 分支） | iOS/iPadOS App，JAS 模式下刷新/安装走本服务器签名 |
-| 服务器端 JAS 签名 | 本仓库（waylon1662/jas-fork，master 分支） | 自建在自己 VPS 上，Apple ID 登录态与签名私钥只在服务器；首次接入网页向导在 `/onboard` |
-| 电脑小助手 | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 第一次接入时数据线连电脑，生成 RPPairing 配对文件并 HTTPS 上传本服务器 |
+| 手机端 SideBridge | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge)（develop 分支） | 刷新/安装走本服务器签名 |
+| 服务器端 SignBridge | 本仓库（master 分支，待改名 SignBridge） | 签名、向导、配对与设备令牌 |
+| 电脑小助手 | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 首次接入连线生成双配对并上传本服务器 |
 
-首次接入顺序：先在 VPS 部署本仓库生成网页 → 网页引导服务器加入 Tailscale →
-电脑跑小助手配对上传 → 网页向导登录 Apple ID、识别设备、注册 team、签名、安装。
-服务器必须每人自建，不要共用别人的服务器。
+首次接入：部署本仓库 → 打开网页向导看配对码 → 电脑跑小助手上传 →
+网页登录 Apple ID、注册 team、签名 → 安装。每人自建服务器，不要共用。
 
-下方为上游 JAS 原 README。
+### 我们的改动
+
+- REST 接口：`GET /status`（登录态/team）、`POST /refresh-profiles`（注册 App ID、
+  App Groups、下载 profile）、`POST /sign`（multipart 上传 IPA 异步签名，
+  轮询状态、下载已签包，任务保留 24 小时）；错误统一 `{error:{code,message}}`。
+- 首次接入向导 `/onboard` 中文六步：配对上传 → 登录 Apple ID → 注册 team →
+  设备令牌 → 签名确认 → 安装链接。配对码大字显示、状态轮询
+  （配对中 → 完成请上传 → 上传完成 → 下一步），一次性、只存哈希。
+- 配对识别与存储：上传即按 UDID 锁定设备（同会话换 UDID 拒绝）；
+  lockdown 与 RPPairing 双类型分开存、AES-GCM 加密落盘、格式校验；
+  独立注册 team 接口、证书数量与吊销风险确认（签名前必须勾选）。
+- itms-services 安装：manifest + 已签 IPA 链接，向导页生成，可点可复制（二维码未做）。
+- 直连服务端配套：`POST /device/pairing` 双配对上传；设备令牌绑 UDID、可轮换、
+  只存哈希，公网 HTTPS 强制令牌、Tailscale 管理通道可选；
+  `POST /device/resign-sb` 存包重签 SideBridge 自己（含到期提示）。
+- 安全与隔离：日志标识脱敏只留后四位；容器限内存/CPU/进程数、只读根文件系统、
+  只写自己数据目录，不碰同机其他服务；不在 VPS 编译，Actions 构建镜像部署。
+
+### 未实测
+
+- 真实注册 team/签名/装机未实测，等机主在场试运行。
+- 公网令牌鉴权与直连全链未联调实测；识别正例（正确设备+正确配对）待试运行验证。
+- 向导登录保护靠会话令牌与反代鉴权，链接即凭证，不要泄露。
+
+下方为上游 JAS 原 README，保留不改。
+
+## English
+
+SignBridge is the server part of a three-part set, based on upstream JAS and
+self-hosted on your own VPS. Apple ID login state and the signing private key
+stay on the server; the phone never logs in with an Apple ID.
+
+| Part | Repository | Role |
+| --- | --- | --- |
+| SideBridge client | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge) (`develop` branch) | Refresh/install via this server's signing |
+| SignBridge server | This repo (`master` branch, rename to SignBridge pending) | Signing, wizard, pairings and device tokens |
+| Desktop helper | [`tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) in the sidebridge repo | First setup over cable: generates both pairing files and uploads them here |
+
+First setup: deploy this repo → open the web wizard for the pairing code →
+run the desktop helper to upload → log in with Apple ID, register the team and sign
+in the wizard → install. Everyone self-hosts; do not share someone else's server.
+
+### Our changes
+
+- REST API: `GET /status` (login state/team), `POST /refresh-profiles` (registers
+  App IDs and App Groups, downloads profiles), `POST /sign` (multipart IPA upload,
+  async signing, status polling and signed-package download, jobs kept 24 hours);
+  errors unified as `{error:{code,message}}`.
+- First-setup wizard at `/onboard`, six steps in Chinese: pairing upload → Apple ID
+  login → team registration → device token → signing confirmation → install link.
+  The pairing code is shown large with live status polling
+  (pairing → ready to upload → uploaded → next step); single-use, hash-only storage.
+- Pairing identification and storage: the device is locked by UDID on upload
+  (switching UDID in one session is rejected); lockdown and RPPairing pairings are
+  stored separately, AES-GCM encrypted at rest and format-validated; standalone
+  team-registration endpoint; certificate count shown with a revocation-risk
+  confirmation required before signing.
+- itms-services install: manifest + signed IPA link generated in the wizard,
+  clickable/copyable (QR code not done yet).
+- Direct-mode server support: `POST /device/pairing` for dual pairing uploads;
+  device tokens bound to UDID, rotatable, hash-only storage — required on public
+  HTTPS, optional on the Tailscale management channel;
+  `POST /device/resign-sb` re-signs the stored SideBridge package itself,
+  with expiry hints.
+- Security and isolation: identifiers in logs masked to the last four characters;
+  container memory/CPU/process limits, read-only root filesystem, writes only to
+  its own data directory, no interference with other services on the same host;
+  built by GitHub Actions, never compiled on the VPS.
+
+### Not yet tested on a real device
+
+- Real team registration/signing/install not yet tested; waiting for an attended trial.
+- Public token auth and the full direct-transport chain not yet integration-tested;
+  the positive pairing-identification case awaits the trial.
+- Wizard access relies on the session token and reverse-proxy auth;
+  the link itself is a credential — do not leak it.
+
+The original upstream JAS README follows below, unchanged.
 
 ---
 
