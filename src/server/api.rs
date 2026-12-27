@@ -631,9 +631,10 @@ async fn sign(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
-        return resp;
-    }
+    let udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     cleanup_expired_jobs();
 
     // Fail fast when there is no account to sign with.
@@ -778,7 +779,7 @@ async fn sign(
                 created_at: chrono::Utc::now().timestamp(),
                 dir: dir.clone(),
                 kind: "upload",
-                udid: None,
+                udid,
                 confirm_cert_risk,
             },
         );
@@ -1047,10 +1048,11 @@ async fn sign_status(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
-        return resp;
-    }
-    match get_job(&job_id) {
+    let udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match get_job(&job_id).filter(|job| job.udid.is_some() && job.udid == udid) {
         Some(job) => Json(json!({
             "jobId": job_id,
             "status": job.status,
@@ -1072,10 +1074,11 @@ async fn sign_download(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
-        return resp;
-    }
-    let Some(job) = get_job(&job_id) else {
+    let udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let Some(job) = get_job(&job_id).filter(|job| job.udid.is_some() && job.udid == udid) else {
         return api_error(
             StatusCode::NOT_FOUND,
             "job_not_found",

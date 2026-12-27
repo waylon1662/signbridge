@@ -2,7 +2,7 @@
 //!
 //! 目的：换 VPS 时一键迁移，登录态 + 配对文件 + 设备映射一起走。
 //! 设计：
-//! - 导出包 = 加密容器，用户设导出密码，密码派生密钥（argon2），
+//! - 导出包 = 加密容器，用户设导出密码，密码派生密钥（迭代 SHA256，210000 轮），
 //!   内容用 AEAD 加密（接入时用服务端已有 crypto，不自研算法）。
 //! - 包内：账号登录态（已加密的 spd 原样）、证书、设备表、配对文件（加密原样）、
 //!   UDID/TS 映射、管理员密码哈希、令牌表不导出（迁移后重新登录发新令牌）。
@@ -48,8 +48,8 @@ pub fn validate_export_password(pw: &str) -> Result<(), String> {
 }
 
 // ---- 路由：POST /admin/backup/export ----
-// 只认管理员：门禁 gate 不给 helper 令牌放行此路径，处理函数再验
-// portal_logged_in（管理员密码/反代登录/管理通道），helper 令牌单独
+// 只认管理员：处理函数验 require_admin_login（管理员密码/反代登录，
+// 本机/TS 管理通道也不放行），helper 令牌单独
 // 拿来会被拒。导出包用导出密码派生密钥 AES-GCM 加密（复用 crypto），
 // 包内是数据目录文件原样（登录态/配对本已加密落盘）。
 
@@ -113,7 +113,7 @@ async fn export_backup(
     headers: HeaderMap,
     Json(req): Json<ExportRequest>,
 ) -> Response {
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    if let Err(resp) = auth::require_admin_login(&headers) {
         return resp;
     }
     if let Err(msg) = validate_export_password(&req.password) {

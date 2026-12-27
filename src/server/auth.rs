@@ -5,10 +5,7 @@
 //!     `X-Device-Token` is REQUIRED. The proxy bypasses the portal login
 //!     (Authelia) for API paths only; the device token is the credential.
 //!   - Management channel (Tailscale Serve 8443 / localhost): token is
-//!     optional so already-deployed clients keep working during trial.
-//!     A token that IS presented must be valid, on every channel.
-//!   - `JAS_REQUIRE_DEVICE_TOKEN=1` forces the token on every channel
-//!     once all clients send it.
+//!     required too; all clients send it (unified request builder).
 //!
 //! Tokens are issued by the onboarding wizard (bound to a UDID), shown
 //! once, and stored only as sha256 hashes. Re-issuing rotates the token
@@ -188,11 +185,41 @@ pub fn portal_busy_response() -> Response {
     )
 }
 
-pub fn token_required(headers: &HeaderMap) -> bool {
-    matches!(
-        std::env::var("JAS_REQUIRE_DEVICE_TOKEN").ok().as_deref(),
-        Some("1") | Some("true") | Some("yes")
-    ) || is_public_request(headers)
+pub fn token_required(_headers: &HeaderMap) -> bool {
+    // Clients all send X-Device-Token (unified request builder +
+    // download); required on every channel, management included.
+    true
+}
+
+/// Strict admin check with NO management-channel bypass: built-in
+/// admin login (cookie/Basic/header) or reverse-proxy identity.
+/// For sensitive routes (backup export) reachable via localhost/TS.
+pub fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
+    let proxy_identity = [
+        "remote-user",
+        "remote-email",
+        "remote-name",
+        "x-forwarded-user",
+        "x-auth-request-user",
+        "x-auth-request-email",
+    ]
+    .iter()
+    .any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if crate::server::admin::admin_logged_in(headers) || proxy_identity {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "admin_login_required",
+            "请先用管理员密码登录再继续",
+        ))
+    }
 }
 
 /// Issue (or rotate) the device token for a UDID. Plaintext is returned
@@ -271,7 +298,7 @@ pub async fn require_device_auth(
         None if token_required(headers) => Err(api_error(
             StatusCode::UNAUTHORIZED,
             "device_token_required",
-            "公网访问需要设备令牌（X-Device-Token），请先在向导页生成并填进 SideBridge",
+            "需要设备令牌（X-Device-Token），请先在向导页生成并填进 SideBridge",
         )),
         None => Ok(None),
     }
