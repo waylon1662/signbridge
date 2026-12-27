@@ -31,6 +31,21 @@ impl Crypto {
         out
     }
 
+    /// Derive a scoped bearer token from the server secret, e.g. the
+    /// download-only install-link token for one onboard session. The
+    /// plaintext is recomputed on demand; only its hash is stored, and
+    /// it grants nothing beyond the scope named by `label`.
+    pub fn derive_token(&self, label: &str, id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.key);
+        h.update([0u8]);
+        h.update(label.as_bytes());
+        h.update([0u8]);
+        h.update(id.as_bytes());
+        hex::encode(h.finalize())
+    }
+
     pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
         if data.len() < 12 {
             return Err(aes_gcm::Error);

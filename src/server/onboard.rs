@@ -17,9 +17,16 @@
 //! Pairing-code status the wizard polls: waiting （配对中） ->
 //! ready_to_upload （配对码已核对，完成请上传） -> uploaded （上传完成） ->
 //! next steps. Pairing files are AES-GCM encrypted at rest, stored per
-//! UDID and per type. Self-hosted per user — keep the wizard page behind
-//! your reverse-proxy login (e.g. Authelia); helper/API paths rely on
-//! the session token, one-time code, or device token instead.
+//! UDID and per type. Self-hosted per user — keep the wizard page and
+//! its session/state endpoints behind your reverse-proxy login (e.g.
+//! Authelia). The paths that bypass that login (code verification,
+//! pairing upload, helper state/download, install link) rely on their
+//! own scoped credentials instead: the one-time code, the helper token
+//! (sign state + package download only, issued at code verification),
+//! and a download-only install token that is not the session token.
+//! The proxy must strip client-supplied Remote-* / X-Forwarded-User /
+//! X-Auth-Request-* headers on every bypass path, so only its login
+//! layer can assert a portal identity.
 
 use std::path::PathBuf;
 
@@ -49,6 +56,8 @@ pub fn router(state: AppState) -> Router {
         .route("/onboard", get(wizard_page))
         .route("/onboard/api/sessions", post(create_session))
         .route("/onboard/api/code-verify", post(code_verify))
+        .route("/onboard/api/helper/state", get(helper_state))
+        .route("/onboard/api/helper/download", get(helper_download))
         .route("/onboard/api/pairing", post(upload_pairing_raw))
         .route("/device/pairing", post(upload_pairing_json))
         .route("/onboard/api/state", get(session_state))
@@ -200,8 +209,12 @@ fn normalize_udid(raw: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    // Public helper access creates sessions without portal login, so
-    // throttle creation per source IP.
+    // Sessions are created from the wizard page, which sits behind the
+    // portal login; the helper never creates one (it only enters the
+    // code the wizard shows). Management channel passes as before.
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
     let ip = auth::client_ip(&headers);
     if !auth::rate_limit_ok(&format!("session:{ip}"), 30, 3600) {
         return api_error(
@@ -238,15 +251,21 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
 
     let id = uuid::Uuid::new_v4().to_string();
     let token = uuid::Uuid::new_v4().to_string();
+    // Download-only install-link token, derived from the server secret
+    // and stored hashed; the wizard gets the plaintext back through
+    // the portal-logged-in state endpoint once signing finishes. A
+    // leaked install link can fetch the package, nothing else.
+    let download_token = state.crypto.derive_token("onboard-install", &id);
     let created = auth::now();
     let result = sqlx::query(
         "INSERT INTO onboard_sessions \
-         (id, token_hash, code_hash, step, created_at, expires_at) \
-         VALUES (?, ?, ?, 'created', ?, ?)",
+         (id, token_hash, code_hash, download_token_hash, step, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, 'created', ?, ?)",
     )
     .bind(&id)
     .bind(auth::hash_hex(&token))
     .bind(auth::hash_hex(&code))
+    .bind(auth::hash_hex(&download_token))
     .bind(created)
     .bind(created + SESSION_TTL_SECS)
     .execute(&state.db)
@@ -276,6 +295,11 @@ struct CodeVerifyRequest {
 /// Helper entered the code shown in the wizard: mark it verified so the
 /// wizard flips from 配对中 to 完成请上传. Does not hand out the session
 /// token; upload still needs the code (and token/device token if held).
+/// It does hand out a scoped helper token: the helper may only poll
+/// this session's sign state and download the signed package (for USB
+/// install + writing the pairing files into Documents). It cannot
+/// register the team, issue device tokens, or trigger signing — those
+/// stay in the portal-logged-in wizard. Re-verifying rotates it.
 async fn code_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -316,15 +340,124 @@ async fn code_verify(
             "配对码已超时（15 分钟），请在向导页重新生成",
         );
     }
+    let helper_token = {
+        use rand::RngCore;
+        let mut raw = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut raw);
+        hex::encode(raw)
+    };
+    let helper_expires_at = auth::now() + SESSION_TTL_SECS;
     let _ = sqlx::query(
-        "UPDATE onboard_sessions SET code_verified_at = COALESCE(code_verified_at, ?) \
+        "UPDATE onboard_sessions SET code_verified_at = COALESCE(code_verified_at, ?), \
+         helper_token_hash = ?, helper_token_expires_at = ? \
          WHERE id = ?",
     )
     .bind(auth::now())
+    .bind(auth::hash_hex(&helper_token))
+    .bind(helper_expires_at)
     .bind(&session.id)
     .execute(&state.db)
     .await;
-    Json(json!({ "ok": true, "pairingStatus": "ready_to_upload" })).into_response()
+    Json(json!({
+        "ok": true,
+        "pairingStatus": "ready_to_upload",
+        "helperToken": helper_token,
+        "helperTokenExpiresInSecs": SESSION_TTL_SECS,
+        "helperStatePath": "/onboard/api/helper/state",
+        "helperDownloadPath": "/onboard/api/helper/download",
+    }))
+    .into_response()
+}
+
+/// Resolve the session a helper token belongs to. The token is scoped
+/// to one session and expires with it (or sooner); it is not a wizard
+/// session token and is rejected everywhere else.
+async fn require_helper_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Session, Response> {
+    let Some(token) = headers
+        .get("x-helper-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "helper_token_missing",
+            "缺少小助手凭证（X-Helper-Token），请重新运行小助手输配对码",
+        ));
+    };
+    let row = sqlx::query(&format!(
+        "SELECT {SESSION_COLS} FROM onboard_sessions \
+         WHERE helper_token_hash = ? AND helper_token_expires_at > ? \
+         AND expires_at > ?"
+    ))
+    .bind(auth::hash_hex(&token))
+    .bind(auth::now())
+    .bind(auth::now())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    row.map(|r| row_to_session(&r)).ok_or_else(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "helper_token_invalid",
+            "小助手凭证不对或已过期，请重新运行小助手输配对码",
+        )
+    })
+}
+
+/// Helper polls whether the wizard has finished signing.
+async fn helper_state(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let session = match require_helper_session(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    Json(json!({
+        "step": session.step,
+        "pairingStatus": pairing_status(&session),
+        "signed": session.step == "signed",
+        "bundleId": session.bundle_id,
+        "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
+        "error": session.error,
+    }))
+    .into_response()
+}
+
+/// Helper downloads the signed SideBridge package for USB install.
+async fn helper_download(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let session = match require_helper_session(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.step != "signed" {
+        return api_error(
+            StatusCode::CONFLICT,
+            "job_not_ready",
+            "SideBridge 还没签好，先回网页向导完成签名",
+        );
+    }
+    let path = session_dir(&state, &session.id).join("signed.ipa");
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"SideBridge.ipa\"".to_string(),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("读取已签安装包失败：{e}"),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +851,11 @@ async fn session_state(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    // Wizard state sits behind the portal login like the other wizard
+    // steps; the helper polls its own scoped state endpoint instead.
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -747,6 +885,14 @@ async fn session_state(
         Some(udid) => auth::device_token_issued(&state, udid).await,
         None => false,
     };
+    // The install link carries a download-only token, never the
+    // session token; it is handed out here (portal-logged-in) only
+    // once signing has finished.
+    let install_token = if session.step == "signed" {
+        Some(state.crypto.derive_token("onboard-install", &session.id))
+    } else {
+        None
+    };
     Json(json!({
         "step": session.step,
         "pairingStatus": pairing_status(&session),
@@ -758,6 +904,7 @@ async fn session_state(
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
         "deviceTokenIssued": token_issued,
         "bundleId": session.bundle_id,
+        "installToken": install_token,
         "error": session.error,
     }))
     .into_response()
@@ -898,11 +1045,18 @@ async fn cert_status(
         Ok(t) => t,
         Err(resp) => return resp,
     };
+    // Free (personal) teams hold at most 2 active development
+    // certificates; paid teams get no number here.
+    let cert_limit = match team.r#type.as_deref() {
+        Some(t) if t.to_lowercase().contains("free") => Some(api::FREE_TEAM_CERT_LIMIT),
+        _ => None,
+    };
     match dev_session.list_ios_certs(&team).await {
         Ok(certs) => Json(json!({
             "loggedIn": true,
             "certCount": certs.len(),
-            "warning": "免费账号证书数量有限；签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。",
+            "certLimit": cert_limit,
+            "warning": "免费账号最多 2 张证书；签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。",
         }))
         .into_response(),
         Err(e) => api_error(
@@ -975,7 +1129,9 @@ async fn run_sign_sb(state: AppState, session: Session, ipa_path: PathBuf, confi
         set_step(&state, &session.id, "team_registered", Some(&format!("创建目录失败：{e}"))).await;
         return;
     }
-    match api::sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk).await {
+    // First SideBridge sign never reuses a cached package either:
+    // it must be signed with the current certificate set.
+    match api::sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk, false).await {
         Ok(bundle_id) => {
             let _ = sqlx::query(
                 "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ? WHERE id = ?",
@@ -1035,8 +1191,21 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Install-link lookup by download-only token. The wizard session
+/// token is deliberately not accepted here, and this token is not
+/// accepted by any wizard endpoint.
 async fn signed_session(state: &AppState, token: &str) -> Result<Session, Response> {
-    let session = load_session(state, token).await.ok_or_else(|| {
+    let row = sqlx::query(&format!(
+        "SELECT {SESSION_COLS} FROM onboard_sessions \
+         WHERE download_token_hash = ? AND expires_at > ?"
+    ))
+    .bind(auth::hash_hex(token))
+    .bind(auth::now())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let session = row.map(|r| row_to_session(&r)).ok_or_else(|| {
         api_error(StatusCode::NOT_FOUND, "job_not_found", "安装链接不存在或已过期")
     })?;
     if session.step != "signed" {

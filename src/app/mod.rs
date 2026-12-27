@@ -1380,6 +1380,11 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
         }
     }
 
+    if revoked > 0 {
+        // Cached profiles name the revoked certificates and cached
+        // packages were signed with them; both are dead now.
+        crate::server::api::clear_portal_caches(&state);
+    }
     tracing::info!(
         "已吊销 {} 的 {revoked}/{total} 张 iOS 开发证书",
         row.apple_id

@@ -88,13 +88,17 @@ pub fn is_public_request(headers: &HeaderMap) -> bool {
 }
 
 /// Portal-login check for wizard steps that act on the stored Apple
-/// account. On the public reverse proxy the login layer (e.g. Authelia
-/// via Caddy forward_auth) injects the identity as Remote-* headers;
-/// requests that bypassed that layer carry none and are rejected. The
+/// account, plus wizard session creation and state. On the public
+/// reverse proxy the login layer (e.g. Authelia via Caddy
+/// forward_auth) injects the identity as Remote-* headers; requests
+/// that bypassed that layer carry none and are rejected. The
 /// management channel (localhost / Tailscale Serve) is already
 /// authenticated by the channel itself, matching `token_required`.
-/// The proxy must strip client-supplied Remote-* headers on any path
-/// that bypasses its login layer, so only it can set them.
+/// The proxy must strip client-supplied Remote-*, X-Forwarded-User
+/// and X-Auth-Request-* headers on any path that bypasses its login
+/// layer (code verification, pairing upload, helper state/download,
+/// install link, client API), so only it can set them; a forged
+/// Remote-User from outside must never reach this check.
 pub fn portal_logged_in(headers: &HeaderMap) -> bool {
     if !is_public_request(headers) {
         return true;

@@ -312,17 +312,21 @@ struct RefreshItem {
 }
 
 // ---------------------------------------------------------------------------
-// Profile cache: a downloaded profile is reused while it is still valid
-// (expiry parsed from the profile itself, one hour of margin), keyed by
-// account + bundle id + app groups + entitlement keys. It is dropped
-// when a device registers on the team (cached profiles do not cover the
-// new device) and on restart. Signing-result cache invalidation is
-// documented at sign_ipa.
+// Profile cache: short-lived de-duplication only. A refresh must fetch
+// a fresh profile from Apple so the expiry moves forward; reusing a
+// still-valid profile for days would silently stop renewing. Entries
+// therefore live a few minutes at most, keyed by account + bundle id +
+// app groups + entitlement keys. The cache is also dropped when a
+// device registers on the team (cached profiles do not cover the new
+// device), after any certificate revocation, and on restart.
+// Signing-result cache invalidation is documented at sign_ipa.
 // ---------------------------------------------------------------------------
+
+const PROFILE_CACHE_TTL_SECS: i64 = 180;
 
 struct CachedProfile {
     profile_b64: String,
-    expires_at: i64,
+    valid_until: i64,
 }
 
 fn profile_cache() -> &'static Mutex<HashMap<String, CachedProfile>> {
@@ -343,7 +347,7 @@ fn profile_cache_key(apple_id: &str, item: &RefreshItem) -> String {
 fn cached_profile(key: &str) -> Option<String> {
     let mut cache = profile_cache().lock().unwrap_or_else(|p| p.into_inner());
     match cache.get(key) {
-        Some(entry) if entry.expires_at > auth::now() + 3600 => Some(entry.profile_b64.clone()),
+        Some(entry) if entry.valid_until > auth::now() => Some(entry.profile_b64.clone()),
         Some(_) => {
             cache.remove(key);
             None
@@ -364,8 +368,16 @@ fn profile_expiry_unix(bytes: &[u8]) -> Option<i64> {
 }
 
 fn store_cached_profile(key: String, profile_b64: String, profile_bytes: &[u8]) {
-    // Unparseable expiry: only trust the cache for an hour.
-    let expires_at = profile_expiry_unix(profile_bytes).unwrap_or_else(|| auth::now() + 3600);
+    // A few minutes at most, and never past the profile's own expiry
+    // (one hour of margin). A profile already near expiry is not
+    // cached at all, so the next refresh goes back to Apple.
+    let mut valid_until = auth::now() + PROFILE_CACHE_TTL_SECS;
+    if let Some(expiry) = profile_expiry_unix(profile_bytes) {
+        valid_until = valid_until.min(expiry - 3600);
+    }
+    if valid_until <= auth::now() {
+        return;
+    }
     profile_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -373,19 +385,26 @@ fn store_cached_profile(key: String, profile_b64: String, profile_bytes: &[u8]) 
             key,
             CachedProfile {
                 profile_b64,
-                expires_at,
+                valid_until,
             },
         );
 }
 
+/// Drop cached signed packages. Called after any certificate
+/// revocation: packages signed with a revoked certificate are dead.
+pub(crate) fn clear_sign_cache(state: &AppState) {
+    let _ = std::fs::remove_dir_all(sign_cache_dir(state));
+}
+
 /// Drop cached profiles and signed packages. Called after a device
-/// registers on the team: earlier profiles do not cover it.
+/// registers on the team (earlier profiles do not cover it) and after
+/// any certificate revocation (profiles name the revoked certificate).
 pub(crate) fn clear_portal_caches(state: &AppState) {
     profile_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
-    let _ = std::fs::remove_dir_all(sign_cache_dir(state));
+    clear_sign_cache(state);
 }
 
 fn sign_cache_dir(state: &AppState) -> PathBuf {
@@ -426,7 +445,9 @@ async fn refresh_profiles(
         return not_logged_in();
     };
 
-    // Serve still-valid profiles from cache; only misses touch Apple.
+    // Serve only minutes-old profiles from cache (duplicate-request
+    // de-duplication); anything older is fetched fresh from Apple so
+    // the profile expiry moves forward on every real refresh.
     let mut profiles: Vec<Option<Value>> = req
         .items
         .iter()
@@ -758,8 +779,12 @@ async fn sign(
 
 async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: PathBuf) {
     set_job(&job_id, |j| j.status = "running");
-    let confirm_cert_risk = get_job(&job_id).map(|j| j.confirm_cert_risk).unwrap_or(false);
-    match sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk).await {
+    let job = get_job(&job_id);
+    let confirm_cert_risk = job.as_ref().map(|j| j.confirm_cert_risk).unwrap_or(false);
+    // Self-resign always really signs; only plain uploads may reuse a
+    // cached signed package.
+    let use_cache = job.map(|j| j.kind != "sidebridge").unwrap_or(true);
+    match sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk, use_cache).await {
         Ok(bundle_id) => {
             info!(
                 "API sign job {} done: {bundle_id}",
@@ -782,7 +807,11 @@ async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: P
     }
 }
 
-/// True when a free team is at its certificate limit (3) and this
+/// Free (personal) teams may hold at most 2 active development
+/// certificates; a third signing identity forces a revocation.
+pub(crate) const FREE_TEAM_CERT_LIMIT: usize = 2;
+
+/// True when a free team is at its certificate limit (2) and this
 /// server holds no certificate of its own (machine name "jas") to
 /// reuse, so signing would have to revoke someone else's. Any doubt
 /// (paid team, portal error) returns false: the signing itself still
@@ -805,7 +834,7 @@ async fn cert_full_without_own_cert(state: &AppState) -> bool {
     }
     match session.list_ios_certs(&team).await {
         Ok(certs) => {
-            certs.len() >= 3
+            certs.len() >= FREE_TEAM_CERT_LIMIT
                 && !certs
                     .iter()
                     .any(|c| c.machine_name.as_deref() == Some("jas"))
@@ -837,8 +866,10 @@ async fn ipa_cache_key(apple_id: &str, ipa_path: &PathBuf) -> Option<String> {
 
 /// Copy a still-fresh cached signed package into the job directory.
 /// Cache invalidation: 24-hour TTL (well inside the ~7-day profile
-/// life), dropped when a device registers on the team, keyed by IPA
-/// hash so a changed package never hits.
+/// life), dropped when a device registers on the team and after any
+/// certificate revocation, keyed by IPA hash so a changed package
+/// never hits. SideBridge self-resign never reads this cache (see
+/// sign_ipa): renewing must produce a newly signed package.
 async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<String> {
     let cache_dir = sign_cache_dir(state).join(key);
     let signed_at: i64 = tokio::fs::read_to_string(cache_dir.join("signed_at.txt"))
@@ -864,11 +895,18 @@ async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<St
 /// into the job directory. Returns the signed bundle identifier.
 /// Revoking an old certificate at the team limit only happens when
 /// `confirm_cert_risk` is true; otherwise signing fails instead.
+/// `use_cache` is false for SideBridge self-resign (and the wizard's
+/// first SideBridge sign): renewal must really re-sign, never hand
+/// back a cached package whose certificate may have been revoked.
+/// A confirmed-risk sign may have revoked a certificate, so stale
+/// cached profiles/packages are dropped before the fresh result is
+/// cached.
 pub(crate) async fn sign_ipa(
     state: &AppState,
     ipa_path: &PathBuf,
     dir: &PathBuf,
     confirm_cert_risk: bool,
+    use_cache: bool,
 ) -> Result<String, String> {
     let (row, encrypted_spd) = first_account(state)
         .await
@@ -876,17 +914,21 @@ pub(crate) async fn sign_ipa(
         .ok_or_else(|| "not_logged_in: no Apple ID account stored".to_string())?;
 
     let cache_key = ipa_cache_key(&row.apple_id, ipa_path).await;
-    if let Some(key) = &cache_key {
-        if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
-            return Ok(bundle_id);
+    if use_cache {
+        if let Some(key) = &cache_key {
+            if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+                return Ok(bundle_id);
+            }
         }
     }
 
     // One portal operation at a time (signing included).
     let _portal_guard = auth::portal_lock().lock().await;
-    if let Some(key) = &cache_key {
-        if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
-            return Ok(bundle_id);
+    if use_cache {
+        if let Some(key) = &cache_key {
+            if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+                return Ok(bundle_id);
+            }
         }
     }
 
@@ -946,6 +988,12 @@ pub(crate) async fn sign_ipa(
         .await
         .map_err(|e| format!("write signed IPA: {e}"))?;
 
+    if confirm_cert_risk {
+        // This sign was allowed to revoke at the certificate limit;
+        // whether it did is not reported back, so assume it may have
+        // and drop everything cached under the old certificate set.
+        clear_portal_caches(state);
+    }
     if let Some(key) = &cache_key {
         let cache_dir = sign_cache_dir(state).join(key);
         if tokio::fs::create_dir_all(&cache_dir).await.is_ok() {

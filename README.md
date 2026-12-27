@@ -31,10 +31,15 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   `POST /device/resign-sb` 存包重签 SideBridge 自己（含到期提示）。
 - 安全与隔离：日志标识脱敏只留后四位；容器限内存/CPU/进程数、只读根文件系统、
   只写自己数据目录，不碰同机其他服务；不在 VPS 编译，Actions 构建镜像部署。
-- 向导的注册 team、发设备令牌、查证书、签名四步需先过反代门户登录
-  （管理通道除外）；签名默认不吊销证书，请求带 `confirmCertRisk=true` 才允许，
-  p12 导出已禁用。门户操作串行执行，profile 与签名结果有缓存
-  （失效条件见代码注释）。
+- 向导建会话、查状态、注册 team、发设备令牌、查证书、签名都需先过反代门户
+  登录（管理通道除外）；签名默认不吊销证书，请求带 `confirmCertRisk=true`
+  才允许，p12 导出已禁用。门户操作串行执行。profile 缓存只防重复请求
+  （3 分钟），刷新必须向 Apple 取新 profile 续期；签名结果按包哈希缓存，
+  自续签不走缓存，吊销证书后清缓存。免费 team 最多 2 张证书。
+- 小助手凭证：输配对码核对后服务端发一个只查签名状态、下载已签包的
+  凭证（`X-Helper-Token`，只存哈希、随会话过期），不能注册、发令牌或触发
+  签名；安装链接用只能下载的 token，不是向导会话令牌。反代免登录路径
+  必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、`X-Auth-Request-*` 头。
 - 部署：默认只绑 `127.0.0.1:3000`；`compose.yaml` 拉 GHCR 镜像，
   在 `.env` 里把 `JAS_IMAGE_TAG` 设为要部署的 commit sha 标签，
   并强制设备令牌。`idevice` 精确锁定 `=0.1.68`。
@@ -89,12 +94,22 @@ in the wizard → install. Everyone self-hosts; do not share someone else's serv
   container memory/CPU/process limits, read-only root filesystem, writes only to
   its own data directory, no interference with other services on the same host;
   built by GitHub Actions, never compiled on the VPS.
-- Wizard team registration, device-token issue, certificate status and signing
-  require the reverse-proxy portal login first (management channel excepted);
-  signing never revokes a certificate unless the request carries
-  `confirmCertRisk=true`, and p12 export is disabled. Portal operations run
-  serially; profiles and signing results are cached (see code comments for
-  invalidation).
+- Wizard session creation, state, team registration, device-token issue,
+  certificate status and signing require the reverse-proxy portal login first
+  (management channel excepted); signing never revokes a certificate unless
+  the request carries `confirmCertRisk=true`, and p12 export is disabled.
+  Portal operations run serially. The profile cache only de-duplicates
+  requests (3 minutes) — a refresh must fetch a fresh profile from Apple to
+  renew; signing results are cached by package hash, self-resign bypasses
+  that cache, and any certificate revocation clears the caches. Free teams
+  hold at most 2 certificates.
+- Helper credential: after pairing-code verification the server issues a
+  token (`X-Helper-Token`, hash-only, expires with the session) that may
+  only poll sign state and download the signed package — it cannot register,
+  issue device tokens, or trigger signing. The install link carries a
+  download-only token, not the wizard session token. Reverse-proxy paths
+  that bypass the login layer must strip client-supplied `Remote-*`,
+  `X-Forwarded-User` and `X-Auth-Request-*` headers.
 - Deployment: binds `127.0.0.1:3000` by default; `compose.yaml` pulls the GHCR
   image — set `JAS_IMAGE_TAG` in `.env` to the commit-sha tag to deploy —
   and requires device tokens. `idevice` is pinned to `=0.1.68`.
