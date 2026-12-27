@@ -9,9 +9,9 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
 | --- | --- | --- |
 | 手机端 SideBridge | [waylon1662/sidebridge](https://github.com/waylon1662/sidebridge)（develop 分支） | 刷新/安装走本服务器签名 |
 | 服务器端 SignBridge | 本仓库（master 分支） | 签名、向导、配对与设备令牌 |
-| 电脑小助手 | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 首次接入连线生成双配对并上传本服务器 |
+| BridgeHelper-桥助手（电脑端） | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 首次接入连线生成双配对并上传本服务器 |
 
-首次接入：部署本仓库 → 打开网页向导看配对码 → 电脑跑小助手上传 →
+首次接入：部署本仓库 → 打开网页向导看配对码 → 电脑跑BridgeHelper-桥助手上传 →
 网页登录 Apple ID、注册 team、签名 → 安装。每人自建服务器，不要共用。
 
 ### 我们的改动
@@ -36,7 +36,7 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   才允许，p12 导出已禁用。门户操作串行执行。profile 缓存只防重复请求
   （3 分钟），刷新必须向 Apple 取新 profile 续期；签名结果按包哈希缓存，
   自续签不走缓存，吊销证书后清缓存。免费 team 最多 2 张证书。
-- 小助手凭证：输配对码核对后服务端发一个只查签名状态、下载已签包的
+- BridgeHelper-桥助手凭证：输配对码核对后服务端发一个只查签名状态、下载已签包的
   凭证（`X-Helper-Token`，只存哈希、随会话过期），不能注册、发令牌或触发
   签名；安装链接用只能下载的 token，不是向导会话令牌。反代免登录路径
   必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、`X-Auth-Request-*` 头。
