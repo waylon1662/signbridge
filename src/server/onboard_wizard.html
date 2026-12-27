@@ -100,19 +100,43 @@
 const params = new URLSearchParams(location.search);
 let token = params.get('token') || '';
 let code = params.get('code') || '';
-// Credentials live in memory + headers only; scrub them from the
-// URL so they don't leak via history, screenshots or Referer.
-if (token || code) history.replaceState(null, '', '/onboard');
+// Survive a page refresh: sessionStorage is per-tab and dies with
+// it, unlike the URL. URL params win and are then scrubbed so
+// they don't leak via history, screenshots or Referer.
+try {
+  if (!token) token = sessionStorage.getItem('sb-onboard-token') || '';
+  if (!code) code = sessionStorage.getItem('sb-onboard-code') || '';
+  if (token) sessionStorage.setItem('sb-onboard-token', token);
+  if (code) sessionStorage.setItem('sb-onboard-code', code);
+} catch (e) {}
+if (params.get('token') || params.get('code')) history.replaceState(null, '', '/onboard');
+function storeSession() {
+  try {
+    sessionStorage.setItem('sb-onboard-token', token);
+    sessionStorage.setItem('sb-onboard-code', code);
+  } catch (e) {}
+}
+function clearStoredSession() {
+  try {
+    sessionStorage.removeItem('sb-onboard-token');
+    sessionStorage.removeItem('sb-onboard-code');
+  } catch (e) {}
+}
 let state = null;
 let certLoading = false;
 let prevLoggedIn = false;
 let prevStep = '';
+let recreating = false;
 
 function headers() { return { 'X-Onboard-Token': token }; }
 async function api(path, opts) {
   const res = await fetch(path, Object.assign({ headers: headers() }, opts || {}));
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data.error && data.error.message) || ('请求失败 ' + res.status));
+  if (!res.ok) {
+    const err = new Error((data.error && data.error.message) || ('请求失败 ' + res.status));
+    err.code = (data.error && data.error.code) || '';
+    throw err;
+  }
   return data;
 }
 function setText(id, text, cls) {
@@ -126,6 +150,7 @@ async function newSession() {
   const s = await api('/onboard/api/sessions', { method: 'POST', headers: {} });
   token = s.token; code = s.code;
   history.replaceState(null, '', '/onboard');
+  storeSession();
   document.getElementById('code').textContent = code;
   refresh();
 }
@@ -135,6 +160,14 @@ async function refresh() {
   try {
     state = await api('/onboard/api/state');
   } catch (e) {
+    if (e.code === 'onboard_session_expired' && !recreating) {
+      recreating = true;
+      clearStoredSession();
+      token = ''; code = '';
+      try { await newSession(); } catch (e2) { setText('global-error', e2.message, 'err'); }
+      recreating = false;
+      return;
+    }
     setText('global-error', e.message, 'err');
     return;
   }
@@ -160,6 +193,8 @@ async function refresh() {
   if (state.appleIdLoggedIn) {
     setText('account-status', '已登录：' + state.appleId + ' ✓', 'ok');
     mark('card-account', 'done');
+  } else if (state.sessionMissing) {
+    setText('account-status', '账号 ' + (state.appleId || '') + ' 还在，但登录态已失效，请重新登录。', 'err');
   } else {
     setText('account-status', '服务器还没登录 Apple ID，点上面按钮去登录。');
   }
@@ -193,8 +228,13 @@ async function refresh() {
     const manifest = location.origin + '/onboard/install/' + state.installToken + '/manifest.plist';
     const itms = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(manifest);
     document.getElementById('install-status').textContent = '在手机上点下面按钮安装 SideBridge：';
-    document.getElementById('install-link').innerHTML =
-      '<a class="btn" href="' + itms + '">安装 SideBridge</a>';
+    const linkBox = document.getElementById('install-link');
+    linkBox.textContent = '';
+    const a = document.createElement('a');
+    a.className = 'btn';
+    a.href = itms;
+    a.textContent = '安装 SideBridge';
+    linkBox.appendChild(a);
     mark('card-install', 'active');
   }
   // Login completing or step advancing refreshes cert status.
@@ -272,9 +312,18 @@ document.getElementById('btn-token').addEventListener('click', async () => {
         body: JSON.stringify({ confirmRotate: true }),
       });
     }
-    document.getElementById('token-value').innerHTML =
-      '设备令牌（复制填进 SideBridge）：<br><code>' + r.deviceToken + '</code><br>' +
-      '<span class="muted">' + (r.warning || '') + '</span>';
+    const tokenBox = document.getElementById('token-value');
+    tokenBox.textContent = '';
+    tokenBox.appendChild(document.createTextNode('设备令牌（复制填进 SideBridge）：'));
+    tokenBox.appendChild(document.createElement('br'));
+    const codeEl = document.createElement('code');
+    codeEl.textContent = r.deviceToken;
+    tokenBox.appendChild(codeEl);
+    tokenBox.appendChild(document.createElement('br'));
+    const warnEl = document.createElement('span');
+    warnEl.className = 'muted';
+    warnEl.textContent = r.warning || '';
+    tokenBox.appendChild(warnEl);
     refresh();
   } catch (e) { setText('token-status', e.message, 'err'); }
 });

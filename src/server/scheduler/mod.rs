@@ -135,19 +135,27 @@ async fn check_and_enqueue(state: &AppState) {
             } else {
                 // Mark stale; delete only after 3 consecutive
                 // confirmations across scheduler rounds.
-                let stale_count: i64 = sqlx::query_scalar(
+                let now_ts = chrono::Utc::now().timestamp();
+                let stale_row: Option<(i64, Option<i64>)> = sqlx::query_as(
                     "UPDATE apps SET stale_count = stale_count + 1, \
                      stale_since = COALESCE(stale_since, ?) WHERE id = ? \
-                     RETURNING stale_count",
+                     RETURNING stale_count, stale_since",
                 )
-                .bind(chrono::Utc::now().timestamp())
+                .bind(now_ts)
                 .bind(&app.id)
                 .fetch_optional(&state.db)
                 .await
                 .ok()
-                .flatten()
-                .unwrap_or(1);
-                if stale_count >= 3 {
+                .flatten();
+                let (stale_count, stale_since) =
+                    stale_row.unwrap_or((1, Some(now_ts)));
+                // Count alone is schedule-interval-dependent (three
+                // manual runs in a minute must not delete): also
+                // require the app to have been missing for 24h.
+                let stale_long_enough = stale_since
+                    .map(|since| now_ts - since >= 24 * 3600)
+                    .unwrap_or(false);
+                if stale_count >= 3 && stale_long_enough {
                     info!(
                         "Scheduler: {} missing in {stale_count} consecutive checks, removing",
                         app.bundle_id
@@ -160,8 +168,9 @@ async fn check_and_enqueue(state: &AppState) {
                     }
                 } else {
                     info!(
-                        "Scheduler: {} not found on device (stale {stale_count}/3)",
-                        app.bundle_id
+                        "Scheduler: {} not found on device (stale {stale_count}/3, 24h gate {})",
+                        app.bundle_id,
+                        if stale_long_enough { "met" } else { "pending" }
                     );
                 }
             }
@@ -348,7 +357,17 @@ async fn execute_job(
         {
             warn!("Job {job_id}: attempts update failed: {e}");
         }
-        match run_job(&state, &req).await {
+        // Total per-attempt ceiling: a hung portal/device call
+        // must not hold a worker slot forever.
+        let attempt_result = tokio::time::timeout(
+            Duration::from_secs(60 * 60),
+            run_job(&state, &req),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!("任务超时（60 分钟），已中止"))
+        });
+        match attempt_result {
             Ok(v) => break Ok(v),
             Err(e) if attempt < max_attempts
                 && crate::server::api::is_transient_portal_error(&e.to_string()) =>
@@ -515,6 +534,9 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
 
     let db = state.db.clone();
     let job_id = req.job_id.clone();
+    // Progress callbacks spawn unordered writes; only forward
+    // monotonic progress so a late low value cannot rewind the UI.
+    let last_progress = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
     crate::server::sideload::install_ipa(
         &state.db,
         &state.crypto,
@@ -531,6 +553,14 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         false,
         account_team_id.as_deref(),
         move |progress, stage| {
+            let progress_i = progress as i64;
+            let prev = last_progress.fetch_max(
+                progress_i,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if progress_i < prev {
+                return;
+            }
             let db = db.clone();
             let job_id = job_id.clone();
             tokio::spawn(async move {

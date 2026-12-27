@@ -336,7 +336,7 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
     // POST /helper/api/onboard/sessions (helper admin token); both go
     // through create_onboard_session. Management channel passes as
     // before.
-    if let Err(resp) = auth::require_portal_login(&headers) {
+    if let Err(resp) = auth::require_portal_login(&headers).await {
         return resp;
     }
     let ip = auth::client_ip(&headers);
@@ -546,29 +546,31 @@ async fn code_verify(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let bucket = format!("code:{}", auth::client_ip(&headers));
-    if !auth::rate_limit_check(&bucket, 20, 600) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "配对码尝试太频繁，10 分钟后再试",
-        );
-    }
     let req: CodeVerifyRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
             return api_error(StatusCode::BAD_REQUEST, "bad_request", "请求格式不对")
         }
     };
+    // Reserve the IP attempt up front and never clear it on
+    // success: clearing would let an attacker spend their own
+    // correct code to reset the budget for guessing someone
+    // else's 6-digit code.
+    let bucket = format!("code:{}", auth::client_ip(&headers));
+    if !auth::rate_limit_reserve(&bucket, 20, 600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "配对码尝试太频繁，10 分钟后再试",
+        );
+    }
     let Some(session) = load_session_by_code(&state, &req.code).await else {
-        auth::rate_limit_record_failure(&bucket);
         return api_error(
             StatusCode::UNAUTHORIZED,
             "onboard_code_mismatch",
             "一次性配对码不对或已过期，请核对向导页的 6 位数字",
         );
     };
-    auth::rate_limit_clear(&bucket);
     if session.code_used_at.is_some() {
         return api_error(
             StatusCode::CONFLICT,
@@ -775,8 +777,8 @@ async fn pairing_session(
         // allow unlimited guessing of the 6-digit code.
         let ip_bucket = format!("code:{ip}");
         let session_bucket = format!("code-session:{}", session.id);
-        if !auth::rate_limit_check(&ip_bucket, 20, 600)
-            || !auth::rate_limit_check(&session_bucket, 20, 600)
+        if !auth::rate_limit_reserve(&ip_bucket, 20, 600)
+            || !auth::rate_limit_reserve(&session_bucket, 20, 600)
         {
             return Err(api_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -795,22 +797,21 @@ async fn pairing_session(
         .ok()
         .flatten();
         if ok.is_none() {
-            auth::rate_limit_record_failure(&ip_bucket);
-            auth::rate_limit_record_failure(&session_bucket);
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "onboard_code_mismatch",
                 "一次性配对码不对，请核对向导页/小助手显示的 6 位数字（X-Onboard-Code 头或 JSON code 字段）",
             ));
         }
-        auth::rate_limit_clear(&ip_bucket);
+        // Only the session bucket clears; the shared IP bucket
+        // must not be resettable with one's own correct code.
         auth::rate_limit_clear(&session_bucket);
         return Ok((session, token_udid));
     }
 
     // No session token: the one-time code itself is the credential.
     let bucket = format!("code:{ip}");
-    if !auth::rate_limit_check(&bucket, 20, 600) {
+    if !auth::rate_limit_reserve(&bucket, 20, 600) {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -820,7 +821,6 @@ async fn pairing_session(
     let session = match load_session_by_code(state, &code).await {
         Some(session) => session,
         None => {
-            auth::rate_limit_record_failure(&bucket);
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "onboard_code_mismatch",
@@ -828,7 +828,7 @@ async fn pairing_session(
             ));
         }
     };
-    auth::rate_limit_clear(&bucket);
+    // IP bucket intentionally not cleared (see code_verify).
     Ok((session, token_udid))
 }
 
@@ -901,10 +901,9 @@ async fn store_pairing(
     // same-type uploads serialize, and a failure anywhere rolls
     // everything back instead of leaving half-stored state.
     let clean_name = sanitize_device_name(device_name);
-    let advance = matches!(
-        session.step.as_str(),
-        "created" | "pairing_uploaded" | "identified" | "ts_not_found" | "ts_unavailable"
-    );
+    // `advance` is computed inside the transaction from the fresh
+    // row: the pre-transaction snapshot may already be stale (e.g.
+    // signing finished meanwhile) and must not regress the step.
     let enc_pairing = state.crypto.encrypt_with_context(
         &crate::server::crypto::ctx_pairing(&udid, pairing_type),
         bytes,
@@ -917,7 +916,7 @@ async fn store_pairing(
         &crate::server::crypto::ctx_onboard_pairing(&session.id),
         bytes,
     );
-    let tx_result: Result<(), Response> = async {
+    let tx_result: Result<String, Response> = async {
         let mut conn = state
             .db
             .acquire()
@@ -927,7 +926,7 @@ async fn store_pairing(
             .execute(&mut *conn)
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-        let inner: Result<(), Response> = async {
+        let inner: Result<String, Response> = async {
             // Re-read the session inside the transaction (CAS).
             let row = sqlx::query(&format!(
                 "SELECT {SESSION_COLS} FROM onboard_sessions WHERE id = ? AND expires_at > ?"
@@ -945,6 +944,19 @@ async fn store_pairing(
                 ));
             };
             let fresh = row_to_session(&row);
+            let advance = matches!(
+                fresh.step.as_str(),
+                "created"
+                    | "pairing_uploaded"
+                    | "identified"
+                    | "ts_not_found"
+                    | "ts_unavailable"
+            );
+            let result_step = if advance {
+                "identified".to_string()
+            } else {
+                fresh.step.clone()
+            };
             if let Some(locked) = &fresh.udid {
                 if locked != &udid {
                     return Err(api_error(
@@ -1040,11 +1052,18 @@ async fn store_pairing(
                 }
             }
 
+            // Session pairing_blob keeps the first uploaded type:
+            // the per-type device_pairings rows are authoritative,
+            // and a second type must not overwrite the first here.
+            // error is only cleared when advancing, so a late upload
+            // cannot erase a signed/signing error state either.
             sqlx::query(
-                "UPDATE onboard_sessions SET pairing_blob = ?, pairing_uploaded_at = ?, \
+                "UPDATE onboard_sessions SET \
+                 pairing_blob = COALESCE(pairing_blob, ?), pairing_uploaded_at = ?, \
                  code_used_at = COALESCE(code_used_at, ?), udid = ?, \
                  device_name = COALESCE(?, device_name), \
-                 step = CASE WHEN ? THEN 'identified' ELSE step END, error = NULL \
+                 step = CASE WHEN ? THEN 'identified' ELSE step END, \
+                 error = CASE WHEN ? THEN NULL ELSE error END \
                  WHERE id = ?",
             )
             .bind(&enc_session)
@@ -1053,22 +1072,23 @@ async fn store_pairing(
             .bind(&udid)
             .bind(&clean_name)
             .bind(advance as i64)
+            .bind(advance as i64)
             .bind(&session.id)
             .execute(&mut *conn)
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-            Ok(())
+            Ok(result_step)
         }
         .await;
         match inner {
-            Ok(()) => {
+            Ok(step) => {
                 sqlx::query("COMMIT")
                     .execute(&mut *conn)
                     .await
                     .map_err(|e| {
                         api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
                     })?;
-                Ok(())
+                Ok(step)
             }
             Err(resp) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -1077,9 +1097,10 @@ async fn store_pairing(
         }
     }
     .await;
-    if let Err(resp) = tx_result {
-        return resp;
-    }
+    let result_step = match tx_result {
+        Ok(step) => step,
+        Err(resp) => return resp,
+    };
 
     info!(
         "Pairing {} stored for UDID {} ({} bytes)",
@@ -1096,7 +1117,7 @@ async fn store_pairing(
         };
     Json(json!({
         "ok": true,
-        "step": if advance { "identified" } else { session.step.as_str() },
+        "step": result_step,
         "pairingStatus": "uploaded",
         "pairingType": pairing_type,
         "udidTail": auth::mask_tail(&udid),
@@ -1201,7 +1222,7 @@ async fn session_state(
     // invalid token is a plain 401 — never the wizard view. But a
     // scoped token must not shadow a real portal/helper-admin login
     // presented alongside it: admin credentials win the full view.
-    let has_admin_credential = auth::portal_logged_in(&headers)
+    let has_admin_credential = auth::portal_logged_in(&headers).await
         || headers.contains_key("x-helper-admin-token");
     if helper_token_from(&headers).is_some() && !has_admin_credential {
         return helper_state(State(state), headers).await;
@@ -1219,6 +1240,13 @@ async fn session_state(
     let account = match api::first_account(&state).await {
         Ok(a) => a.map(|(row, _)| row.apple_id),
         Err(_) => None,
+    };
+    let session_missing = account.is_none();
+    let account = match account {
+        Some(a) => Some(a),
+        None => api::primary_account_row(&state)
+            .await
+            .map(|row| row.apple_id),
     };
     // Apple ID is masked in client-facing payloads.
     let apple_id = account.as_deref().map(auth::mask_email);
@@ -1244,12 +1272,26 @@ async fn session_state(
     } else {
         None
     };
+    if let Some(token) = &install_token {
+        // Self-heal the stored hash (token derivation changed in
+        // the HMAC migration): portal-logged-in state is the only
+        // place the plaintext is handed out, so re-storing its
+        // hash here keeps the handed-out link valid.
+        let _ = sqlx::query(
+            "UPDATE onboard_sessions SET download_token_hash = ?              WHERE id = ? AND step = 'signed'",
+        )
+        .bind(auth::hash_hex(token))
+        .bind(&session.id)
+        .execute(&state.db)
+        .await;
+    }
     Json(json!({
         "step": session.step,
         "pairingStatus": pairing_status(&session),
         "pairingUploaded": session.pairing_uploaded_at.is_some(),
         "pairingTypes": pairing_types,
-        "appleIdLoggedIn": account.is_some(),
+        "appleIdLoggedIn": account.is_some() && !session_missing,
+        "sessionMissing": session_missing && account.is_some(),
         "appleId": apple_id,
         "deviceName": session.device_name,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
@@ -1360,13 +1402,6 @@ async fn issue_token(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !auth::rate_limit_ok(&format!("issue-token:{}", session.id), 5, 3600) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "生成设备令牌太频繁，稍后再试",
-        );
-    }
     if session.pairing_uploaded_at.is_none() {
         return api_error(
             StatusCode::CONFLICT,
@@ -1402,6 +1437,14 @@ async fn issue_token(
             StatusCode::CONFLICT,
             "token_already_issued",
             "这台设备已有令牌；重新生成会让旧令牌失效，确认后带 confirmRotate=true 再提交",
+        );
+    }
+    // Quota only once every validation passed.
+    if !auth::rate_limit_ok(&format!("issue-token:{}", session.id), 5, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "生成设备令牌太频繁，稍后再试",
         );
     }
     match auth::issue_device_token(&state, &udid).await {
@@ -1543,7 +1586,11 @@ pub(crate) async fn cert_status_value_forced(
                 "loggedIn": true,
                 "certCount": certs.len(),
                 "certLimit": cert_limit,
-                "warning": "免费账号最多 2 张证书；签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。",
+                "warning": if cert_limit.is_some() {
+                    "免费账号最多 2 张证书；签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。"
+                } else {
+                    "签名时如果证书已满，旧证书会被吊销，用旧证书签的 App 会失效。确认后再签。"
+                },
             });
             *cert_cache().lock().unwrap_or_else(|p| p.into_inner()) =
                 Some((auth::now(), row.id.clone(), value.clone()));
@@ -1579,18 +1626,11 @@ async fn sign_sb(
     if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
         return resp;
     }
+    recover_signing_sessions(&state).await;
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    recover_signing_sessions(&state).await;
-    if !auth::rate_limit_ok(&format!("sign-sb:{}", session.id), 5, 3600) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "签名太频繁，稍后再试",
-        );
-    }
     let req: SignSbRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         SignSbRequest {
             confirm_cert_risk: false,
@@ -1629,6 +1669,15 @@ async fn sign_sb(
             "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
         );
     }
+    // Peek the quota before the CAS; record it only after the CAS
+    // wins, so invalid/duplicate submits do not burn it.
+    if !auth::rate_limit_check(&format!("sign-sb:{}", session.id), 5, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "签名太频繁，稍后再试",
+        );
+    }
     // CAS into 'signing': a double submit (or helper + wizard race)
     // spawns exactly one sign.
     let claimed = sqlx::query(
@@ -1652,6 +1701,21 @@ async fn sign_sb(
         Err(e) => {
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
         }
+    }
+    if !auth::rate_limit_ok(&format!("sign-sb:{}", session.id), 5, 3600) {
+        // Quota raced away: hand the step back.
+        let _ = sqlx::query(
+            "UPDATE onboard_sessions SET step = ? WHERE id = ? AND step = 'signing'",
+        )
+        .bind(&session.step)
+        .bind(&session.id)
+        .execute(&state.db)
+        .await;
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "签名太频繁，稍后再试",
+        );
     }
     let account_row = match api::first_account(&state).await {
         Ok(Some((row, _))) => Some(row),
@@ -1687,11 +1751,22 @@ async fn run_sign_sb(
         inflight.finish(&Err(format!("创建目录失败：{e}")));
         return;
     }
-    // First SideBridge sign never reuses a cached package either:
-    // it must be signed with the current certificate set.
+    // First SideBridge sign never reuses a day-cached package: it
+    // must be signed with the current certificate set. The
+    // inflight guard is passed through so a duplicate wizard sign
+    // waits on the leader (and takes over if it fails) instead of
+    // signing the same package twice.
     let signed = tokio::time::timeout(
         std::time::Duration::from_secs(20 * 60),
-        api::sign_ipa(&state, &ipa_path, &dir, confirm_cert_risk, false),
+        api::sign_ipa_guarded(
+            &state,
+            &ipa_path,
+            &dir,
+            confirm_cert_risk,
+            false,
+            Some(&mut inflight),
+            None,
+        ),
     )
     .await;
     let signed = match signed {
@@ -1789,15 +1864,24 @@ fn base_url(headers: &HeaderMap) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| auth::valid_host(s))
         .unwrap_or_else(|| "localhost".to_string());
+    // Exact loopback host only: localhost.evil.example and
+    // 127.evil.example are public names and must not downgrade
+    // the install link to http.
+    let host_name = host
+        .strip_prefix('[')
+        .and_then(|r| r.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or_default())
+        .to_ascii_lowercase();
+    let is_loopback = host_name == "localhost"
+        || host_name
+            .parse::<std::net::IpAddr>()
+            .map(|ip| auth::normalize_ip(ip).is_loopback())
+            .unwrap_or(false);
     let proto = headers
         .get("x-sb-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .filter(|p| *p == "http" || *p == "https")
-        .unwrap_or(if host.starts_with("localhost") || host.starts_with("127.") {
-            "http"
-        } else {
-            "https"
-        });
+        .unwrap_or(if is_loopback { "http" } else { "https" });
     format!("{proto}://{host}")
 }
 
@@ -1915,12 +1999,15 @@ async fn manifest(
         .into_response()
 }
 
-async fn install_ipa(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+async fn install_ipa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
     let session = match signed_session(&state, &token).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    // Check the file exists before spending a download slot.
     let path = session_dir(&state, &session.id).join("signed.ipa");
     if tokio::fs::metadata(&path).await.is_err() {
         return api_error(
@@ -1929,32 +2016,59 @@ async fn install_ipa(State(state): State<AppState>, Path(token): Path<String>) -
             "已签安装包已过期清理，请回向导重新签名",
         );
     }
-    // Install links are bearer credentials: cap downloads so a leaked
-    // link cannot be used indefinitely within the session window.
-    // The increment is atomic (single UPDATE ... WHERE < limit).
-    let counted = sqlx::query(
-        "UPDATE onboard_sessions SET install_downloads = install_downloads + 1 \
-         WHERE id = ? AND install_downloads < 5",
+    // Open the stream first: a download_busy / gone failure must
+    // not spend one of the 5 downloads. A resume Range starting
+    // past byte 0 does not count either (the first chunk already
+    // did); full downloads and ranges from byte 0 do.
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let resp = match api::stream_file_response_range(
+        path,
+        "SideBridge.ipa",
+        range_header.as_deref(),
     )
-    .bind(&session.id)
-    .execute(&state.db)
-    .await;
-    match counted {
-        Ok(r) if r.rows_affected() > 0 => {}
-        Ok(_) => {
-            return api_error(
-                StatusCode::GONE,
-                "install_link_expired",
-                "安装链接下载次数已用完，请回向导重新生成链接",
-            )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(resp) => return resp,
+    };
+    let counts = match range_header.as_deref() {
+        None => true,
+        Some(raw) => {
+            let spec = raw.trim().strip_prefix("bytes=").unwrap_or("");
+            // Suffix ranges and start=0 fetch from the beginning.
+            spec.starts_with('-') || spec.starts_with("0-") || spec == "0"
         }
-        Err(e) => {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+    };
+    if counts {
+        let counted = sqlx::query(
+            "UPDATE onboard_sessions SET install_downloads = install_downloads + 1 \
+             WHERE id = ? AND install_downloads < 5",
+        )
+        .bind(&session.id)
+        .execute(&state.db)
+        .await;
+        match counted {
+            Ok(r) if r.rows_affected() > 0 => {}
+            Ok(_) => {
+                return api_error(
+                    StatusCode::GONE,
+                    "install_link_expired",
+                    "安装链接下载次数已用完，请回向导重新生成链接",
+                )
+            }
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    e.to_string(),
+                )
+            }
         }
     }
-    api::stream_file_response(path, "SideBridge.ipa")
-        .await
-        .unwrap_or_else(|resp| resp)
+    resp
 }
 
 async fn wizard_page() -> Html<&'static str> {

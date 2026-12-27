@@ -101,14 +101,17 @@ impl Crypto {
     /// plaintext is recomputed on demand; only its hash is stored, and
     /// it grants nothing beyond the scope named by `label`.
     pub fn derive_token(&self, label: &str, id: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(self.key);
-        h.update([0u8]);
-        h.update(label.as_bytes());
-        h.update([0u8]);
-        h.update(id.as_bytes());
-        hex::encode(h.finalize())
+        // HMAC-SHA256 with length-prefixed label/id (bare
+        // SHA256(key||label||id) is not a PRF construction).
+        // NOTE: this changes derived values; onboard helper/install
+        // tokens self-heal because issue/state re-store the hash.
+        let mut msg = Vec::with_capacity(label.len() + id.len() + 16);
+        msg.extend_from_slice(b"signbridge-derive-token-v2");
+        for field in [label, id] {
+            msg.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            msg.extend_from_slice(field.as_bytes());
+        }
+        hex::encode(hmac_sha256(&self.key, &msg))
     }
 
     /// Legacy decrypt (no AAD). Context-bound ciphertexts are

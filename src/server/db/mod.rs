@@ -32,7 +32,12 @@ pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
     // blocking the app as "already queued" forever. The scheduler
     // re-enqueues refreshes that are still needed.
     recover_orphaned_jobs(&pool).await;
-    normalize_apple_accounts(&pool).await;
+    match cfg.secret_key_bytes() {
+        Ok(bytes) => normalize_apple_accounts(&pool, &Crypto::new(bytes)).await,
+        Err(e) => {
+            tracing::warn!("Apple account normalization skipped: {e}");
+        }
+    }
 
     Ok(pool)
 }
@@ -275,7 +280,7 @@ pub async fn account_count(pool: &SqlitePool) -> i64 {
 /// before Apple IDs were lowercased: keep the primary/newest row,
 /// repoint apps, drop the rest, lowercase the survivor. Scoped
 /// storage keys move to the lowercase prefix.
-async fn normalize_apple_accounts(pool: &SqlitePool) {
+async fn normalize_apple_accounts(pool: &SqlitePool, crypto: &Crypto) {
     let rows: Vec<(String, String, i64)> = match sqlx::query_as(
         "SELECT id, apple_id, is_primary FROM apple_accounts ORDER BY rowid",
     )
@@ -334,8 +339,6 @@ async fn normalize_apple_accounts(pool: &SqlitePool) {
             .unwrap_or_default();
             for key in keys {
                 let new_key = format!("{new_prefix}{}", &key[old_prefix.len()..]);
-                // Re-encrypt under the new storage context when the
-                // value is a context-bound blob.
                 let value: Option<String> =
                     sqlx::query_scalar("SELECT value FROM sideload_storage WHERE key = ?")
                         .bind(&key)
@@ -343,19 +346,81 @@ async fn normalize_apple_accounts(pool: &SqlitePool) {
                         .await
                         .ok()
                         .flatten();
-                if let Some(value) = value {
-                    let _ = sqlx::query(
-                        "INSERT OR IGNORE INTO sideload_storage (key, value) VALUES (?, ?)",
+                let Some(value) = value else { continue };
+                // Values are AAD-bound to their storage key: moving
+                // the ciphertext verbatim to the new key would make
+                // it undecryptable. Decrypt under the old key and
+                // re-encrypt under the new one; on any failure keep
+                // the old row and warn instead of destroying it.
+                let plain = match value.strip_prefix("enc:v1:") {
+                    Some(encoded) => {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                            .and_then(|bytes| {
+                                crypto
+                                    .decrypt_with_context(
+                                        &crate::server::crypto::ctx_storage(&key),
+                                        &bytes,
+                                    )
+                                    .ok()
+                            })
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                    }
+                    None => Some(value.clone()),
+                };
+                let Some(plain) = plain else {
+                    tracing::warn!(
+                        "Storage row {} undecryptable during account normalization; keeping old row",
+                        crate::server::auth::mask_tail(&key)
+                    );
+                    continue;
+                };
+                let reencrypted = {
+                    use base64::Engine;
+                    format!(
+                        "enc:v1:{}",
+                        base64::engine::general_purpose::STANDARD.encode(
+                            crypto.encrypt_with_context(
+                                &crate::server::crypto::ctx_storage(&new_key),
+                                plain.as_bytes(),
+                            ),
+                        )
                     )
-                    .bind(&new_key)
-                    .bind(&value)
-                    .execute(pool)
-                    .await;
+                };
+                // Never overwrite an existing new-key row (it may
+                // hold the live identity/cert); keep the old row
+                // and warn so nothing is silently lost.
+                let inserted = sqlx::query(
+                    "INSERT OR IGNORE INTO sideload_storage (key, value) VALUES (?, ?)",
+                )
+                .bind(&new_key)
+                .bind(&reencrypted)
+                .execute(pool)
+                .await;
+                match inserted {
+                    Ok(r) if r.rows_affected() > 0 => {
+                        let _ =
+                            sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
+                                .bind(&key)
+                                .execute(pool)
+                                .await;
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            "Storage row {} already exists at new key; keeping old row {}",
+                            crate::server::auth::mask_tail(&new_key),
+                            crate::server::auth::mask_tail(&key)
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Storage row {} move failed ({e}); keeping old row",
+                            crate::server::auth::mask_tail(&key)
+                        );
+                    }
                 }
-                let _ = sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
-                    .bind(&key)
-                    .execute(pool)
-                    .await;
             }
         }
     }

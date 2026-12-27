@@ -566,6 +566,15 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     let device = db::get_device(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
+    // An in-memory sign job for this UDID must finish first;
+    // deleting under it would orphan the job and its package.
+    if let Some(device) = &device {
+        if crate::server::api::active_sign_job_for_udid(&device.udid) {
+            return Err(ServerFnError::new(
+                "这台设备正在签名，等签名结束再删除",
+            ));
+        }
+    }
     let ipa_paths: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT ipa_path FROM apps WHERE device_id = ? AND ipa_path IS NOT NULL",
     )
@@ -600,7 +609,8 @@ pub async fn list_accounts() -> Result<Vec<AccountInfo>, ServerFnError> {
         .into_iter()
         .map(|r| AccountInfo {
             id: r.id,
-            apple_id: r.apple_id,
+            // Display only; never hand the full Apple ID to clients.
+            apple_id: crate::server::auth::mask_email(&r.apple_id),
             team_id: r.team_id,
             team_name: r.team_name,
         })
@@ -1230,6 +1240,15 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .ok_or_else(|| ServerFnError::new("未找到应用"))?;
 
+    // Check for an active job BEFORE uninstalling: db::delete_app
+    // would refuse afterwards, leaving the app uninstalled but
+    // still listed.
+    if db::active_job_for_app(&state.db, &app_id).await.is_some() {
+        return Err(ServerFnError::new(
+            "这个应用正在签名/刷新，等任务结束再删除",
+        ));
+    }
+
     // Skip the device round-trip when the install never finished. There's
     // nothing on the device to remove, so just drop the DB row.
     if app.installed_at.is_some() {
@@ -1274,6 +1293,16 @@ pub async fn export_pairing(device_id: String) -> Result<String, ServerFnError> 
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    // Pairing export is strict-admin only: the management channel
+    // alone (which can call server functions) is not enough.
+    let headers = leptos_axum::extract::<axum::http::HeaderMap>()
+        .await
+        .map_err(|_| ServerFnError::new("无法读取请求头"))?;
+    if !crate::server::admin::admin_logged_in(&headers).await {
+        return Err(ServerFnError::new(
+            "导出配对文件需要先用管理员密码登录",
+        ));
+    }
     let device = db::get_device(&state.db, &device_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?
@@ -1441,8 +1470,9 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
                     .revoke_development_cert(&team, &serial, None)
                     .await
                 {
-                    tracing::warn!("吊销证书 {serial} 失败：{e}");
-                    failures.push(format!("{serial}: {e}"));
+                    let masked = crate::server::auth::mask_tail(&serial);
+                    tracing::warn!("吊销证书 {masked} 失败：{e}");
+                    failures.push(format!("证书 {masked}: {e}"));
                 } else {
                     revoked += 1;
                 }
@@ -1469,7 +1499,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     crate::server::api::clear_portal_caches(&state);
     tracing::info!(
         "已吊销 {} 的 {revoked}/{total} 张 iOS 开发证书",
-        row.apple_id
+        crate::server::auth::mask_email(&row.apple_id)
     );
     if !failures.is_empty() {
         return Err(ServerFnError::new(format!(

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --locked cargo-leptos
+    && cargo install --locked --version 0.3.13 cargo-leptos
 WORKDIR /src
 COPY . .
 ENV SQLX_OFFLINE=true
@@ -34,4 +34,8 @@ USER jas
 WORKDIR /var/lib/jas
 VOLUME /var/lib/jas
 EXPOSE 3000
+# slim has no curl/wget; bash /dev/tcp against the public
+# /version endpoint (default bind 127.0.0.1:3000).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000 && printf "GET /version HTTP/1.0\r\n\r\n" >&3 && head -1 <&3 | grep -q " 200 "' || exit 1
 CMD ["jas"]

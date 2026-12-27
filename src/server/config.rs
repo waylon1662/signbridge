@@ -97,7 +97,9 @@ impl Config {
         let path = PathBuf::from(&path);
 
         let cfg = if !path.exists() {
-            tracing::warn!("Config file not found at {path:?}, using defaults");
+            // eprintln, not tracing: logging is not initialized
+            // yet when config loads, a tracing warning would vanish.
+            eprintln!("Config file not found at {path:?}, using defaults");
             Self::default()
         } else {
             let content = std::fs::read_to_string(&path)

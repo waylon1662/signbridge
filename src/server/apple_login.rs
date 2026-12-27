@@ -690,16 +690,18 @@ async fn await_login_step(
             // Guard against two in-flight pollers both inserting the account.
             if !pending.finalized.swap(true, Ordering::SeqCst) {
                 if let Err(message) = finalize_login(state, &data).await {
+                    // Saving failed but the Apple login itself
+                    // succeeded: keep the pending entry so the next
+                    // poll retries the save instead of losing the
+                    // login forever.
                     pending.finalized.store(false, Ordering::SeqCst);
-                    let progress = pending.progress.lock().unwrap().clone();
-                    record_terminal(
-                        session_key,
-                        progress.clone(),
-                        Some(message.clone()),
-                        false,
+                    let mut progress = pending.progress.lock().unwrap().clone();
+                    progress.message = format!(
+                        "登录成功但保存失败，稍后自动重试：{}",
+                        crate::server::auth::redact_sensitive(&message)
                     );
-                    state.pending_logins.lock().await.remove(session_key);
-                    return Ok(LoginStep::Failed { message, progress });
+                    *pending.progress.lock().unwrap() = progress.clone();
+                    return Ok(LoginStep::Pending { progress });
                 }
                 // New session/team: cached profiles, packages and
                 // status snapshots from the old login are stale.
@@ -853,6 +855,27 @@ pub async fn submit_two_factor(
     let Some(prompt) = prompt else {
         return Err("无待处理的双重认证请求".to_string());
     };
+    // Validate before consuming an action: a malformed code or an
+    // SMS number Apple never offered must not burn the cap or
+    // reach the login thread.
+    let action = match &action {
+        TwoFactorAction::SubmitCode(code) => {
+            let code = code.trim();
+            if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                *pending.prompt.lock().unwrap() = Some(prompt);
+                return Err("验证码是 6 位数字，请核对后重新输入".to_string());
+            }
+            TwoFactorAction::SubmitCode(code.to_string())
+        }
+        TwoFactorAction::SendSms(number_id) => {
+            if !prompt.numbers.iter().any(|n| n.id == *number_id) {
+                *pending.prompt.lock().unwrap() = Some(prompt);
+                return Err("这个号码不在可信号码列表里，请重新选择".to_string());
+            }
+            action.clone()
+        }
+        _ => action.clone(),
+    };
     let actions = pending
         .two_factor_actions
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -862,7 +885,9 @@ pub async fn submit_two_factor(
         return Err("双重认证尝试太多次，请取消后重新登录".to_string());
     }
 
-    if pending.action_sender.send(action).is_err() {
+    // try_send, never blocking send: this runs on an async worker
+    // and the sync_channel(1) may already hold an action.
+    if pending.action_sender.try_send(action).is_err() {
         // Restore the prompt so the state stays truthful, and refund
         // the action count.
         pending
@@ -929,35 +954,12 @@ pub async fn latest_login(state: &AppState) -> Option<LatestLogin> {
             .map(|(key, p)| (key.clone(), p.clone()))
     };
     if let Some((key, pending)) = latest {
-        let finished = pending
-            .result
-            .try_lock()
-            .map(|r| r.is_some())
-            .unwrap_or(false);
-        if finished {
-            // Collect it (finalizes a success, records the terminal).
-            return match await_login_step(state, &key, &pending).await {
-                Ok(step) => Some(LatestLogin {
-                    key,
-                    progress: step.progress().clone(),
-                    prompt: None,
-                    done: matches!(step, LoginStep::Complete { .. }),
-                    error: match &step {
-                        LoginStep::Failed { message, .. } => Some(message.clone()),
-                        _ => None,
-                    },
-                }),
-                Err(message) => Some(LatestLogin {
-                    progress: login_terminal(&key)
-                        .map(|t| t.progress)
-                        .unwrap_or_else(|| pending.progress.lock().unwrap().clone()),
-                    key,
-                    prompt: None,
-                    done: false,
-                    error: Some(message),
-                }),
-            };
-        }
+        // Read-only snapshot: never finalize/collect here. A
+        // finished-but-uncollected login reports as still pending
+        // (done=false) until an explicit poll/submit collects it;
+        // reporting Complete before the account row is saved
+        // would lie, and /status must not write to the DB.
+        let _ = &pending.result;
         return Some(LatestLogin {
             key,
             progress: pending.progress.lock().unwrap().clone(),

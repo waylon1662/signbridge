@@ -22,18 +22,41 @@ pub struct DbStorage {
     prefix: String,
     pool: SqlitePool,
     crypto: Crypto,
-    cache: Arc<Mutex<HashMap<String, String>>>,
+    cache: Arc<Mutex<SharedCache>>,
+}
+
+/// Shared cache with per-key versions and a generation counter.
+/// A write that times out may still run later on the blocking
+/// worker; it must not resurrect a value a newer delete/store
+/// already replaced, so every mutation bumps the key version
+/// first and the queued job re-checks it before touching SQL.
+#[derive(Default)]
+struct SharedCache {
+    values: HashMap<String, String>,
+    versions: HashMap<String, u64>,
+    generation: u64,
+}
+
+impl SharedCache {
+    fn bump(&mut self, key: &str) -> (u64, u64) {
+        let v = self.versions.entry(key.to_string()).or_insert(0);
+        *v += 1;
+        (*v, self.generation)
+    }
+    fn version_of(&self, key: &str) -> u64 {
+        self.versions.get(key).copied().unwrap_or(0)
+    }
 }
 
 const ENC_PREFIX: &str = "enc:v1:";
 
-fn shared_cache(prefix: &str) -> Arc<Mutex<HashMap<String, String>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<HashMap<String, String>>>>>> =
+fn shared_cache(prefix: &str) -> Arc<Mutex<SharedCache>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<SharedCache>>>>> =
         OnceLock::new();
     let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry.lock().unwrap_or_else(|p| p.into_inner());
     map.entry(prefix.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
+        .or_insert_with(|| Arc::new(Mutex::new(SharedCache::default())))
         .clone()
 }
 
@@ -41,7 +64,9 @@ fn shared_cache(prefix: &str) -> Arc<Mutex<HashMap<String, String>>> {
 /// revoked) so no instance keeps serving removed values.
 pub fn evict_storage_cache(prefix: &str) {
     let cache = shared_cache(prefix);
-    cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    guard.generation += 1;
+    guard.values.clear();
 }
 
 /// Remove one scoped key from the shared cache (DB row already
@@ -49,10 +74,9 @@ pub fn evict_storage_cache(prefix: &str) {
 pub fn evict_storage_key(scoped_key: &str) {
     if let Some((prefix, _)) = scoped_key.split_once('/') {
         let cache = shared_cache(prefix);
-        cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(scoped_key);
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.bump(scoped_key);
+        guard.values.remove(scoped_key);
     }
 }
 
@@ -83,6 +107,13 @@ impl DbStorage {
             "{}/%",
             prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
         );
+        let cache = shared_cache(prefix);
+        // Snapshot versions before the query: keys mutated while
+        // the load is in flight keep their newer cache value.
+        let (snap_versions, snap_generation) = {
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.versions.clone(), guard.generation)
+        };
         let rows = sqlx::query(
             "SELECT key, value FROM sideload_storage WHERE key LIKE ? ESCAPE '\\'",
         )
@@ -90,31 +121,42 @@ impl DbStorage {
         .fetch_all(&pool)
         .await?;
 
-        let cache = shared_cache(prefix);
         {
             let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-            // DB is authoritative on load: refresh every row, and drop
-            // cached keys the DB no longer has under this prefix.
-            let mut seen = std::collections::HashSet::new();
-            for row in rows {
-                use sqlx::Row;
-                let key: String = row.get("key");
-                let value: String = row.get("value");
-                seen.insert(key.clone());
-                match decode_value(crypto, &key, &value) {
-                    Some(plain) => {
-                        cache.insert(key, plain);
+            if cache.generation == snap_generation {
+                let unchanged = |cache: &SharedCache, key: &str| {
+                    cache.version_of(key)
+                        == snap_versions.get(key).copied().unwrap_or(0)
+                };
+                let mut seen = std::collections::HashSet::new();
+                for row in rows {
+                    use sqlx::Row;
+                    let key: String = row.get("key");
+                    let value: String = row.get("value");
+                    seen.insert(key.clone());
+                    if !unchanged(&cache, &key) {
+                        continue;
                     }
-                    None => {
-                        cache.remove(&key);
-                        tracing::warn!(
-                            "sideload_storage row {} undecryptable; treating as missing",
-                            crate::server::auth::mask_tail(&key)
-                        );
+                    match decode_value(crypto, &key, &value) {
+                        Some(plain) => {
+                            cache.values.insert(key, plain);
+                        }
+                        None => {
+                            cache.values.remove(&key);
+                            tracing::warn!(
+                                "sideload_storage row {} undecryptable; treating as missing",
+                                crate::server::auth::mask_tail(&key)
+                            );
+                        }
                     }
                 }
+                let versions = cache.versions.clone();
+                cache.values.retain(|k, _| {
+                    seen.contains(k)
+                        || versions.get(k).copied().unwrap_or(0)
+                            != snap_versions.get(k).copied().unwrap_or(0)
+                });
             }
-            cache.retain(|k, _| seen.contains(k));
         }
 
         Ok(Self {
@@ -131,9 +173,27 @@ impl DbStorage {
 
     /// Synchronous DB write via the shared blocking pool, bounded by
     /// a timeout instead of an unbounded thread join.
-    fn write_through(&self, key: &str, value: Option<&str>) -> Result<bool, rootcause::Report> {
+    fn write_through(
+        &self,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(bool, u64), rootcause::Report> {
         let encoded = value.map(|v| encode_value(&self.crypto, key, v));
-        run_blocking(self.pool.clone(), key.to_string(), encoded)
+        // Bump first: any older queued job for this key is now
+        // stale and will skip its SQL when it finally runs.
+        let (version, generation) = {
+            let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.bump(key)
+        };
+        let done = run_blocking(
+            self.pool.clone(),
+            key.to_string(),
+            encoded,
+            self.cache.clone(),
+            version,
+            generation,
+        )?;
+        Ok((done, version))
     }
 
     fn read_through(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
@@ -159,7 +219,9 @@ fn blocking_sender() -> &'static std::sync::mpsc::Sender<BlockingJob> {
     SENDER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<BlockingJob>();
         let rx = Arc::new(Mutex::new(rx));
-        for i in 0..2 {
+        // One worker: FIFO order means a later delete always
+        // runs after (and beats) an earlier store.
+        for i in 0..1 {
             let rx = rx.clone();
             std::thread::Builder::new()
                 .name(format!("sb-storage-{i}"))
@@ -232,8 +294,20 @@ fn run_blocking(
     pool: SqlitePool,
     key: String,
     value: Option<String>,
+    cache: Arc<Mutex<SharedCache>>,
+    version: u64,
+    generation: u64,
 ) -> Result<bool, rootcause::Report> {
     run_blocking_query(pool, move |pool| async move {
+        {
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.generation != generation || guard.version_of(&key) != version {
+                // Superseded (or evicted) while queued: skip SQL
+                // so a timed-out store cannot resurrect a token
+                // a newer delete already removed.
+                return Ok(false);
+            }
+        }
         if let Some(v) = value {
             sqlx::query(
                 "INSERT INTO sideload_storage (key, value) VALUES (?, ?) \
@@ -260,9 +334,11 @@ impl SideloadingStorage for DbStorage {
         let scoped = self.scoped_key(key);
         // Write through first: a failed DB write must not leave the
         // cache claiming a value that was never persisted.
-        self.write_through(&scoped, Some(value))?;
+        let (_, version) = self.write_through(&scoped, Some(value))?;
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.insert(scoped, value.to_string());
+        if cache.version_of(&scoped) == version {
+            cache.values.insert(scoped, value.to_string());
+        }
         Ok(())
     }
 
@@ -270,16 +346,24 @@ impl SideloadingStorage for DbStorage {
         let scoped = self.scoped_key(key);
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(v) = cache.get(&scoped) {
+            if let Some(v) = cache.values.get(&scoped) {
                 return Ok(Some(v.clone()));
             }
         }
         // Cache miss: verify against the DB (another writer may have
         // stored it after this instance loaded) before answering.
+        let version_before = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.version_of(&scoped)
+        };
         match self.read_through(&scoped)? {
             Some(v) => {
                 let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-                cache.insert(scoped, v.clone());
+                // Only backfill if nobody mutated the key while
+                // the read was in flight.
+                if cache.version_of(&scoped) == version_before {
+                    cache.values.insert(scoped, v.clone());
+                }
                 Ok(Some(v))
             }
             None => Ok(None),
@@ -288,8 +372,13 @@ impl SideloadingStorage for DbStorage {
 
     fn delete(&self, key: &str) -> Result<bool, rootcause::Report> {
         let scoped = self.scoped_key(key);
-        let existed_in_db = self.write_through(&scoped, None)?;
+        let (existed_in_db, version) = self.write_through(&scoped, None)?;
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(cache.remove(&scoped).is_some() || existed_in_db)
+        let removed = if cache.version_of(&scoped) == version {
+            cache.values.remove(&scoped).is_some()
+        } else {
+            false
+        };
+        Ok(removed || existed_in_db)
     }
 }

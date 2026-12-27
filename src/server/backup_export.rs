@@ -412,7 +412,7 @@ struct ExportRequest {
 }
 
 async fn backup_page(headers: HeaderMap) -> Response {
-    if !crate::server::admin::admin_logged_in(&headers) {
+    if !crate::server::admin::admin_logged_in(&headers).await {
         return Redirect::to("/login?next=/admin/backup").into_response();
     }
     Html(
@@ -443,7 +443,7 @@ async fn export_backup(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = auth::require_admin_login(&headers) {
+    if let Err(resp) = auth::require_admin_login(&headers).await {
         return resp;
     }
     let _backup_permit = match backup_semaphore().try_acquire() {
@@ -489,13 +489,18 @@ async fn export_backup(
     let dir = data_dir(&state.config);
     // Whitelist only: DB snapshot + unsigned SideBridge package.
     // Never the admin hash, jas.toml, .env, sign jobs or caches.
-    let ipa_candidate = [
+    let mut ipa_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("JAS_SIDEBRIDGE_IPA") {
+        if !p.trim().is_empty() {
+            ipa_candidates.push(PathBuf::from(p));
+        }
+    }
+    ipa_candidates.push(
         PathBuf::from(&state.config.storage.ipa_dir).join("sidebridge.ipa"),
-        dir.join("ipas").join("sidebridge.ipa"),
-        dir.join("sidebridge.ipa"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
+    );
+    ipa_candidates.push(dir.join("ipas").join("sidebridge.ipa"));
+    ipa_candidates.push(dir.join("sidebridge.ipa"));
+    let ipa_candidate = ipa_candidates.into_iter().find(|p| p.exists());
     let mut ipa_entry: Option<(String, PathBuf, u64)> = None;
     if let Some(path) = ipa_candidate {
         match std::fs::symlink_metadata(&path) {
@@ -532,7 +537,21 @@ async fn export_backup(
     use rand::RngCore;
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
-    let keys = derive_keys_v2(&password, &salt, KDF_ITERATIONS);
+    let keys = {
+        let password = password.clone();
+        match auth::kdf_blocking(move || derive_keys_v2(&password, &salt, KDF_ITERATIONS))
+            .await
+        {
+            Ok(keys) => keys,
+            Err(e) => {
+                return auth::api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "backup_failed",
+                    e,
+                )
+            }
+        }
+    };
 
     let (db_bytes, device_count, has_login_state) =
         match snapshot_db(&state, &keys.blob).await {
@@ -835,7 +854,7 @@ async fn import_backup(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(resp) = auth::require_admin_login(&headers) {
+    if let Err(resp) = auth::require_admin_login(&headers).await {
         return resp;
     }
     let wants_html = headers
@@ -884,6 +903,7 @@ async fn import_backup(
     let tmp_path = dir.join(format!(".backup-import-{}.tmp", uuid::Uuid::new_v4()));
     let mut password: Option<String> = None;
     let mut file_bytes: Option<Vec<u8>> = None;
+    let mut field_count = 0usize;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f,
@@ -897,18 +917,68 @@ async fn import_backup(
                 );
             }
         };
+        field_count += 1;
+        if field_count > 8 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "上传字段太多".into(),
+            );
+        }
         match field.name().unwrap_or_default() {
-            "password" => match field.text().await {
-                Ok(text) => password = Some(text),
-                Err(_) => {
+            "password" => {
+                if password.is_some() {
                     return fail(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
-                        "导出密码读取失败".into(),
-                    )
+                        "导出密码字段重复".into(),
+                    );
                 }
-            },
+                let mut field = field;
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if buf.len() + chunk.len() > 1024 {
+                                return fail(
+                                    StatusCode::BAD_REQUEST,
+                                    "bad_request",
+                                    "导出密码太长".into(),
+                                );
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            return fail(
+                                StatusCode::BAD_REQUEST,
+                                "bad_request",
+                                "导出密码读取失败".into(),
+                            )
+                        }
+                    }
+                }
+                match String::from_utf8(buf) {
+                    Ok(text) => password = Some(text),
+                    Err(_) => {
+                        return fail(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "导出密码读取失败".into(),
+                        )
+                    }
+                }
+            }
             "file" => {
+                if file_bytes.is_some() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return fail(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "备份文件字段重复".into(),
+                    );
+                }
                 let mut field = field;
                 let mut written: usize = 0;
                 if create_private_empty(&tmp_path).is_err() {
@@ -973,7 +1043,27 @@ async fn import_backup(
                 let _ = std::fs::remove_file(&tmp_path);
             }
             _ => {
-                let _ = field.bytes().await;
+                // Unknown fields: drain in chunks with a hard cap,
+                // never whole-field into memory.
+                let mut field = field;
+                let mut drained: usize = 0;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            drained += chunk.len();
+                            if drained > 64 * 1024 {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                return fail(
+                                    StatusCode::BAD_REQUEST,
+                                    "bad_request",
+                                    "上传包含过大的未知字段".into(),
+                                );
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
             }
         }
     }
@@ -985,18 +1075,29 @@ async fn import_backup(
         );
     };
 
-    let parsed = match parse_backup(bytes, &password) {
-        Ok(p) => p,
-        Err(BackupError::WrongPassword) => {
-            auth::rate_limit_record_failure(&bucket);
+    // Reserve the password attempt before the KDF runs so
+    // concurrent guesses cannot all pass the check first.
+    if !auth::rate_limit_reserve(&bucket, 10, 600) {
+        return fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "导入尝试太频繁，稍后再试".into(),
+        );
+    }
+    let parsed = match auth::kdf_blocking(move || parse_backup(bytes, &password)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(BackupError::WrongPassword)) => {
             return fail(
                 StatusCode::UNAUTHORIZED,
                 "wrong_export_password",
                 BackupError::WrongPassword.user_message(),
             );
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             return fail(StatusCode::BAD_REQUEST, "backup_invalid", e.user_message())
+        }
+        Err(e) => {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal", e)
         }
     };
     auth::rate_limit_clear(&bucket);
@@ -1090,19 +1191,43 @@ async fn import_backup(
                 }
             }
         }
-        let migration_max: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1",
+        // _sqlx_migrations must exist with successful records and
+        // no failed ones; a foreign SQLite file with lookalike
+        // tables (or a half-migrated DB) must not replace live data.
+        let migration_rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT version, success FROM _sqlx_migrations",
         )
-        .fetch_optional(&pool)
+        .fetch_all(&pool)
         .await
-        .ok()
-        .flatten();
-        if let Some(v) = migration_max {
-            if v > crate::server::db::KNOWN_MIGRATION_MAX {
-                return Err(format!(
-                    "导入数据库是更新版本（migration {v}）的，先升级服务器再导入"
-                ));
-            }
+        .map_err(|_| {
+            "导入数据库缺少迁移记录，不是 SignBridge 备份".to_string()
+        })?;
+        if migration_rows.is_empty()
+            || migration_rows.iter().any(|(_, success)| *success != 1)
+        {
+            return Err("导入数据库迁移记录不完整，拒绝导入".to_string());
+        }
+        let migration_max = migration_rows.iter().map(|(v, _)| *v).max().unwrap();
+        if migration_max > crate::server::db::KNOWN_MIGRATION_MAX {
+            return Err(format!(
+                "导入数据库是更新版本（migration {migration_max}）的，先升级服务器再导入"
+            ));
+        }
+        // Triggers/views from the imported file could execute or
+        // shadow tables later; the app defines none, drop them all.
+        let objects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT type, name FROM sqlite_master \
+             WHERE type IN ('trigger', 'view')",
+        )
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        for (kind, name) in objects {
+            let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+            sqlx::query(&format!("DROP {kind} IF EXISTS {quoted}"))
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let fk_violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(&pool)
@@ -1230,19 +1355,35 @@ pub fn apply_pending_import(config: &Config) {
         }
         return;
     }
-    let has_ipa = if marker.exists() {
-        std::fs::read_to_string(&marker)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| v.get("hasIpa").and_then(|h| h.as_bool()))
-            .unwrap_or_else(|| pending_ipa.exists())
-    } else {
-        pending_ipa.exists()
+    let ts = auth::now();
+    // The marker is the commit point: without a valid one the
+    // staged files are an interrupted upload, never applied.
+    let has_ipa = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("hasIpa").and_then(|h| h.as_bool()));
+    let Some(has_ipa) = has_ipa else {
+        tracing::error!("Backup import pending without valid marker; discarding");
+        let _ = std::fs::rename(
+            &pending_db,
+            dir.join(format!("import-failed-{ts}.db")),
+        );
+        let _ = std::fs::remove_file(&pending_ipa);
+        let _ = std::fs::remove_file(&marker);
+        record("failed", "pending import without valid marker");
+        prune_import_artifacts(&dir);
+        return;
     };
     let db_path = PathBuf::from(&config.storage.database_path);
-    let ipa_path = PathBuf::from(&config.storage.ipa_dir).join("sidebridge.ipa");
-    let ts = auth::now();
+    let ipa_path = std::env::var("JAS_SIDEBRIDGE_IPA")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(&config.storage.ipa_dir).join("sidebridge.ipa")
+        });
     let backup_dir = dir.join(format!("pre-import-{ts}"));
+    let staged_ipa = ipa_path.with_extension(format!("ipa.import-{ts}"));
     let apply = || -> std::io::Result<()> {
         std::fs::create_dir_all(&backup_dir)?;
         for suffix in ["", "-wal", "-shm"] {
@@ -1257,6 +1398,31 @@ pub fn apply_pending_import(config: &Config) {
         if ipa_path.exists() {
             std::fs::copy(&ipa_path, backup_dir.join("sidebridge.ipa"))?;
         }
+        // Stage the IPA next to its target first (same filesystem,
+        // size-verified) so the post-DB-swap rename cannot fail
+        // cross-device and strand a half-applied import.
+        if has_ipa {
+            if !pending_ipa.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "pending IPA missing",
+                ));
+            }
+            if let Some(parent) = ipa_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let expected = std::fs::metadata(&pending_ipa)?.len();
+            std::fs::copy(&pending_ipa, &staged_ipa)?;
+            if std::fs::metadata(&staged_ipa)?.len() != expected {
+                let _ = std::fs::remove_file(&staged_ipa);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "staged IPA size mismatch",
+                ));
+            }
+        }
         // Swap DB, drop stale WAL/SHM so they cannot replay over it.
         std::fs::rename(&pending_db, &db_path)?;
         for suffix in ["-wal", "-shm"] {
@@ -1266,16 +1432,8 @@ pub fn apply_pending_import(config: &Config) {
             )));
         }
         if has_ipa {
-            if !pending_ipa.exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "pending IPA missing",
-                ));
-            }
-            if let Some(parent) = ipa_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&pending_ipa, &ipa_path)?;
+            std::fs::rename(&staged_ipa, &ipa_path)?;
+            let _ = std::fs::remove_file(&pending_ipa);
         } else {
             let _ = std::fs::remove_file(&pending_ipa);
         }
@@ -1284,6 +1442,7 @@ pub fn apply_pending_import(config: &Config) {
     match apply() {
         Ok(()) => {
             let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(&staged_ipa);
             record("applied", &format!("previous data in {backup_dir:?}"));
             tracing::info!(
                 "Backup import applied; previous data backed up to {backup_dir:?}"
@@ -1291,7 +1450,15 @@ pub fn apply_pending_import(config: &Config) {
         }
         Err(e) => {
             tracing::error!("Backup import apply failed: {e}; restoring previous data");
-            // Roll back from the pre-import backup.
+            // Roll back: remove current wal/shm first (they may
+            // belong to the imported DB), then restore each file;
+            // files that did not exist before must not exist after.
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(PathBuf::from(format!(
+                    "{}{suffix}",
+                    db_path.to_string_lossy()
+                )));
+            }
             for suffix in ["", "-wal", "-shm"] {
                 let saved =
                     backup_dir.join(format!("{}{suffix}", db_file_name(config)));
@@ -1299,17 +1466,22 @@ pub fn apply_pending_import(config: &Config) {
                     PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
                 if saved.exists() {
                     let _ = std::fs::copy(&saved, &target);
-                } else if suffix.is_empty() {
+                } else {
                     let _ = std::fs::remove_file(&target);
                 }
             }
             let saved_ipa = backup_dir.join("sidebridge.ipa");
             if saved_ipa.exists() {
                 if let Some(parent) = ipa_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                 }
                 let _ = std::fs::copy(&saved_ipa, &ipa_path);
+            } else {
+                let _ = std::fs::remove_file(&ipa_path);
             }
+            let _ = std::fs::remove_file(&staged_ipa);
             let _ = std::fs::rename(
                 &pending_db,
                 dir.join(format!("import-failed-{ts}.db")),
@@ -1318,6 +1490,39 @@ pub fn apply_pending_import(config: &Config) {
             let _ = std::fs::remove_file(&marker);
             record("failed", &e.to_string());
         }
+    }
+    prune_import_artifacts(&dir);
+}
+
+/// Keep only the newest 3 pre-import backups and failed DBs.
+fn prune_import_artifacts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut failed: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("pre-import-") {
+            dirs.push(entry.path());
+        } else if name.starts_with("import-failed-") && name.ends_with(".db") {
+            failed.push(entry.path());
+        }
+    }
+    // Names embed unix timestamps; lexical order is chronological
+    // for same-width values, mtime breaks ties safely.
+    let by_age = |a: &PathBuf, b: &PathBuf| {
+        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+        ma.cmp(&mb).then_with(|| a.cmp(b))
+    };
+    dirs.sort_by(by_age);
+    failed.sort_by(by_age);
+    for old in dirs.iter().take(dirs.len().saturating_sub(3)) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    for old in failed.iter().take(failed.len().saturating_sub(3)) {
+        let _ = std::fs::remove_file(old);
     }
 }
 

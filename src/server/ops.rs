@@ -241,7 +241,9 @@ pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option
     // not be inferred as the free limit: no warning, max reported 0
     // with maxKnown/warningUnknown flags for the client.
     let max_known = max.is_some();
-    let max_eff = max.unwrap_or(0);
+    let max_eff = max.unwrap_or(0).max(0);
+    let used = used.map(|u| u.max(0));
+    let available = available.map(|a| a.max(0));
     let avail_eff = available.or_else(|| {
         if max_known {
             used.map(|u| (max_eff - u).max(0))
@@ -264,13 +266,25 @@ pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option
             _ => false,
         };
     let message = if warning {
-        Some(format!(
-            "AppID 用量接近免费上限（{} / {}，7 天内最多 {} 个），剩余 {} 个；新签不同包可能失败，等旧 AppID 过期或删掉不用的。",
-            used_eff.unwrap_or(0),
-            max_eff,
-            APP_ID_FREE_LIMIT,
-            avail_eff.unwrap_or(0)
-        ))
+        // Only a free-sized limit gets free-limit wording; a paid
+        // team near its (much larger) cap must not be told it is
+        // on the free plan.
+        if max_eff <= APP_ID_FREE_LIMIT {
+            Some(format!(
+                "AppID 用量接近免费上限（{} / {}，7 天内最多 {} 个），剩余 {} 个；新签不同包可能失败，等旧 AppID 过期或删掉不用的。",
+                used_eff.unwrap_or(0),
+                max_eff,
+                APP_ID_FREE_LIMIT,
+                avail_eff.unwrap_or(0)
+            ))
+        } else {
+            Some(format!(
+                "AppID 用量接近上限（{} / {}），剩余 {} 个；新签不同包可能失败，等旧 AppID 过期或删掉不用的。",
+                used_eff.unwrap_or(0),
+                max_eff,
+                avail_eff.unwrap_or(0)
+            ))
+        }
     } else {
         None
     };
@@ -464,6 +478,13 @@ mod tests {
         assert_eq!(stale["warning"], json!(false));
         assert_eq!(stale["stale"], json!(true));
         assert_eq!(app_id_usage_value(Some(10), Some(10), Some(0), None)["warning"], json!(false));
+        // Negative inputs clamp; paid-sized caps get no free wording.
+        let neg = app_id_usage_value(Some(-3), Some(10), Some(-1), fresh);
+        assert_eq!(neg["used"], json!(0));
+        assert_eq!(neg["available"], json!(0));
+        let paid = app_id_usage_value(Some(99), Some(100), Some(1), fresh);
+        assert_eq!(paid["warning"], json!(true));
+        assert!(!paid["message"].as_str().unwrap().contains("免费"));
         // Unknown max never warns as if it were the free limit.
         let unknown = app_id_usage_value(Some(50), None, None, fresh);
         assert_eq!(unknown["warning"], json!(false));

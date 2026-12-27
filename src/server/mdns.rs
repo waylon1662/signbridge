@@ -49,9 +49,23 @@ pub async fn run_mdns(state: AppState) {
             ServiceEvent::ServiceResolved(info) => {
                 handle_resolved(&state, &info).await;
             }
+            ServiceEvent::ServiceRemoved(_, fullname) => {
+                // The device stopped announcing: drop its stored
+                // mDNS IP so refresh does not chase a stale address.
+                let device_id = fullname_devices()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&fullname);
+                if let Some(device_id) = device_id {
+                    if let Err(e) =
+                        db::clear_device_mdns(&state.db, &device_id).await
+                    {
+                        warn!("mDNS: clear for {device_id} failed: {e}");
+                    }
+                }
+            }
             ServiceEvent::SearchStarted(_)
             | ServiceEvent::ServiceFound(_, _)
-            | ServiceEvent::ServiceRemoved(_, _)
             | ServiceEvent::SearchStopped(_) => {}
         }
     }
@@ -59,14 +73,49 @@ pub async fn run_mdns(state: AppState) {
     warn!("mDNS: event channel closed, discovery task exiting");
 }
 
+/// fullname -> device id for ServiceRemoved cleanup.
+fn fullname_devices(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Decrypted pairing + alt_irk per device, invalidated when the
+/// stored pairing blob changes (hash-keyed). Announcement floods
+/// must not re-decrypt every device's pairing each time.
+struct CachedPairing {
+    blob_hash: [u8; 32],
+    pairing_bytes: Vec<u8>,
+    alt_irk: Option<Vec<u8>>,
+}
+
+fn pairing_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedPairing>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedPairing>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Recent (identifier, authTag, ip) announcements, for flood dedupe.
+fn recent_announcements(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    RECENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
     let identifier = match info.get_property_val_str("identifier") {
-        Some(s) => s,
-        None => return,
+        Some(s) if !s.is_empty() && s.len() <= 256 => s,
+        _ => return,
     };
     let auth_tag = match info.get_property_val_str("authTag") {
-        Some(s) => s,
-        None => return,
+        Some(s) if !s.is_empty() && s.len() <= 256 => s,
+        _ => return,
     };
 
     let ip = match pick_ip(info) {
@@ -77,6 +126,23 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
         }
     };
 
+    // Flood dedupe: the same announcement repeated within 30s is
+    // processed once.
+    {
+        let key = format!("{identifier}|{auth_tag}|{ip}");
+        let now = std::time::Instant::now();
+        let mut recent = recent_announcements()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        recent.retain(|_, at| now.duration_since(*at).as_secs() < 30);
+        if recent.contains_key(&key) {
+            return;
+        }
+        if recent.len() < 512 {
+            recent.insert(key, now);
+        }
+    }
+
     let devices = match db::list_devices(&state.db).await {
         Ok(d) => d,
         Err(e) => {
@@ -86,32 +152,65 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
     };
 
     for device in devices {
-        let pairing_bytes = match state.crypto.decrypt_with_context(
-            &crypto::ctx_device_pairing(&device.udid),
-            &device.pairing_blob,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                debug!("mDNS: decrypt pairing for {} failed: {e}", device.id);
-                continue;
+        use sha2::Digest;
+        let blob_hash: [u8; 32] =
+            sha2::Sha256::digest(&device.pairing_blob).into();
+        let cached = {
+            let cache = pairing_cache().lock().unwrap_or_else(|p| p.into_inner());
+            cache.get(&device.id).and_then(|c| {
+                if c.blob_hash == blob_hash {
+                    Some((c.pairing_bytes.clone(), c.alt_irk.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+        let (pairing_bytes, alt_irk) = match cached {
+            Some(v) => v,
+            None => {
+                let pairing_bytes = match state.crypto.decrypt_with_context(
+                    &crypto::ctx_device_pairing(&device.udid),
+                    &device.pairing_blob,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        debug!("mDNS: decrypt pairing for {} failed: {e}", device.id);
+                        continue;
+                    }
+                };
+                let alt_irk = match RpPairingFile::from_bytes(&pairing_bytes) {
+                    Ok(rpf) => rpf.alt_irk().map(|k| k.to_vec()),
+                    Err(e) => {
+                        debug!("mDNS: parse pairing for {} failed: {e:?}", device.id);
+                        None
+                    }
+                };
+                pairing_cache()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(
+                        device.id.clone(),
+                        CachedPairing {
+                            blob_hash,
+                            pairing_bytes: pairing_bytes.clone(),
+                            alt_irk: alt_irk.clone(),
+                        },
+                    );
+                (pairing_bytes, alt_irk)
             }
         };
 
-        let rpf = match RpPairingFile::from_bytes(&pairing_bytes) {
-            Ok(f) => f,
-            Err(e) => {
-                debug!("mDNS: parse pairing for {} failed: {e:?}", device.id);
-                continue;
-            }
-        };
-
-        let Some(alt_irk) = rpf.alt_irk() else {
+        let Some(alt_irk) = alt_irk.as_deref() else {
             continue;
         };
 
         if !PeerDevice::validate_auth_tag(alt_irk, identifier, auth_tag) {
             continue;
         }
+        fullname_devices()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(info.get_fullname().to_string(), device.id.clone());
 
         let ip_str = ip.to_string();
         if device.mdns_ip.as_deref() == Some(ip_str.as_str()) {
@@ -148,9 +247,9 @@ fn pick_ip(info: &mdns_sd::ServiceInfo) -> Option<IpAddr> {
     pick_ip_from(&addrs)
 }
 
-/// Prefer private IPv4, then CGNAT/tailnet, then ULA IPv6, then
-/// public; link-local/multicast/unspecified are never usable for a
-/// stored device address.
+/// Only private IPv4, CGNAT/tailnet, and ULA IPv6 are usable for
+/// a stored device address. Loopback and public addresses from an
+/// announcement are never stored (spoofable / wrong interface).
 fn pick_ip_from(addrs: &[IpAddr]) -> Option<IpAddr> {
     fn rank(ip: &IpAddr) -> Option<u8> {
         match ip {
@@ -161,21 +260,21 @@ fn pick_ip_from(addrs: &[IpAddr]) -> Option<IpAddr> {
                     || v4.is_broadcast()
                 {
                     None
-                } else if v4.is_private() || v4.is_loopback() {
+                } else if v4.is_private() {
                     Some(0)
                 } else if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]) {
                     Some(1)
                 } else {
-                    Some(3)
+                    None
                 }
             }
             IpAddr::V6(v6) => {
                 if v6.is_unicast_link_local() || v6.is_multicast() || v6.is_unspecified() {
                     None
-                } else if (v6.segments()[0] & 0xfe00) == 0xfc00 || v6.is_loopback() {
+                } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
                     Some(2)
                 } else {
-                    Some(4)
+                    None
                 }
             }
         }
@@ -241,8 +340,11 @@ mod tests {
         let private: IpAddr = "192.168.1.50".parse().unwrap();
         let link: IpAddr = "169.254.1.2".parse().unwrap();
         assert_eq!(pick_ip_from(&[public, private]), Some(private));
-        assert_eq!(pick_ip_from(&[link, public]), Some(public));
+        assert_eq!(pick_ip_from(&[link, public]), None);
         assert_eq!(pick_ip_from(&[link]), None);
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(pick_ip_from(&[loopback]), None);
+        assert_eq!(pick_ip_from(&[public]), None);
         let ula: IpAddr = "fd00::1".parse().unwrap();
         assert_eq!(pick_ip_from(&[public, ula]), Some(ula));
     }

@@ -543,11 +543,11 @@ pub fn is_https_request(headers: &HeaderMap) -> bool {
 /// public channel the built-in admin login or a trusted-proxy
 /// identity header (Authelia Remote-*, stripped unless injected by
 /// the trusted proxy) is required.
-pub fn portal_logged_in(headers: &HeaderMap) -> bool {
+pub async fn portal_logged_in(headers: &HeaderMap) -> bool {
     if is_management_channel(headers) {
         return true;
     }
-    if crate::server::admin::admin_logged_in(headers) {
+    if crate::server::admin::admin_logged_in(headers).await {
         return true;
     }
     [
@@ -568,8 +568,8 @@ pub fn portal_logged_in(headers: &HeaderMap) -> bool {
     })
 }
 
-pub fn require_portal_login(headers: &HeaderMap) -> Result<(), Response> {
-    if portal_logged_in(headers) {
+pub async fn require_portal_login(headers: &HeaderMap) -> Result<(), Response> {
+    if portal_logged_in(headers).await {
         Ok(())
     } else {
         Err(api_error(
@@ -584,8 +584,8 @@ pub fn require_portal_login(headers: &HeaderMap) -> Result<(), Response> {
 /// in proxy identity headers: only the built-in admin login
 /// (cookie/Basic/header) counts. For sensitive routes (backup
 /// export/import) where a forged Remote-User must never pass.
-pub fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
-    if crate::server::admin::admin_logged_in(headers) {
+pub async fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
+    if crate::server::admin::admin_logged_in(headers).await {
         Ok(())
     } else {
         Err(api_error(
@@ -1037,6 +1037,40 @@ pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
         // evicting someone else's failure bucket.
         None => map.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD,
     }
+}
+
+/// Reserve one attempt up front (counts immediately). Credential
+/// checks must reserve before running an expensive KDF / lookup:
+/// check-then-record lets unlimited concurrent guesses all pass the
+/// check before any failure is recorded. On success the caller
+/// clears the bucket (except shared IP buckets for pairing codes,
+/// where clearing would let an attacker reset their own budget).
+pub fn rate_limit_reserve(key: &str, max: usize, window_secs: i64) -> bool {
+    rate_limit_ok(key, max, window_secs)
+}
+
+/// Record one attempt after the fact (quota consumed only once the
+/// operation actually happens, e.g. an AppID was really created).
+pub fn rate_limit_record(key: &str) {
+    rate_limit_record_failure(key);
+}
+
+/// Bounded KDF execution: at most 2 password derivations run at
+/// once, always on a blocking thread, never on an async worker.
+pub async fn kdf_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    let sem = SEM.get_or_init(|| tokio::sync::Semaphore::new(2));
+    let _permit = sem
+        .acquire()
+        .await
+        .map_err(|_| "kdf semaphore closed".to_string())?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("kdf task failed: {e}"))
 }
 
 /// …record only when verification actually failed…

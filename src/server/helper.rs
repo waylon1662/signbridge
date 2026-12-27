@@ -157,11 +157,11 @@ pub(crate) async fn require_portal_or_helper_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    if auth::portal_logged_in(headers) {
+    if auth::portal_logged_in(headers).await {
         return Ok(());
     }
     if presented_token(headers).is_none() {
-        return auth::require_portal_login(headers);
+        return auth::require_portal_login(headers).await;
     }
     require_helper_admin(state, headers).await.map(|_| ())
 }
@@ -176,14 +176,6 @@ async fn login(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let bucket = format!("helper-login:{}", auth::client_ip(&headers));
-    if !auth::rate_limit_check(&bucket, 10, 600) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "尝试太多次，请稍后再试",
-        );
-    }
     let req: LoginRequest = match parse_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -191,8 +183,17 @@ async fn login(
     if req.password.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "请输入管理员密码");
     }
-    if !admin::verify_password(&req.password) {
-        auth::rate_limit_record_failure(&bucket);
+    let bucket = format!("helper-login:{}", auth::client_ip(&headers));
+    if !admin::password_recently_verified(&req.password)
+        && !auth::rate_limit_reserve(&bucket, 10, 600)
+    {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "尝试太多次，请稍后再试",
+        );
+    }
+    if !admin::verify_password_async(&req.password).await {
         return api_error(
             StatusCode::UNAUTHORIZED,
             "admin_password_wrong",
@@ -259,6 +260,13 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(a) => a.map(|(row, _)| row),
         Err(resp) => return resp,
     };
+    // Account row with a missing session blob still exists: report
+    // it (masked) with sessionMissing instead of "no account".
+    let session_missing = account_row.is_none();
+    let account_row = match account_row {
+        Some(row) => Some(row),
+        None => api::primary_account_row(&state).await,
+    };
     let account = account_row.as_ref().map(|row| row.apple_id.clone());
     let account_count = crate::server::db::account_count(&state.db).await;
 
@@ -323,14 +331,15 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     }
 
     let (cert_count, cert_limit, cert_error) = match &account_row {
-        Some(row) => cert_summary(&state, &row.id).await,
-        None => (Value::Null, Value::Null, None),
+        Some(row) if !session_missing => cert_summary(&state, &row.id).await,
+        _ => (Value::Null, Value::Null, None),
     };
     let latest = apple_login::latest_login(&state).await;
     let notices = ops::notices(&state, None).await;
     let transport = ops::transport_mode(&state.db).await;
     Json(json!({
-        "appleIdLoggedIn": account.is_some(),
+        "appleIdLoggedIn": account.is_some() && !session_missing,
+        "sessionMissing": session_missing && account.is_some(),
         "appleId": account.as_deref().map(auth::mask_email),
         "primary": true,
         "accountCount": account_count,
@@ -371,13 +380,21 @@ async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Opti
             Some(auth::PORTAL_BUSY_MESSAGE.to_string()),
         );
     }
-    match onboard::cert_status_value(state).await {
-        Ok(value) => (
+    // Bounded probe: even after the portal-free check above, the
+    // cert query can queue behind another cert query / portal work;
+    // helper status polling must never stall for the full queue wait.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        onboard::cert_status_value(state),
+    )
+    .await
+    {
+        Ok(Ok(value)) => (
             value.get("certCount").cloned().unwrap_or(Value::Null),
             value.get("certLimit").cloned().unwrap_or(Value::Null),
             None,
         ),
-        Err(_) => (
+        _ => (
             Value::Null,
             Value::Null,
             Some("证书状态查询失败，稍后重试".to_string()),

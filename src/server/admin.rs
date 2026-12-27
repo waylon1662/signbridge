@@ -257,6 +257,28 @@ pub fn verify_password(password: &str) -> bool {
     ok
 }
 
+/// True when this exact password was verified moments ago (cache
+/// hit): no KDF and no rate-limit reservation needed.
+pub fn password_recently_verified(password: &str) -> bool {
+    let Some(line) = read_hash_line() else {
+        return false;
+    };
+    let pw_hash = auth::hash_hex(password);
+    let cache = verified_cache().lock().unwrap_or_else(|p| p.into_inner());
+    matches!(cache.as_ref(), Some((l, p, exp)) if l == &line && p == &pw_hash && *exp > auth::now())
+}
+
+/// Async verify: KDF runs bounded on a blocking thread.
+pub async fn verify_password_async(password: &str) -> bool {
+    if password_recently_verified(password) {
+        return true;
+    }
+    let pw = password.to_string();
+    auth::kdf_blocking(move || verify_password(&pw))
+        .await
+        .unwrap_or(false)
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -363,26 +385,30 @@ fn presented_admin_password(headers: &HeaderMap) -> Option<String> {
 
 /// Header/Basic admin auth, failure-rate-limited per client IP just
 /// like the login form (previously this path was unthrottled).
-fn basic_or_header_valid(headers: &HeaderMap) -> bool {
+async fn basic_or_header_valid(headers: &HeaderMap) -> bool {
     let Some(pw) = presented_admin_password(headers) else {
         return false;
     };
+    if password_recently_verified(&pw) {
+        return true;
+    }
     let bucket = format!("admin-cred:{}", auth::client_ip(headers));
-    if !auth::rate_limit_check(&bucket, 10, 600) {
+    // Reserve before the KDF: concurrent guesses cannot all pass a
+    // check-then-record gate.
+    if !auth::rate_limit_reserve(&bucket, 10, 600) {
         return false;
     }
-    if verify_password(&pw) {
+    if verify_password_async(&pw).await {
         auth::rate_limit_clear(&bucket);
         true
     } else {
-        auth::rate_limit_record_failure(&bucket);
         false
     }
 }
 
 /// Built-in-password login via cookie, Basic auth, or header.
-pub fn admin_logged_in(headers: &HeaderMap) -> bool {
-    cookie_valid(headers) || basic_or_header_valid(headers)
+pub async fn admin_logged_in(headers: &HeaderMap) -> bool {
+    cookie_valid(headers) || basic_or_header_valid(headers).await
 }
 
 fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
@@ -457,7 +483,7 @@ async fn verified_own_credential(headers: &HeaderMap) -> bool {
             .map(|s| s.starts_with("Basic "))
             .unwrap_or(false)
     {
-        return basic_or_header_valid(headers);
+        return basic_or_header_valid(headers).await;
     }
     let Some(state) = GATE_STATE.get() else {
         return false;
@@ -508,18 +534,40 @@ async fn csrf_ok(
     if verified_own_credential(&headers).await {
         return true;
     }
-    let expected_host = headers
-        .get("x-sb-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    // Compare hosts ignoring default ports: a proxy may forward
+    // Host: example.com:443 while Origin is https://example.com.
+    fn norm_host(host: &str, scheme: Option<&str>) -> String {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some((name, port)) = host.rsplit_once(':') {
+            let default = matches!(
+                (scheme, port),
+                (Some("https"), "443") | (Some("http"), "80") | (None, "443") | (None, "80")
+            );
+            if default && !name.is_empty() {
+                return name.trim_end_matches('.').to_string();
+            }
+        }
+        host
+    }
+    let expected_host = norm_host(
+        headers
+            .get("x-sb-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        None,
+    );
     let origin_host = headers
         .get(header::ORIGIN)
         .or_else(|| headers.get(header::REFERER))
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split("://").nth(1))
-        .map(|rest| rest.split('/').next().unwrap_or_default().to_ascii_lowercase());
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once("://")?;
+            Some(norm_host(
+                rest.split('/').next().unwrap_or_default(),
+                Some(&scheme.to_ascii_lowercase()),
+            ))
+        });
     match origin_host {
         Some(host) => !expected_host.is_empty() && host == expected_host,
         // No Origin/Referer: only the login form itself is allowed
@@ -591,7 +639,7 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
         .map(|info| info.0.ip());
     auth::normalize_channel(req.headers_mut(), peer);
     let path = req.uri().path().to_string();
-    if is_exempt(&path, req.headers()) || auth::portal_logged_in(req.headers()) {
+    if is_exempt(&path, req.headers()) || auth::portal_logged_in(req.headers()).await {
         if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
             return auth::api_error(
                 StatusCode::FORBIDDEN,
@@ -645,7 +693,10 @@ fn safe_next(next: Option<String>) -> String {
             && !n.chars().any(|c| c.is_control() || c.is_whitespace())
             && !n.to_ascii_lowercase().starts_with("/%2f")
             && !n.to_ascii_lowercase().starts_with("/%5c")
-            && !n.contains(':')
+            // A colon inside the path/query (e.g. ?t=12:30) is a
+            // same-site path, not a scheme: the leading '/' plus
+            // the // and backslash checks already rule out
+            // scheme-relative open redirects.
     };
     match next {
         Some(n) if ok(&n) => n,
@@ -685,7 +736,7 @@ fn page(title: &str, body: &str) -> Html<String> {
 }
 
 async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response {
-    if auth::portal_logged_in(&headers) {
+    if auth::portal_logged_in(&headers).await {
         return Redirect::to(&safe_next(q.next)).into_response();
     }
     let error = if q.error.is_some() {
@@ -712,15 +763,16 @@ async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response
 
 async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
     let bucket = format!("admin-login:{}", auth::client_ip(&headers));
-    if !auth::rate_limit_check(&bucket, 10, 600) {
+    if !password_recently_verified(&form.password)
+        && !auth::rate_limit_reserve(&bucket, 10, 600)
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             page("SignBridge-签名门户", "<p class=\"err\">尝试太多次，请稍后再试 / Too many attempts</p>"),
         )
             .into_response();
     }
-    if !verify_password(&form.password) {
-        auth::rate_limit_record_failure(&bucket);
+    if !verify_password_async(&form.password).await {
         return Redirect::to("/login?error=1").into_response();
     }
     auth::rate_limit_clear(&bucket);
@@ -736,7 +788,7 @@ async fn logout(headers: HeaderMap) -> Response {
     // cookie. /logout is gate-exempt, so an unauthenticated cross-site
     // POST must not be able to kick the admin out globally; it just
     // clears the caller's own (absent/invalid) cookie.
-    if admin_logged_in(&headers) || auth::portal_logged_in(&headers) {
+    if admin_logged_in(&headers).await || auth::portal_logged_in(&headers).await {
         bump_session_epoch();
     }
     let secure = if auth::is_https_request(&headers) { "; Secure" } else { "" };
@@ -778,22 +830,30 @@ async fn change_page(Query(q): Query<LoginQuery>) -> Response {
 
 async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Response {
     let bucket = format!("admin-change:{}", auth::client_ip(&headers));
-    if !auth::rate_limit_check(&bucket, 10, 600) {
+    if !password_recently_verified(&form.current)
+        && !auth::rate_limit_reserve(&bucket, 10, 600)
+    {
         return Redirect::to("/admin/password?error=1").into_response();
     }
     // Exact passwords, no trimming.
     let new = form.new_password.as_str();
-    if !verify_password(&form.current) {
-        auth::rate_limit_record_failure(&bucket);
+    if !verify_password_async(&form.current).await {
         return Redirect::to("/admin/password?error=1").into_response();
     }
+    // Current password proven: the reservation is not a failure.
+    auth::rate_limit_clear(&bucket);
     if new.chars().count() < MIN_NEW_PASSWORD_LEN
         || new != form.confirm.as_str()
         || new == form.current.as_str()
     {
         return Redirect::to("/admin/password?error=1").into_response();
     }
-    match write_hash_line(&make_hash_line(new)) {
+    let new_owned = new.to_string();
+    let hash_line = match auth::kdf_blocking(move || make_hash_line(&new_owned)).await {
+        Ok(line) => line,
+        Err(_) => return Redirect::to("/admin/password?error=1").into_response(),
+    };
+    match write_hash_line(&hash_line) {
         Ok(()) => {
             bump_session_epoch();
             auth::rate_limit_clear(&bucket);
@@ -831,6 +891,10 @@ mod tests {
         assert_eq!(safe_next(Some("/%5cevil.example".into())), "/");
         assert_eq!(safe_next(Some("https://evil.example".into())), "/");
         assert_eq!(safe_next(Some("/a b".into())), "/");
+        assert_eq!(
+            safe_next(Some("/queue?t=12:30".into())),
+            "/queue?t=12:30"
+        );
         assert_eq!(safe_next(None), "/");
     }
 
