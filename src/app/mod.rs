@@ -14,7 +14,7 @@ use leptos_router::{
 const PORTAL_I18N_JS: &str = r#"
 (function () {
   var dict = {
-    "JAS 签名门户": "JAS Signing Portal",
+    "SignBridge-签名门户": "SignBridge - Signing Portal", "浅色": "Light", "深色": "Dark",
     "概览": "Overview", "设备": "Devices", "账号": "Accounts",
     "队列": "Queue", "设置": "Settings", "页面未找到。": "Page not found.",
     "自动续签，省心省力": "Auto-refresh, worry-free",
@@ -43,6 +43,7 @@ const PORTAL_I18N_JS: &str = r#"
     document.documentElement.lang = "en";
   }
   function bind() {
+    document.title = lang === "en" ? "SignBridge - Signing Portal" : "SignBridge-签名门户";
     var btn = document.getElementById("btn-lang");
     if (btn) {
       btn.textContent = lang === "en" ? "中文" : "English";
@@ -59,6 +60,37 @@ const PORTAL_I18N_JS: &str = r#"
 })();
 "#;
 
+/// 门户浅色/深色切换：localStorage sb-theme 记住选择（与向导共用），
+/// 没选过跟系统 prefers-color-scheme。head 里先跑一遍防闪烁。
+const THEME_INIT_JS: &str = r#"
+(function () {
+  var t = localStorage.getItem("sb-theme");
+  if (t !== "light" && t !== "dark")
+    t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", t);
+})();
+"#;
+
+const THEME_JS: &str = r#"
+(function () {
+  function cur() { return document.documentElement.getAttribute("data-theme") || "dark"; }
+  function bind() {
+    var btn = document.getElementById("btn-theme");
+    if (!btn) return;
+    function label() { btn.textContent = cur() === "dark" ? "浅色" : "深色"; }
+    label();
+    btn.onclick = function () {
+      var next = cur() === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("sb-theme", next);
+      label();
+    };
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind);
+  else bind();
+})();
+"#;
+
 pub fn shell(options: LeptosOptions) -> impl IntoView {
     view! {
         <!DOCTYPE html>
@@ -66,6 +98,8 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
             <head>
                 <meta charset="utf-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1" />
+                <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+                <script inner_html=THEME_INIT_JS></script>
                 <AutoReload options=options.clone() />
                 <HydrationScripts options />
                 <MetaTags />
@@ -73,6 +107,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
             <body>
                 <App />
                 <script inner_html=PORTAL_I18N_JS></script>
+                <script inner_html=THEME_JS></script>
             </body>
         </html>
     }
@@ -84,11 +119,11 @@ pub fn App() -> impl IntoView {
 
     view! {
         <Stylesheet id="leptos" href="/pkg/jas.css" />
-        <Title text="JAS 签名门户" />
+        <Title text="SignBridge-签名门户" />
 
         <Router>
             <nav class="nav">
-                <span class="nav-brand">"JAS"</span>
+                <span class="nav-brand">"SignBridge"</span>
                 <A href="/" attr:class="nav-link">
                     "概览"
                 </A>
@@ -105,6 +140,7 @@ pub fn App() -> impl IntoView {
                     "设置"
                 </A>
                 <button id="btn-lang" class="nav-link" type="button">"English"</button>
+                <button id="btn-theme" class="nav-link" type="button">"浅色"</button>
             </nav>
             <main class="main-content">
                 <Routes fallback=|| view! { <p class="error">"页面未找到。"</p> }>
