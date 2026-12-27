@@ -121,7 +121,7 @@ fn portal_error(context: &str, err: impl std::fmt::Display) -> Response {
 // Account / session helpers (same pattern as the Leptos server functions)
 // ---------------------------------------------------------------------------
 
-async fn first_account(state: &AppState) -> Result<Option<(AccountRow, Vec<u8>)>, Response> {
+pub(crate) async fn first_account(state: &AppState) -> Result<Option<(AccountRow, Vec<u8>)>, Response> {
     let rows = db::list_accounts(&state.db)
         .await
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
@@ -142,7 +142,7 @@ async fn first_account(state: &AppState) -> Result<Option<(AccountRow, Vec<u8>)>
     }
 }
 
-async fn dev_session(
+pub(crate) async fn dev_session(
     state: &AppState,
     row: &AccountRow,
     encrypted_spd: &[u8],
@@ -168,7 +168,7 @@ fn pick_team(teams: Vec<DeveloperTeam>, preferred_id: Option<&str>) -> Option<De
     teams.into_iter().next()
 }
 
-async fn fetch_team(
+pub(crate) async fn fetch_team(
     session: &mut DeveloperSession,
     row: &AccountRow,
 ) -> Result<DeveloperTeam, Response> {
@@ -598,7 +598,7 @@ async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: P
 
 /// Sign an uploaded IPA with the stored account and write `signed.ipa`
 /// into the job directory. Returns the signed bundle identifier.
-async fn sign_ipa(state: &AppState, ipa_path: &PathBuf, dir: &PathBuf) -> Result<String, String> {
+pub(crate) async fn sign_ipa(state: &AppState, ipa_path: &PathBuf, dir: &PathBuf) -> Result<String, String> {
     let (row, encrypted_spd) = first_account(state)
         .await
         .map_err(|_| "failed to load account".to_string())?
