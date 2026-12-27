@@ -46,3 +46,158 @@ pub fn validate_export_password(pw: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---- 路由：POST /admin/backup/export ----
+// 只认管理员：门禁 gate 不给 helper 令牌放行此路径，处理函数再验
+// portal_logged_in（管理员密码/反代登录/管理通道），helper 令牌单独
+// 拿来会被拒。导出包用导出密码派生密钥 AES-GCM 加密（复用 crypto），
+// 包内是数据目录文件原样（登录态/配对本已加密落盘）。
+
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::server::{auth, crypto::Crypto, state::AppState};
+
+#[derive(Deserialize)]
+struct ExportRequest {
+    password: String,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/admin/backup/export", post(export_backup))
+        .with_state(state)
+}
+
+fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
+    let mut state = Sha256::digest([salt, password.as_bytes()].concat()).to_vec();
+    for _ in 1..210_000u32 {
+        let mut h = Sha256::new();
+        h.update(&state);
+        h.update(salt);
+        state = h.finalize().to_vec();
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&state[..32]);
+    key
+}
+
+fn collect_files(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, base, out);
+        } else if let Ok(rel) = path.strip_prefix(base) {
+            let name = rel.to_string_lossy().replace('\\', "/");
+            // 跳过 sqlite 临时文件与导出临时包
+            if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with(".tmp") {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                out.push((name, bytes));
+            }
+        }
+    }
+}
+
+async fn export_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ExportRequest>,
+) -> Response {
+    if let Err(resp) = auth::require_portal_login(&headers) {
+        return resp;
+    }
+    if let Err(msg) = validate_export_password(&req.password) {
+        return auth::api_error(StatusCode::BAD_REQUEST, "weak_export_password", &msg);
+    }
+    let db_path = std::path::PathBuf::from(&state.config.storage.database_path);
+    let data_dir = db_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let mut files = Vec::new();
+    collect_files(&data_dir, &data_dir, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let total: usize = files.iter().map(|(_, b)| b.len()).sum();
+    if total > 200 * 1024 * 1024 {
+        return auth::api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup_too_large",
+            "数据目录超过 200MB，先清理旧签名包再导出",
+        );
+    }
+    let manifest = BackupManifest {
+        version: BACKUP_FORMAT_VERSION,
+        created_at_unix: chrono::Utc::now().timestamp(),
+        device_count: files.iter().filter(|(n, _)| n.contains("pairing")).count(),
+        has_login_state: !files.is_empty(),
+    };
+    // 明文包：manifest JSON + 每文件 (路径长/路径/内容长/内容)
+    let mut plain = Vec::new();
+    let manifest_json = serde_json::json!({
+        "version": manifest.version,
+        "createdAtUnix": manifest.created_at_unix,
+        "deviceCount": manifest.device_count,
+        "hasLoginState": manifest.has_login_state,
+        "files": files.iter().map(|(n, b)| serde_json::json!({"path": n, "size": b.len()})).collect::<Vec<_>>(),
+    })
+    .to_string();
+    plain.extend_from_slice(&(manifest_json.len() as u32).to_le_bytes());
+    plain.extend_from_slice(manifest_json.as_bytes());
+    for (name, bytes) in &files {
+        plain.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        plain.extend_from_slice(name.as_bytes());
+        plain.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        plain.extend_from_slice(bytes);
+    }
+    use rand::RngCore;
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let cipher = Crypto::new(derive_key(&req.password, &salt));
+    let encrypted = cipher.encrypt(&plain);
+    let mut out = Vec::with_capacity(5 + 16 + encrypted.len());
+    out.extend_from_slice(b"SBBK1");
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&encrypted);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"signbridge-backup.sbbk\"",
+            ),
+        ],
+        out,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_password_min_length() {
+        assert!(validate_export_password("short").is_err());
+        assert!(validate_export_password("long-enough").is_ok());
+    }
+
+    #[test]
+    fn derive_key_stable_and_salted() {
+        let a = derive_key("password-123", &[1u8; 16]);
+        assert_eq!(a, derive_key("password-123", &[1u8; 16]));
+        assert_ne!(a, derive_key("password-123", &[2u8; 16]));
+        assert_ne!(a, derive_key("password-124", &[1u8; 16]));
+    }
+}

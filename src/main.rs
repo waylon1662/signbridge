@@ -106,7 +106,8 @@ async fn main() {
         let api_router = jas::server::api::router(app_state.clone())
             .merge(jas::server::onboard::router(app_state.clone()))
             .merge(jas::server::helper::router(app_state.clone()))
-            .merge(jas::server::admin::router());
+            .merge(jas::server::admin::router())
+            .merge(jas::server::backup_export::router(app_state.clone()));
         let leptos_router = Router::new()
             .leptos_routes_with_context(
                 &leptos_options,

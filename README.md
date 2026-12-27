@@ -11,8 +11,14 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
 | 服务器端 SignBridge | 本仓库（master 分支） | 签名、向导、配对与设备令牌 |
 | BridgeHelper-桥助手（电脑端） | [sidebridge 仓库 `tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) | 首次接入连线生成双配对并上传本服务器 |
 
-首次接入：部署本仓库 → 打开网页向导看配对码 → 电脑跑BridgeHelper-桥助手上传 →
-网页登录 Apple ID、注册 team、签名 → 安装。每人自建服务器，不要共用。
+新流程五步：① 部署本仓库 ② 打开 BridgeHelper-桥助手输服务器地址和管理员密码
+连接（记住登录态 30 天，过期重输管理员密码）③ 主页点「首次接入」插线生成双配对
+④ 向导里登录 Apple ID、注册 team、签名 ⑤ USB 安装并写双配对进 App。
+网页向导 `/onboard` 保留备用。每人自建服务器，不要共用。
+免费账号限制：最多同时装 3 个侧载应用、10 个 App ID/7 天、最多 3 台设备、2 张证书，
+证书满再签会撤销旧证书。双路传输：直连 lockdownd 62078 优先、失败回退回环 49152。
+备份导出：`POST /admin/backup/export` 只认管理员（不认小助手令牌），
+导出密码派生密钥加密数据目录，换 VPS 迁移用。
 
 ### 我们的改动
 
@@ -69,9 +75,17 @@ stay on the server; the phone never logs in with an Apple ID.
 | SignBridge server | This repo (`master` branch) | Signing, wizard, pairings and device tokens |
 | Desktop helper | [`tools/sidebridge-helper/`](https://github.com/waylon1662/sidebridge/tree/develop/tools/sidebridge-helper) in the sidebridge repo | First setup over cable: generates both pairing files and uploads them here |
 
-First setup: deploy this repo → open the web wizard for the pairing code →
-run the desktop helper to upload → log in with Apple ID, register the team and sign
-in the wizard → install. Everyone self-hosts; do not share someone else's server.
+New five-step flow: 1) deploy this repo; 2) open BridgeHelper and connect with
+the server address + admin password (sign-in remembered for 30 days, then
+re-enter the admin password); 3) tap First-time setup and plug in the phone to
+generate both pairings; 4) sign in with Apple ID, register the team and sign in
+the wizard; 5) install over USB with both pairings injected. The web wizard at
+`/onboard` remains as a backup. Everyone self-hosts; do not share someone else's
+server. Free-account limits: at most 3 sideloaded apps at once, 10 App IDs per
+7 days, 3 devices, 2 certificates; signing with full certificates revokes an old
+one. Dual transport: direct lockdownd 62078 first, loopback 49152 fallback.
+Backup export: `POST /admin/backup/export`, admin only (helper tokens rejected),
+data directory encrypted with a key derived from the export password.
 
 ### Our changes
 
