@@ -203,7 +203,7 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
     // Public helper access creates sessions without portal login, so
     // throttle creation per source IP.
     let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("session:{ip}"), 10, 3600) {
+    if !auth::rate_limit_ok(&format!("session:{ip}"), 30, 3600) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -282,7 +282,7 @@ async fn code_verify(
     body: axum::body::Bytes,
 ) -> Response {
     let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("code:{ip}"), 10, 600) {
+    if !auth::rate_limit_ok(&format!("code:{ip}"), 20, 600) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -420,7 +420,7 @@ async fn pairing_session(
             "缺少一次性配对码（X-Onboard-Code）",
         ));
     };
-    if !auth::rate_limit_ok(&format!("code:{ip}"), 10, 600) {
+    if !auth::rate_limit_ok(&format!("code:{ip}"), 20, 600) {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",

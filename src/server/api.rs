@@ -795,7 +795,8 @@ async fn sidebridge_status(state: &AppState) -> Value {
             .fetch_optional(&state.db)
             .await
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|t| *t > 0);
     json!({
         "ipaPresent": tokio::fs::metadata(sidebridge_ipa_path(state)).await.is_ok(),
         "lastSignedAt": last_signed_at,
