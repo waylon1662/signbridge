@@ -35,7 +35,9 @@ WORKDIR /var/lib/jas
 VOLUME /var/lib/jas
 EXPOSE 3000
 # slim has no curl/wget; bash /dev/tcp against the public
-# /version endpoint (default bind 127.0.0.1:3000).
+# /version endpoint. Bind port is config-dependent (default
+# 3000, deployed jas.toml uses 18786): try both, or set
+# JAS_HEALTH_PORT to pin one.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000 && printf "GET /version HTTP/1.0\r\n\r\n" >&3 && head -1 <&3 | grep -q " 200 "' || exit 1
+    CMD bash -c 'for p in ${JAS_HEALTH_PORT:-18786} 3000; do exec 3<>/dev/tcp/127.0.0.1/$p 2>/dev/null && printf "GET /version HTTP/1.0\r\n\r\n" >&3 && head -1 <&3 | grep -q " 200 " && exit 0; done; exit 1'
 CMD ["jas"]
