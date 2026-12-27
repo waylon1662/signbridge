@@ -448,7 +448,7 @@ pub async fn get_dev_session(
     ))
 }
 
-fn create_ipa(app_path: &Path) -> anyhow::Result<Vec<u8>> {
+pub fn create_ipa(app_path: &Path) -> anyhow::Result<Vec<u8>> {
     let app_name = app_path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("app_path has no filename"))?

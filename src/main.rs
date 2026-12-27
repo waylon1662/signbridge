@@ -96,7 +96,10 @@ async fn main() {
     {
         let state = app_state.clone();
         let leptos_options = leptos_options.clone();
-        let app = Router::new()
+        // SideBridge REST API (/status, /refresh-profiles, /sign) shares the
+        // listener with the portal; clients reach it via Tailscale Serve.
+        let api_router = jas::server::api::router(app_state.clone());
+        let leptos_router = Router::new()
             .leptos_routes_with_context(
                 &leptos_options,
                 routes,
@@ -110,6 +113,7 @@ async fn main() {
             )
             .fallback(leptos_axum::file_and_error_handler(jas::app::shell))
             .with_state(leptos_options);
+        let app = api_router.merge(leptos_router);
 
         info!("Listening on http://{addr}");
         let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
