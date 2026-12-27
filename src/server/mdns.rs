@@ -138,9 +138,18 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
         if recent.contains_key(&key) {
             return;
         }
-        if recent.len() < 512 {
-            recent.insert(key, now);
+        if recent.len() >= 512 {
+            // Evict the oldest instead of letting a flood of new
+            // keys bypass dedupe entirely.
+            if let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+            {
+                recent.remove(&oldest);
+            }
         }
+        recent.insert(key, now);
     }
 
     let devices = match db::list_devices(&state.db).await {
@@ -151,6 +160,19 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
         }
     };
 
+    // Drop cached plaintext pairing for deleted devices.
+    {
+        let live: std::collections::HashSet<&str> =
+            devices.iter().map(|d| d.id.as_str()).collect();
+        pairing_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| live.contains(id.as_str()));
+        fullname_devices()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, id| live.contains(id.as_str()));
+    }
     for device in devices {
         use sha2::Digest;
         let blob_hash: [u8; 32] =

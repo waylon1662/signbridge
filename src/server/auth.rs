@@ -606,6 +606,9 @@ const METADATA_IPS: &[&str] = &["169.254.169.254", "100.100.100.200", "fd00:ec2:
 /// fragment, https unless loopback, never a cloud-metadata address.
 pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
     let url = raw.trim();
+    if url.len() > 2048 {
+        return Err("Anisette 地址太长".into());
+    }
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| "Anisette 地址须以 https:// 开头".to_string())?;
@@ -972,27 +975,27 @@ fn attempts() -> &'static [Mutex<HashMap<String, Vec<i64>>>; RATE_LIMIT_SHARDS] 
     ATTEMPTS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))
 }
 
-fn shard_for(key: &str) -> &'static Mutex<HashMap<String, Vec<i64>>> {
+fn shard_for(key: &str) -> (usize, &'static Mutex<HashMap<String, Vec<i64>>>) {
     // FNV-1a; only spreads keys across shards, not a security hash.
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in key.as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    &attempts()[(hash as usize) % RATE_LIMIT_SHARDS]
+    let idx = (hash as usize) % RATE_LIMIT_SHARDS;
+    (idx, &attempts()[idx])
 }
 
 /// Amortized per-shard cleanup: full prune at most once a minute per
 /// shard (plus whenever the shard is at capacity), never on every
 /// call, so key-spraying cannot force O(n) work per request or evict
 /// live buckets — a full shard refuses *new* keys instead.
-fn maybe_prune(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
+fn maybe_prune(shard_idx: usize, map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
     static LAST_PRUNE: OnceLock<[std::sync::atomic::AtomicI64; RATE_LIMIT_SHARDS]> =
         OnceLock::new();
     let last = LAST_PRUNE
         .get_or_init(|| std::array::from_fn(|_| std::sync::atomic::AtomicI64::new(0)));
-    // Shard identity is by pointer offset into the static array.
-    let idx = (map as *const _ as usize % RATE_LIMIT_SHARDS).min(RATE_LIMIT_SHARDS - 1);
+    let idx = shard_idx.min(RATE_LIMIT_SHARDS - 1);
     let now = now();
     let due = now - last[idx].load(std::sync::atomic::Ordering::Relaxed) >= 60;
     if due || map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
@@ -1008,8 +1011,9 @@ fn maybe_prune(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
 /// For quotas where every call counts (session creation, Apple-login
 /// starts). Credential checks use the failure-only trio below.
 pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
-    let mut map = shard_for(key).lock().unwrap_or_else(|p| p.into_inner());
-    maybe_prune(&mut map, now() - window_secs.max(3600));
+    let (idx, shard) = shard_for(key);
+    let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(idx, &mut map, now() - window_secs.max(3600));
     if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
         return false;
     }
@@ -1025,8 +1029,9 @@ pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
 
 /// Failure-only limiting: peek before verifying a credential…
 pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
-    let mut map = shard_for(key).lock().unwrap_or_else(|p| p.into_inner());
-    maybe_prune(&mut map, now() - window_secs.max(3600));
+    let (idx, shard) = shard_for(key);
+    let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(idx, &mut map, now() - window_secs.max(3600));
     let cutoff = now() - window_secs;
     match map.get_mut(key) {
         Some(entry) => {
@@ -1064,9 +1069,11 @@ where
 {
     static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let sem = SEM.get_or_init(|| tokio::sync::Semaphore::new(2));
-    let _permit = sem
-        .acquire()
+    // Bounded queue: an unbounded wait would pile up futures
+    // holding password copies behind two running derivations.
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire())
         .await
+        .map_err(|_| "kdf queue timeout".to_string())?
         .map_err(|_| "kdf semaphore closed".to_string())?;
     tokio::task::spawn_blocking(f)
         .await
@@ -1075,17 +1082,26 @@ where
 
 /// …record only when verification actually failed…
 pub fn rate_limit_record_failure(key: &str) {
-    let mut map = shard_for(key).lock().unwrap_or_else(|p| p.into_inner());
-    maybe_prune(&mut map, now() - 3600);
+    let (idx, shard) = shard_for(key);
+    let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(idx, &mut map, now() - 3600);
     if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
         return;
     }
-    map.entry(key.to_string()).or_default().push(now());
+    let entry = map.entry(key.to_string()).or_default();
+    // Longest quota window is 7 days (AppID creation); never let a
+    // single bucket grow without bound between prunes.
+    let cutoff = now() - 7 * 86400;
+    entry.retain(|t| *t > cutoff);
+    if entry.len() < 10_000 {
+        entry.push(now());
+    }
 }
 
 /// …and clear the bucket on success.
 pub fn rate_limit_clear(key: &str) {
     shard_for(key)
+        .1
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(key);

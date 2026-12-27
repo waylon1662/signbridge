@@ -528,6 +528,19 @@ async fn csrf_ok(
     if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
+    // Body-credential endpoints used by the non-browser helper:
+    // they authenticate inside the handler, rely on no ambient
+    // cookie/channel auth, and set no cookie, so a cross-site form
+    // gains nothing and a missing Origin must not block the helper.
+    if matches!(
+        path.as_str(),
+        "/helper/api/login"
+            | "/onboard/api/code-verify"
+            | "/onboard/api/pairing"
+            | "/device/pairing"
+    ) {
+        return true;
+    }
     // Own-credential exemption only for a credential that actually
     // verifies; a bogus header must not disable the origin check.
     // (Owned headers/method: &Request is not Send across the await.)
@@ -602,7 +615,7 @@ fn add_security_headers(resp: &mut Response, path: &str) {
 /// Exempt paths keep their own scoped credentials. Also the single
 /// place the request channel is classified from the peer IP.
 /// Wrapped in a global concurrency cap + overall timeout so a
-/// flood of slow requests cannot exhaust the process (15 minutes
+/// flood of slow requests cannot exhaust the process (30 minutes
 /// leaves room for a 512MB upload on a slow link).
 pub async fn gate(req: Request, next: Next) -> Response {
     static SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -618,7 +631,7 @@ pub async fn gate(req: Request, next: Next) -> Response {
         );
     };
     match tokio::time::timeout(
-        std::time::Duration::from_secs(15 * 60),
+        std::time::Duration::from_secs(30 * 60),
         gate_inner(req, next),
     )
     .await
@@ -843,6 +856,7 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
     // Current password proven: the reservation is not a failure.
     auth::rate_limit_clear(&bucket);
     if new.chars().count() < MIN_NEW_PASSWORD_LEN
+        || new.len() > 1024
         || new != form.confirm.as_str()
         || new == form.current.as_str()
     {

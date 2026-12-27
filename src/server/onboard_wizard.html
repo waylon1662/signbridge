@@ -108,6 +108,10 @@ try {
   if (!code) code = sessionStorage.getItem('sb-onboard-code') || '';
   if (token) sessionStorage.setItem('sb-onboard-token', token);
   if (code) sessionStorage.setItem('sb-onboard-code', code);
+  // Keep the session token/code out of history and screenshots.
+  if (params.has('token') || params.has('code')) {
+    history.replaceState(null, '', location.pathname);
+  }
 } catch (e) {}
 if (params.get('token') || params.get('code')) history.replaceState(null, '', '/onboard');
 function storeSession() {

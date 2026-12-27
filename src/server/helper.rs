@@ -183,6 +183,9 @@ async fn login(
     if req.password.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "请输入管理员密码");
     }
+    if req.password.len() > 1024 {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "管理员密码太长");
+    }
     let bucket = format!("helper-login:{}", auth::client_ip(&headers));
     if !admin::password_recently_verified(&req.password)
         && !auth::rate_limit_reserve(&bucket, 10, 600)
@@ -633,13 +636,6 @@ async fn apple_login_begin(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if !auth::rate_limit_ok(&format!("apple-login:helper:{token_id}"), 10, 600) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "Apple ID 登录尝试太频繁，稍后再试",
-        );
-    }
     let req: AppleLoginRequest = match parse_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -650,6 +646,16 @@ async fn apple_login_begin(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "请填写 Apple ID 和密码",
+        );
+    }
+    if apple_id.len() > 254 || req.password.len() > 1024 {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "Apple ID 或密码太长");
+    }
+    if !auth::rate_limit_ok(&format!("apple-login:helper:{token_id}"), 10, 600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Apple ID 登录尝试太频繁，稍后再试",
         );
     }
     // Password goes straight into the login core; never stored/logged.
@@ -690,8 +696,16 @@ async fn apple_login_2fa(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = require_helper_admin(&state, &headers).await {
-        return resp;
+    let token_id = match require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if !auth::rate_limit_ok(&format!("apple-2fa:helper:{token_id}"), 60, 600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "双重认证操作太频繁，稍后再试",
+        );
     }
     let req: AppleLogin2faRequest = match parse_body(&body) {
         Ok(r) => r,

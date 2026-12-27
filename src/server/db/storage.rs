@@ -177,7 +177,7 @@ impl DbStorage {
         &self,
         key: &str,
         value: Option<&str>,
-    ) -> Result<(bool, u64), rootcause::Report> {
+    ) -> Result<(bool, u64, u64), rootcause::Report> {
         let encoded = value.map(|v| encode_value(&self.crypto, key, v));
         // Bump first: any older queued job for this key is now
         // stale and will skip its SQL when it finally runs.
@@ -193,7 +193,7 @@ impl DbStorage {
             version,
             generation,
         )?;
-        Ok((done, version))
+        Ok((done, version, generation))
     }
 
     fn read_through(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
@@ -214,10 +214,12 @@ impl DbStorage {
 
 type BlockingJob = Box<dyn FnOnce() + Send>;
 
-fn blocking_sender() -> &'static std::sync::mpsc::Sender<BlockingJob> {
-    static SENDER: OnceLock<std::sync::mpsc::Sender<BlockingJob>> = OnceLock::new();
+fn blocking_sender() -> &'static std::sync::mpsc::SyncSender<BlockingJob> {
+    static SENDER: OnceLock<std::sync::mpsc::SyncSender<BlockingJob>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<BlockingJob>();
+        // Bounded: a stuck worker must not accumulate an
+        // unbounded queue of jobs holding secret values.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BlockingJob>(64);
         let rx = Arc::new(Mutex::new(rx));
         // One worker: FIFO order means a later delete always
         // runs after (and beats) an earlier store.
@@ -281,8 +283,8 @@ where
         let _ = reply_tx.send(result);
     });
     blocking_sender()
-        .send(job)
-        .map_err(|_| rootcause::report!("DbStorage blocking pool unavailable"))?;
+        .try_send(job)
+        .map_err(|_| rootcause::report!("DbStorage blocking pool unavailable or full"))?;
     match reply_rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(rootcause::report!("DbStorage operation failed: {e}")),
@@ -334,9 +336,11 @@ impl SideloadingStorage for DbStorage {
         let scoped = self.scoped_key(key);
         // Write through first: a failed DB write must not leave the
         // cache claiming a value that was never persisted.
-        let (_, version) = self.write_through(&scoped, Some(value))?;
+        let (_, version, generation) = self.write_through(&scoped, Some(value))?;
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.version_of(&scoped) == version {
+        // Generation too: an evict during the write must not be
+        // undone by this cache backfill.
+        if cache.version_of(&scoped) == version && cache.generation == generation {
             cache.values.insert(scoped, value.to_string());
         }
         Ok(())
@@ -352,16 +356,18 @@ impl SideloadingStorage for DbStorage {
         }
         // Cache miss: verify against the DB (another writer may have
         // stored it after this instance loaded) before answering.
-        let version_before = {
+        let (version_before, generation_before) = {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.version_of(&scoped)
+            (cache.version_of(&scoped), cache.generation)
         };
         match self.read_through(&scoped)? {
             Some(v) => {
                 let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                 // Only backfill if nobody mutated the key while
                 // the read was in flight.
-                if cache.version_of(&scoped) == version_before {
+                if cache.version_of(&scoped) == version_before
+                    && cache.generation == generation_before
+                {
                     cache.values.insert(scoped, v.clone());
                 }
                 Ok(Some(v))
@@ -372,9 +378,9 @@ impl SideloadingStorage for DbStorage {
 
     fn delete(&self, key: &str) -> Result<bool, rootcause::Report> {
         let scoped = self.scoped_key(key);
-        let (existed_in_db, version) = self.write_through(&scoped, None)?;
+        let (existed_in_db, version, generation) = self.write_through(&scoped, None)?;
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = if cache.version_of(&scoped) == version {
+        let removed = if cache.version_of(&scoped) == version && cache.generation == generation {
             cache.values.remove(&scoped).is_some()
         } else {
             false

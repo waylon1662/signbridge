@@ -145,6 +145,18 @@ pub async fn begin_login(
         }
     }
     let mut slot = SlotGuard(true);
+    // An uncollected successful login must not be superseded into
+    // oblivion: its account row is only written on collection.
+    {
+        let logins = state.pending_logins.lock().await;
+        for old in logins.values() {
+            if matches!(&*old.result.lock().await, Some(Ok(_))) {
+                return Err(
+                    "上一次登录已成功但还没确认，请先查看登录状态再重试".to_string()
+                );
+            }
+        }
+    }
     let generation = login_generation()
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
@@ -382,6 +394,13 @@ pub async fn begin_login(
                                 } else {
                                     action
                                 };
+                                if matches!(
+                                    action,
+                                    Some(TwoFactorAction::Abort) | None
+                                ) {
+                                    // No stale prompt after timeout/abort.
+                                    *pending_clone.prompt.lock().unwrap() = None;
+                                }
                                 if !matches!(action, Some(TwoFactorAction::Abort) | None) {
                                     // Re-acquire before talking to Apple
                                     // again; bounded queue wait.

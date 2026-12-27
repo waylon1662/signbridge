@@ -191,6 +191,7 @@ pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
             .execute(&mut *conn)
             .await
             .map_err(|e| e.to_string())?;
+        let inner: Result<(), String> = async {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT value FROM ops_state WHERE key = ?")
                 .bind("client_refresh_failures")
@@ -216,11 +217,22 @@ pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
-        sqlx::query("COMMIT")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| e.to_string())?;
         Ok(())
+        }
+        .await;
+        // Never return a pooled connection with an open
+        // transaction: roll back on any inner failure.
+        match inner {
+            Ok(()) => sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
     }
     .await;
     if let Err(e) = result {

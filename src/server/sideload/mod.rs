@@ -912,7 +912,25 @@ fn add_to_zip<W: Write + std::io::Seek>(
     prefix: &str,
     root: &Path,
 ) -> anyhow::Result<()> {
+    add_to_zip_inner(zip, dir, prefix, root, 0, &mut 0usize)
+}
+
+fn add_to_zip_inner<W: Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    dir: &Path,
+    prefix: &str,
+    root: &Path,
+    depth: usize,
+    count: &mut usize,
+) -> anyhow::Result<()> {
+    if depth > 32 {
+        return Err(anyhow::anyhow!("app bundle nesting too deep"));
+    }
     for entry in std::fs::read_dir(dir)? {
+        *count += 1;
+        if *count > 20_000 {
+            return Err(anyhow::anyhow!("app bundle has too many files"));
+        }
         let entry = entry?;
         let path = entry.path();
         let name = path.file_name().unwrap().to_string_lossy();
@@ -960,7 +978,7 @@ fn add_to_zip<W: Write + std::io::Seek>(
         if file_type.is_dir() {
             zip.add_directory(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to add directory to IPA zip: {e}"))?;
-            add_to_zip(zip, &path, &zip_path, root)?;
+            add_to_zip_inner(zip, &path, &zip_path, root, depth + 1, count)?;
         } else {
             zip.start_file(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to start file in IPA zip: {e}"))?;
@@ -1051,13 +1069,22 @@ fn read_ipa_info_from<R: std::io::Read + std::io::Seek>(reader: R) -> anyhow::Re
         .and_then(|v| v.as_string())
         .ok_or_else(|| anyhow::anyhow!("CFBundleIdentifier missing"))?
         .to_string();
+    if bundle_id.is_empty()
+        || bundle_id.len() > 255
+        || bundle_id.chars().any(|c| c.is_control())
+    {
+        return Err(anyhow::anyhow!("CFBundleIdentifier invalid"));
+    }
 
     let display_name = dict
         .get("CFBundleDisplayName")
         .and_then(|v| v.as_string())
         .or_else(|| dict.get("CFBundleName").and_then(|v| v.as_string()))
         .unwrap_or(&bundle_id)
-        .to_string();
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
 
     let version = dict
         .get("CFBundleShortVersionString")
@@ -1186,13 +1213,21 @@ pub async fn install_ipa(
     info!("Zipping {} into {}", app_name, ipa_name);
     progress_cb(0, "zipping");
     let tmp_ipa = std::env::temp_dir().join(format!("sb-install-{}.ipa", uuid::Uuid::new_v4()));
-    let ipa_size = tokio::task::spawn_blocking({
+    let ipa_size = match tokio::task::spawn_blocking({
         let signed_path = signed_path.clone();
         let tmp_ipa = tmp_ipa.clone();
         move || create_ipa_file(&signed_path, &tmp_ipa)
     })
     .await
-    .map_err(|e| anyhow::anyhow!("zip task panicked: {e}"))??;
+    .map_err(|e| anyhow::anyhow!("zip task panicked: {e}"))
+    .and_then(|r| r)
+    {
+        Ok(size) => size,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_ipa).await;
+            return Err(e);
+        }
+    };
     info!("IPA size: {} B", ipa_size);
 
     let upload_result = stage(15 * 60, "AFC upload + install", async {

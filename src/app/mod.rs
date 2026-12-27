@@ -541,7 +541,13 @@ pub async fn register_device(
         .await
         .map_err(|e| ServerFnError::new(format!("设备连接失败：{e}")))?;
 
-    let udid = udid.trim().to_uppercase();
+    let udid = crate::server::auth::normalize_udid(&udid)
+        .ok_or_else(|| ServerFnError::new("设备返回的 UDID 格式不对"))?;
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
     let encrypted = state.crypto.encrypt_with_context(
         &crate::server::crypto::ctx_device_pairing(&udid),
         &pairing_bytes,
@@ -586,7 +592,11 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     if let Some(device) = device {
-        crate::server::api::purge_sign_jobs_for_udid(&device.udid);
+        // A sign job may have started during the delete; never
+        // purge a running job's directory under it.
+        if !crate::server::api::active_sign_job_for_udid(&device.udid) {
+            crate::server::api::purge_sign_jobs_for_udid(&device.udid);
+        }
     }
     for path in &ipa_paths {
         remove_unshared_ipa_file(&state, path).await;
@@ -846,17 +856,24 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
         if r.installed_at.is_some() && !installed.contains(&r.bundle_id) {
             // Same stale confirmation as the scheduler: only delete
             // after 3 consecutive absences.
-            let stale: i64 = sqlx::query_scalar(
+            let stale_row: Option<(i64, Option<i64>)> = sqlx::query_as(
                 "UPDATE apps SET stale_count = stale_count + 1, \
                  stale_since = COALESCE(stale_since, ?) WHERE id = ? \
-                 RETURNING stale_count",
+                 RETURNING stale_count, stale_since",
             )
             .bind(crate::server::auth::now())
             .bind(&r.id)
-            .fetch_one(&state.db)
+            .fetch_optional(&state.db)
             .await
-            .unwrap_or(0);
-            if stale < 3 {
+            .ok()
+            .flatten();
+            let (stale, stale_since) = stale_row.unwrap_or((0, None));
+            // Same 24h gate as the scheduler: three manual clicks
+            // in a minute must not delete the app row.
+            let stale_long_enough = stale_since
+                .map(|since| crate::server::auth::now() - since >= 24 * 3600)
+                .unwrap_or(false);
+            if stale < 3 || !stale_long_enough {
                 continue;
             }
             tracing::info!(
@@ -1014,6 +1031,20 @@ pub async fn install_ipa(
     }
     let ipa_path = Some(final_path.to_string_lossy().to_string());
 
+    // Previous stored IPA for this app (replaced below): delete
+    // it after the upsert or every reinstall leaks a package.
+    let old_ipa_path: Option<String> = match &existing_app {
+        Some(existing_id) => sqlx::query_scalar(
+            "SELECT ipa_path FROM apps WHERE id = ?",
+        )
+        .bind(existing_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten(),
+        None => None,
+    };
     let proposed_app_id = uuid::Uuid::new_v4().to_string();
     let app_id = db::upsert_app(
         &state.db,
@@ -1037,6 +1068,11 @@ pub async fn install_ipa(
         return Err(ServerFnError::new("此应用已有排队/运行中的任务"));
     }
 
+    if let Some(old_path) = &old_ipa_path {
+        if Some(old_path.as_str()) != ipa_path.as_deref() {
+            remove_unshared_ipa_file(&state, old_path).await;
+        }
+    }
     let ipa_for_job = ipa_path.unwrap_or_default();
     let req = JobRequest {
         job_id: job_id.clone(),
@@ -1155,7 +1191,15 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
 
         match crate::server::scheduler::enqueue_job(&state, req).await {
             Ok(()) => queued += 1,
-            Err(e) => return Err(ServerFnError::new(e)),
+            Err(e) => {
+                // Report what did queue; only a total failure is
+                // an error.
+                tracing::warn!("refresh_device: enqueue failed after {queued} queued: {e}");
+                if queued == 0 {
+                    return Err(ServerFnError::new(e));
+                }
+                break;
+            }
         }
     }
 
@@ -1316,6 +1360,10 @@ pub async fn export_pairing(device_id: String) -> Result<String, ServerFnError> 
         )
         .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
+    tracing::info!(
+        "Pairing exported for device {} (strict admin)",
+        crate::server::auth::mask_tail(&device.udid)
+    );
     Ok(BASE64_STANDARD.encode(&bytes))
 }
 
@@ -1481,9 +1529,10 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
         }
     }
 
-    // Local cert private key is dead weight once revocation was
-    // attempted: drop it (both email casings) and evict caches.
-    {
+    // Local cert private key is dead weight once a revocation
+    // actually landed; if every revoke failed the key may still
+    // be the only working identity, keep it.
+    if revoked > 0 {
         use sha2::Digest;
         let prefix = crate::server::sideload::account_storage_prefix(&row.apple_id);
         for email in [row.apple_id.clone(), row.apple_id.to_lowercase()] {

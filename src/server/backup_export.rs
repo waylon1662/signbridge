@@ -456,14 +456,6 @@ async fn export_backup(
             )
         }
     };
-    let bucket = format!("backup-export:{}", auth::client_ip(&headers));
-    if !auth::rate_limit_ok(&bucket, 10, 3600) {
-        return auth::api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "备份导出太频繁，稍后再试",
-        );
-    }
     // JSON (API) or form (portal page).
     let password = serde_json::from_slice::<ExportRequest>(&body)
         .map(|r| r.password)
@@ -482,8 +474,20 @@ async fn export_backup(
             return auth::api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少导出密码")
         }
     };
+    if password.len() > 1024 {
+        return auth::api_error(StatusCode::BAD_REQUEST, "bad_request", "导出密码太长");
+    }
     if let Err(msg) = validate_export_password(&password) {
         return auth::api_error(StatusCode::BAD_REQUEST, "weak_export_password", &msg);
+    }
+    // Quota only for validated requests.
+    let bucket = format!("backup-export:{}", auth::client_ip(&headers));
+    if !auth::rate_limit_ok(&bucket, 10, 3600) {
+        return auth::api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "备份导出太频繁，稍后再试",
+        );
     }
 
     let dir = data_dir(&state.config);
@@ -1152,12 +1156,16 @@ async fn import_backup(
     }
     let stage_result = async {
         let pool = open_snapshot_pool(&staged).await?;
-        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        if integrity != "ok" {
-            return Err(format!("导入数据库完整性校验失败：{integrity}"));
+        let integrity_rows: Vec<String> =
+            sqlx::query_scalar("PRAGMA integrity_check")
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        if integrity_rows.len() != 1 || integrity_rows[0] != "ok" {
+            return Err(format!(
+                "导入数据库完整性校验失败：{}",
+                integrity_rows.join("; ")
+            ));
         }
         // Required tables + columns, migration ceiling, FK sanity:
         // a DB from a newer build (or a foreign SQLite file that
@@ -1194,8 +1202,8 @@ async fn import_backup(
         // _sqlx_migrations must exist with successful records and
         // no failed ones; a foreign SQLite file with lookalike
         // tables (or a half-migrated DB) must not replace live data.
-        let migration_rows: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT version, success FROM _sqlx_migrations",
+        let migration_rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, success, checksum FROM _sqlx_migrations",
         )
         .fetch_all(&pool)
         .await
@@ -1203,11 +1211,25 @@ async fn import_backup(
             "导入数据库缺少迁移记录，不是 SignBridge 备份".to_string()
         })?;
         if migration_rows.is_empty()
-            || migration_rows.iter().any(|(_, success)| *success != 1)
+            || migration_rows.iter().any(|(_, success, _)| *success != 1)
         {
             return Err("导入数据库迁移记录不完整，拒绝导入".to_string());
         }
-        let migration_max = migration_rows.iter().map(|(v, _)| *v).max().unwrap();
+        // Every recorded migration must be one this build knows,
+        // byte-identical: otherwise sqlx would refuse to start
+        // after the import replaced live data.
+        let known = crate::server::db::known_migrations();
+        for (version, _, checksum) in &migration_rows {
+            match known.iter().find(|(v, _)| v == version) {
+                Some((_, expected)) if *expected == hex::encode(checksum) => {}
+                _ => {
+                    return Err(format!(
+                        "导入数据库迁移记录与本版本不符（migration {version}），拒绝导入"
+                    ))
+                }
+            }
+        }
+        let migration_max = migration_rows.iter().map(|(v, _, _)| *v).max().unwrap();
         if migration_max > crate::server::db::KNOWN_MIGRATION_MAX {
             return Err(format!(
                 "导入数据库是更新版本（migration {migration_max}）的，先升级服务器再导入"
@@ -1384,19 +1406,43 @@ pub fn apply_pending_import(config: &Config) {
         });
     let backup_dir = dir.join(format!("pre-import-{ts}"));
     let staged_ipa = ipa_path.with_extension(format!("ipa.import-{ts}"));
-    let apply = || -> std::io::Result<()> {
+    // Phase 1: back up current data + stage the IPA. Nothing live
+    // is touched here, so a failure (e.g. disk full while copying
+    // the backup) must NOT roll back: the old rollback deleted
+    // live files whose backup copy never landed.
+    let prepare = || -> std::io::Result<()> {
         std::fs::create_dir_all(&backup_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &backup_dir,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        let copy_private = |src: &Path, dst: &Path| -> std::io::Result<()> {
+            std::fs::copy(src, dst)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    dst,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            Ok(())
+        };
         for suffix in ["", "-wal", "-shm"] {
             let src = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
             if src.exists() {
-                std::fs::copy(
+                copy_private(
                     &src,
-                    backup_dir.join(format!("{}{suffix}", db_file_name(config))),
+                    &backup_dir.join(format!("{}{suffix}", db_file_name(config))),
                 )?;
             }
         }
         if ipa_path.exists() {
-            std::fs::copy(&ipa_path, backup_dir.join("sidebridge.ipa"))?;
+            copy_private(&ipa_path, &backup_dir.join("sidebridge.ipa"))?;
         }
         // Stage the IPA next to its target first (same filesystem,
         // size-verified) so the post-DB-swap rename cannot fail
@@ -1423,7 +1469,26 @@ pub fn apply_pending_import(config: &Config) {
                 ));
             }
         }
-        // Swap DB, drop stale WAL/SHM so they cannot replay over it.
+        Ok(())
+    };
+    if let Err(e) = prepare() {
+        tracing::error!(
+            "Backup import prepare failed: {e}; live data untouched, discarding staged import"
+        );
+        let _ = std::fs::remove_file(&staged_ipa);
+        let _ = std::fs::rename(
+            &pending_db,
+            dir.join(format!("import-failed-{ts}.db")),
+        );
+        let _ = std::fs::remove_file(&pending_ipa);
+        let _ = std::fs::remove_file(&marker);
+        record("failed", &format!("prepare: {e}"));
+        prune_import_artifacts(&dir);
+        return;
+    }
+    // Phase 2: swap. Only failures from here roll back, and the
+    // backup is known complete.
+    let apply = || -> std::io::Result<()> {
         std::fs::rename(&pending_db, &db_path)?;
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(PathBuf::from(format!(
@@ -1433,10 +1498,8 @@ pub fn apply_pending_import(config: &Config) {
         }
         if has_ipa {
             std::fs::rename(&staged_ipa, &ipa_path)?;
-            let _ = std::fs::remove_file(&pending_ipa);
-        } else {
-            let _ = std::fs::remove_file(&pending_ipa);
         }
+        let _ = std::fs::remove_file(&pending_ipa);
         Ok(())
     };
     match apply() {
@@ -1450,9 +1513,6 @@ pub fn apply_pending_import(config: &Config) {
         }
         Err(e) => {
             tracing::error!("Backup import apply failed: {e}; restoring previous data");
-            // Roll back: remove current wal/shm first (they may
-            // belong to the imported DB), then restore each file;
-            // files that did not exist before must not exist after.
             for suffix in ["-wal", "-shm"] {
                 let _ = std::fs::remove_file(PathBuf::from(format!(
                     "{}{suffix}",

@@ -6,7 +6,18 @@ pub mod storage;
 
 /// Highest migration this build knows; backup import rejects DBs
 /// migrated by a newer build.
-pub const KNOWN_MIGRATION_MAX: i64 = 8;
+pub const KNOWN_MIGRATION_MAX: i64 = 9;
+
+/// (version, checksum hex) for every migration this build knows;
+/// backup import verifies an imported DB's migration records
+/// against these so a lookalike DB cannot brick startup with a
+/// checksum mismatch after replacing live data.
+pub fn known_migrations() -> Vec<(i64, String)> {
+    sqlx::migrate!("./migrations")
+        .iter()
+        .map(|m| (m.version, hex::encode(&m.checksum)))
+        .collect()
+}
 
 pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
     let db_path = &cfg.storage.database_path;
@@ -331,9 +342,15 @@ async fn normalize_apple_accounts(pool: &SqlitePool, crypto: &Crypto) {
         let new_prefix = crate::server::sideload::account_storage_prefix(&lower);
         if old_prefix != new_prefix {
             let keys: Vec<String> = sqlx::query_scalar(
-                "SELECT key FROM sideload_storage WHERE key LIKE ?",
+                "SELECT key FROM sideload_storage WHERE key LIKE ? ESCAPE '\\'",
             )
-            .bind(format!("{old_prefix}/%"))
+            .bind(format!(
+                "{}/%",
+                old_prefix
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            ))
             .fetch_all(pool)
             .await
             .unwrap_or_default();
@@ -720,20 +737,24 @@ async fn mark_app_installed_tx(
 }
 
 pub async fn delete_app(pool: &SqlitePool, app_id: &str) -> sqlx::Result<()> {
+    // Check + delete in one transaction: a job inserted between
+    // them would otherwise be cascade-deleted under its worker.
+    let mut tx = pool.begin().await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs WHERE app_id = ? \
          AND status IN ('queued', 'running')",
     )
     .bind(app_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if active > 0 {
         return Err(active_job_error("这个应用"));
     }
     sqlx::query("DELETE FROM apps WHERE id = ?")
         .bind(app_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

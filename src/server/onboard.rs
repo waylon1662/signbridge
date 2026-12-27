@@ -488,6 +488,22 @@ pub(crate) async fn issue_helper_token(
     let Some((version, expires_at, helper_expires_at)) = row else {
         return Err("onboard session not found".to_string());
     };
+    // Revoked (version bumped, hash cleared): re-issuing on the
+    // next code-verify/upload would silently undo the revoke.
+    // Hand back an empty token; a fresh session is the remedy.
+    if version > 1 && helper_expires_at.is_none() {
+        let hash_set: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM onboard_sessions WHERE id = ? AND helper_token_hash IS NOT NULL",
+        )
+        .bind(session_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| e.to_string())?
+        .flatten();
+        if hash_set.is_none() {
+            return Ok((String::new(), 0));
+        }
+    }
     let token = state
         .crypto
         .derive_token(&helper_token_label(version), session_id);
@@ -1222,8 +1238,11 @@ async fn session_state(
     // invalid token is a plain 401 — never the wizard view. But a
     // scoped token must not shadow a real portal/helper-admin login
     // presented alongside it: admin credentials win the full view.
+    // A merely-present (possibly bogus) helper-admin header must
+    // not shadow a valid scoped token; only a verified one wins.
     let has_admin_credential = auth::portal_logged_in(&headers).await
-        || headers.contains_key("x-helper-admin-token");
+        || (headers.contains_key("x-helper-admin-token")
+            && helper::require_helper_admin(&state, &headers).await.is_ok());
     if helper_token_from(&headers).is_some() && !has_admin_credential {
         return helper_state(State(state), headers).await;
     }
@@ -1546,7 +1565,15 @@ pub(crate) async fn cert_status_value_forced(
             return Ok(value);
         }
     }
-    let _flight = cert_query_lock().lock().await;
+    let _flight = match tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        cert_query_lock().lock(),
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(_) => return Err(auth::portal_busy_response()),
+    };
     if let Some(value) = cert_status_cached_for(&row.id) {
         if force {
             if let Some((at, _, _)) = cert_cache()
@@ -1766,6 +1793,8 @@ async fn run_sign_sb(
             false,
             Some(&mut inflight),
             None,
+            None,
+            None,
         ),
     )
     .await;
@@ -1788,7 +1817,8 @@ async fn run_sign_sb(
             for attempt in 0..3 {
                 match sqlx::query(
                     "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ?, \
-                     signed_at = ?, install_downloads = 0, signed_version = ?, \
+                     signed_at = ?, install_downloads = 0, \
+                     install_last_download_at = NULL, signed_version = ?, \
                      install_token_version = ?, download_token_hash = ? \
                      WHERE id = ? AND step = 'signing'",
                 )
@@ -2034,19 +2064,36 @@ async fn install_ipa(
         Ok(resp) => resp,
         Err(resp) => return resp,
     };
-    let counts = match range_header.as_deref() {
+    // A resume Range (start > 0) is uncounted only within 15
+    // minutes of a counted download; otherwise bytes=1- would
+    // fetch nearly the whole package forever, bypassing the cap.
+    let resume_start: Option<u64> = range_header.as_deref().and_then(|raw| {
+        let spec = raw.trim().strip_prefix("bytes=")?;
+        let (start, _) = spec.split_once('-')?;
+        start.trim().parse::<u64>().ok().filter(|s| *s > 0)
+    });
+    let counts = match resume_start {
         None => true,
-        Some(raw) => {
-            let spec = raw.trim().strip_prefix("bytes=").unwrap_or("");
-            // Suffix ranges and start=0 fetch from the beginning.
-            spec.starts_with('-') || spec.starts_with("0-") || spec == "0"
+        Some(_) => {
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT install_last_download_at FROM onboard_sessions WHERE id = ?",
+            )
+            .bind(&session.id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+            !matches!(last, Some(t) if auth::now() - t < 15 * 60)
         }
     };
     if counts {
         let counted = sqlx::query(
-            "UPDATE onboard_sessions SET install_downloads = install_downloads + 1 \
+            "UPDATE onboard_sessions SET install_downloads = install_downloads + 1, \
+             install_last_download_at = ? \
              WHERE id = ? AND install_downloads < 5",
         )
+        .bind(auth::now())
         .bind(&session.id)
         .execute(&state.db)
         .await;
