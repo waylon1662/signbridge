@@ -22,8 +22,13 @@
 //! Authelia). The paths that bypass that login (code verification,
 //! pairing upload, helper state/download, install link) rely on their
 //! own scoped credentials instead: the one-time code, the helper token
-//! (sign state + package download only, issued at code verification),
-//! and a download-only install token that is not the session token.
+//! (sign state + package download only, returned by both the
+//! code-verification and pairing-upload responses), and a
+//! download-only install token that is not the session token. The
+//! helper polls GET /onboard/api/state and downloads
+//! GET /onboard/api/helper/app.ipa, both with X-Helper-Token;
+//! /onboard/api/helper/state and /onboard/api/helper/download are
+//! kept as aliases of the same handlers.
 //! The proxy must strip client-supplied Remote-* / X-Forwarded-User /
 //! X-Auth-Request-* headers on every bypass path, so only its login
 //! layer can assert a portal identity.
@@ -58,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/onboard/api/code-verify", post(code_verify))
         .route("/onboard/api/helper/state", get(helper_state))
         .route("/onboard/api/helper/download", get(helper_download))
+        .route("/onboard/api/helper/app.ipa", get(helper_download))
         .route("/onboard/api/pairing", post(upload_pairing_raw))
         .route("/device/pairing", post(upload_pairing_json))
         .route("/onboard/api/state", get(session_state))
@@ -292,6 +298,27 @@ struct CodeVerifyRequest {
     code: String,
 }
 
+/// Issue (or re-issue) the scoped helper token for a session and
+/// return its plaintext. Derived from the server secret like the
+/// install-link token, so the code-verification response and every
+/// pairing-upload response hand out the same token — the helper
+/// keeps the first one it sees, so rotating on upload would strand
+/// it. Only the hash is stored; it expires with the session and is
+/// rejected everywhere except the helper state/download handlers.
+async fn issue_helper_token(state: &AppState, session_id: &str) -> String {
+    let token = state.crypto.derive_token("onboard-helper", session_id);
+    let _ = sqlx::query(
+        "UPDATE onboard_sessions SET helper_token_hash = ?, \
+         helper_token_expires_at = ? WHERE id = ?",
+    )
+    .bind(auth::hash_hex(&token))
+    .bind(auth::now() + SESSION_TTL_SECS)
+    .bind(session_id)
+    .execute(&state.db)
+    .await;
+    token
+}
+
 /// Helper entered the code shown in the wizard: mark it verified so the
 /// wizard flips from 配对中 to 完成请上传. Does not hand out the session
 /// token; upload still needs the code (and token/device token if held).
@@ -299,7 +326,7 @@ struct CodeVerifyRequest {
 /// this session's sign state and download the signed package (for USB
 /// install + writing the pairing files into Documents). It cannot
 /// register the team, issue device tokens, or trigger signing — those
-/// stay in the portal-logged-in wizard. Re-verifying rotates it.
+/// stay in the portal-logged-in wizard.
 async fn code_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -340,33 +367,42 @@ async fn code_verify(
             "配对码已超时（15 分钟），请在向导页重新生成",
         );
     }
-    let helper_token = {
-        use rand::RngCore;
-        let mut raw = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut raw);
-        hex::encode(raw)
-    };
-    let helper_expires_at = auth::now() + SESSION_TTL_SECS;
     let _ = sqlx::query(
-        "UPDATE onboard_sessions SET code_verified_at = COALESCE(code_verified_at, ?), \
-         helper_token_hash = ?, helper_token_expires_at = ? \
+        "UPDATE onboard_sessions SET code_verified_at = COALESCE(code_verified_at, ?) \
          WHERE id = ?",
     )
     .bind(auth::now())
-    .bind(auth::hash_hex(&helper_token))
-    .bind(helper_expires_at)
     .bind(&session.id)
     .execute(&state.db)
     .await;
+    let helper_token = issue_helper_token(&state, &session.id).await;
     Json(json!({
         "ok": true,
         "pairingStatus": "ready_to_upload",
         "helperToken": helper_token,
         "helperTokenExpiresInSecs": SESSION_TTL_SECS,
-        "helperStatePath": "/onboard/api/helper/state",
-        "helperDownloadPath": "/onboard/api/helper/download",
+        "helperStatePath": "/onboard/api/state",
+        "helperDownloadPath": "/onboard/api/helper/app.ipa",
     }))
     .into_response()
+}
+
+/// Helper token from X-Helper-Token, or Authorization: Bearer (the
+/// helper sends both; either is accepted).
+fn helper_token_from(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-helper-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 /// Resolve the session a helper token belongs to. The token is scoped
@@ -376,12 +412,7 @@ async fn require_helper_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Session, Response> {
-    let Some(token) = headers
-        .get("x-helper-token")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(token) = helper_token_from(headers) else {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "helper_token_missing",
@@ -415,11 +446,13 @@ async fn helper_state(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    // Scoped view only: no Apple ID, no install/session tokens.
     Json(json!({
         "step": session.step,
         "pairingStatus": pairing_status(&session),
         "signed": session.step == "signed",
         "bundleId": session.bundle_id,
+        "deviceName": session.device_name,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
         "error": session.error,
     }))
@@ -724,12 +757,19 @@ async fn store_pairing(
         auth::mask_tail(&udid),
         bytes.len()
     );
+    // Upload success also hands out the helper token (same token the
+    // code-verification response gave; see issue_helper_token).
+    let helper_token = issue_helper_token(state, &session.id).await;
     Json(json!({
         "ok": true,
         "step": if advance { "identified" } else { session.step.as_str() },
         "pairingStatus": "uploaded",
         "pairingType": pairing_type,
         "udidTail": auth::mask_tail(&udid),
+        "helperToken": helper_token,
+        "helperTokenExpiresInSecs": SESSION_TTL_SECS,
+        "helperStatePath": "/onboard/api/state",
+        "helperDownloadPath": "/onboard/api/helper/app.ipa",
     }))
     .into_response()
 }
@@ -836,8 +876,17 @@ async fn upload_pairing_raw(
             .bind(&session.id)
             .execute(&state.db)
             .await;
-            Json(json!({ "ok": true, "step": "pairing_uploaded", "pairingStatus": "uploaded" }))
-                .into_response()
+            let helper_token = issue_helper_token(&state, &session.id).await;
+            Json(json!({
+                "ok": true,
+                "step": "pairing_uploaded",
+                "pairingStatus": "uploaded",
+                "helperToken": helper_token,
+                "helperTokenExpiresInSecs": SESSION_TTL_SECS,
+                "helperStatePath": "/onboard/api/state",
+                "helperDownloadPath": "/onboard/api/helper/app.ipa",
+            }))
+            .into_response()
         }
     }
 }
@@ -851,8 +900,14 @@ async fn session_state(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
+    // The helper polls this same path with its scoped token
+    // (X-Helper-Token / Bearer): state only, no portal login, and an
+    // invalid token is a plain 401 — never the wizard view.
+    if helper_token_from(&headers).is_some() {
+        return helper_state(State(state), headers).await;
+    }
     // Wizard state sits behind the portal login like the other wizard
-    // steps; the helper polls its own scoped state endpoint instead.
+    // steps.
     if let Err(resp) = auth::require_portal_login(&headers) {
         return resp;
     }
