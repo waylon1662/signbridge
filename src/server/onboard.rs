@@ -1,24 +1,25 @@
-//! SideBridge first-run onboarding wizard.
+//! SideBridge first-run onboarding wizard (direct + loopback dual mode).
 //!
 //! Flow (agreed with Nolan + Finch, 2026-12-27):
-//!   1. Desktop helper (USB) generates an RPPairing file and uploads it here
-//!      with a one-time code, then opens the wizard page in the browser.
+//!   1. Desktop helper (USB) generates BOTH pairing files — lockdown
+//!      (direct, no loopback) and RPPairing (loopback) — and uploads them
+//!      with the wizard session token + one-time 6-digit code. The UDID
+//!      in the upload locks the session; no Tailscale/IP identification.
 //!   2. Wizard guides Apple ID login (existing portal flow, incl. 2FA).
-//!   3. Device identification over Tailscale: the server itself is on the
-//!      tailnet, reads peer list from tailscaled (LocalAPI socket or a
-//!      status JSON file), then probes each online iOS peer on port 49152
-//!      with the uploaded pairing file. The peer whose handshake succeeds
-//!      and returns a UDID is the device — no name guessing.
-//!   4. Register the device on the Apple developer team (independent step,
-//!      not a side effect of installing).
-//!   5. Sign SideBridge server-side and hand out an itms-services install
-//!      link (manifest + IPA), with an explicit certificate-revocation
+//!   3. Register the device on the Apple developer team (independent
+//!      step, not a side effect of installing).
+//!   4. Issue the device token the client uses on public HTTPS
+//!      (shown once, stored hashed; re-issuing rotates it).
+//!   5. Sign SideBridge server-side and hand out an itms-services
+//!      install link, with an explicit certificate-revocation
 //!      confirmation before signing.
 //!
-//! Security: every API call needs the session token (stored hashed);
-//! pairing upload is single-use and time-boxed; the pairing file is
-//! AES-GCM encrypted at rest. Self-hosted per user — put the wizard behind
-//! your reverse-proxy login (e.g. Authelia) as well.
+//! Pairing-code status the wizard polls: waiting （配对中） ->
+//! ready_to_upload （配对码已核对，完成请上传） -> uploaded （上传完成） ->
+//! next steps. Pairing files are AES-GCM encrypted at rest, stored per
+//! UDID and per type. Self-hosted per user — keep the wizard page behind
+//! your reverse-proxy login (e.g. Authelia); helper/API paths rely on
+//! the session token, one-time code, or device token instead.
 
 use std::path::PathBuf;
 
@@ -29,15 +30,15 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::prelude::*;
 use isideload::dev::{certificates::CertificatesApi, devices::DevicesApi};
 use rand::Rng;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use serde_json::json;
 use sqlx::Row;
 use tracing::{info, warn};
 
-use crate::server::{api, db, sideload, state::AppState};
+use crate::server::{api, auth, sideload, state::AppState};
 
 const SESSION_TTL_SECS: i64 = 2 * 3600;
 const PAIRING_UPLOAD_WINDOW_SECS: i64 = 15 * 60;
@@ -47,10 +48,12 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/onboard", get(wizard_page))
         .route("/onboard/api/sessions", post(create_session))
-        .route("/onboard/api/pairing", post(upload_pairing))
+        .route("/onboard/api/code-verify", post(code_verify))
+        .route("/onboard/api/pairing", post(upload_pairing_raw))
+        .route("/device/pairing", post(upload_pairing_json))
         .route("/onboard/api/state", get(session_state))
-        .route("/onboard/api/identify", post(identify))
         .route("/onboard/api/register-team", post(register_team))
+        .route("/onboard/api/device-token", post(issue_token))
         .route("/onboard/api/cert-status", get(cert_status))
         .route("/onboard/api/sign-sb", post(sign_sb))
         .route("/onboard/install/{token}/manifest.plist", get(manifest))
@@ -63,21 +66,7 @@ pub fn router(state: AppState) -> Router {
 // ---------------------------------------------------------------------------
 
 fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({ "error": { "code": code, "message": message.into() } })),
-    )
-        .into_response()
-}
-
-fn hash_hex(input: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(input.as_bytes());
-    hex::encode(h.finalize())
-}
-
-fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    auth::api_error(status, code, message)
 }
 
 #[derive(Clone, Default)]
@@ -87,43 +76,59 @@ struct Session {
     pairing_blob: Option<Vec<u8>>,
     udid: Option<String>,
     device_name: Option<String>,
-    ts_ip: Option<String>,
-    ts_node_id: Option<String>,
-    ts_hostname: Option<String>,
     bundle_id: Option<String>,
     error: Option<String>,
-    probe_status: Option<String>,
     created_at: i64,
     pairing_uploaded_at: Option<i64>,
+    code_verified_at: Option<i64>,
+    code_used_at: Option<i64>,
 }
 
-async fn load_session(state: &AppState, token: &str) -> Option<Session> {
-    let row = sqlx::query(
-        "SELECT id, step, pairing_blob, udid, device_name, ts_ip, ts_node_id, \
-         ts_hostname, bundle_id, error, probe_status, created_at, pairing_uploaded_at \
-         FROM onboard_sessions WHERE token_hash = ? AND expires_at > ?",
-    )
-    .bind(hash_hex(token))
-    .bind(now())
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()?;
-    Some(Session {
+const SESSION_COLS: &str = "id, step, pairing_blob, udid, device_name, bundle_id, \
+     error, created_at, pairing_uploaded_at, code_verified_at, code_used_at";
+
+fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
+    Session {
         id: row.get("id"),
         step: row.get("step"),
         pairing_blob: row.get("pairing_blob"),
         udid: row.get("udid"),
         device_name: row.get("device_name"),
-        ts_ip: row.get("ts_ip"),
-        ts_node_id: row.get("ts_node_id"),
-        ts_hostname: row.get("ts_hostname"),
         bundle_id: row.get("bundle_id"),
         error: row.get("error"),
-        probe_status: row.get("probe_status"),
         created_at: row.get("created_at"),
         pairing_uploaded_at: row.get("pairing_uploaded_at"),
-    })
+        code_verified_at: row.get("code_verified_at"),
+        code_used_at: row.get("code_used_at"),
+    }
+}
+
+async fn load_session(state: &AppState, token: &str) -> Option<Session> {
+    let row = sqlx::query(&format!(
+        "SELECT {SESSION_COLS} FROM onboard_sessions \
+         WHERE token_hash = ? AND expires_at > ?"
+    ))
+    .bind(auth::hash_hex(token))
+    .bind(auth::now())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()?;
+    Some(row_to_session(&row))
+}
+
+async fn load_session_by_code(state: &AppState, code: &str) -> Option<Session> {
+    let row = sqlx::query(&format!(
+        "SELECT {SESSION_COLS} FROM onboard_sessions \
+         WHERE code_hash = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1"
+    ))
+    .bind(auth::hash_hex(code.trim()))
+    .bind(auth::now())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()?;
+    Some(row_to_session(&row))
 }
 
 fn token_from(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
@@ -170,31 +175,78 @@ struct TokenQuery {
     token: Option<String>,
 }
 
+fn pairing_status(session: &Session) -> &'static str {
+    if session.pairing_uploaded_at.is_some() {
+        "uploaded"
+    } else if session.code_verified_at.is_some() {
+        "ready_to_upload"
+    } else {
+        "waiting"
+    }
+}
+
+/// UDIDs are hex (modern: 8 hex, dash, 16 hex; legacy: 40 hex).
+/// Normalize to uppercase so storage/binding is consistent.
+fn normalize_udid(raw: &str) -> Option<String> {
+    let udid = raw.trim().to_uppercase();
+    let ok = (8..=64).contains(&udid.len())
+        && udid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && udid.chars().any(|c| c.is_ascii_hexdigit());
+    ok.then_some(udid)
+}
+
 // ---------------------------------------------------------------------------
-// Session creation + pairing upload (desktop helper side)
+// Session creation + pairing-code verification
 // ---------------------------------------------------------------------------
 
-async fn create_session(State(state): State<AppState>) -> Response {
-    // Opportunistic cleanup of expired sessions.
+async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // Public helper access creates sessions without portal login, so
+    // throttle creation per source IP.
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("session:{ip}"), 10, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "创建向导会话太频繁，稍后再试",
+        );
+    }
     let _ = sqlx::query("DELETE FROM onboard_sessions WHERE expires_at <= ?")
-        .bind(now())
+        .bind(auth::now())
         .execute(&state.db)
         .await;
 
+    // The 6-digit code must be unique among live sessions: code-only
+    // verification/upload looks the session up by code hash.
+    let mut code = String::new();
+    for _ in 0..20 {
+        code = (0..6)
+            .map(|_| char::from_digit(rand::thread_rng().gen_range(0..10), 10).unwrap())
+            .collect();
+        let clash: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM onboard_sessions WHERE code_hash = ? AND expires_at > ?",
+        )
+        .bind(auth::hash_hex(&code))
+        .bind(auth::now())
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        if clash.is_none() {
+            break;
+        }
+    }
+
     let id = uuid::Uuid::new_v4().to_string();
     let token = uuid::Uuid::new_v4().to_string();
-    let code: String = (0..6)
-        .map(|_| char::from_digit(rand::thread_rng().gen_range(0..10), 10).unwrap())
-        .collect();
-    let created = now();
+    let created = auth::now();
     let result = sqlx::query(
         "INSERT INTO onboard_sessions \
          (id, token_hash, code_hash, step, created_at, expires_at) \
          VALUES (?, ?, ?, 'created', ?, ?)",
     )
     .bind(&id)
-    .bind(hash_hex(&token))
-    .bind(hash_hex(&code))
+    .bind(auth::hash_hex(&token))
+    .bind(auth::hash_hex(&code))
     .bind(created)
     .bind(created + SESSION_TTL_SECS)
     .execute(&state.db)
@@ -202,90 +254,459 @@ async fn create_session(State(state): State<AppState>) -> Response {
     if let Err(e) = result {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
     }
-    info!("Onboard session {id} created");
+    info!("Onboard session {} created", auth::mask_tail(&id));
     Json(json!({
         "sessionId": id,
         "token": token,
         "code": code,
+        "pairingStatus": "waiting",
         "wizardPath": format!("/onboard?token={token}&code={code}"),
-        "pairingUploadPath": "/onboard/api/pairing",
+        "pairingUploadPath": "/device/pairing",
         "expiresInSecs": SESSION_TTL_SECS,
+        "pairingWindowSecs": PAIRING_UPLOAD_WINDOW_SECS,
     }))
     .into_response()
 }
 
-/// Raw RPPairing plist bytes; header X-Onboard-Token, optional X-Onboard-Code.
-/// Single-use: a second upload is rejected.
-async fn upload_pairing(
+#[derive(Deserialize)]
+struct CodeVerifyRequest {
+    code: String,
+}
+
+/// Helper entered the code shown in the wizard: mark it verified so the
+/// wizard flips from 配对中 to 完成请上传. Does not hand out the session
+/// token; upload still needs the code (and token/device token if held).
+async fn code_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let session = match require_session(&state, &headers, None).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    if session.pairing_uploaded_at.is_some() {
+    let ip = auth::client_ip(&headers);
+    if !auth::rate_limit_ok(&format!("code:{ip}"), 10, 600) {
         return api_error(
-            StatusCode::CONFLICT,
-            "pairing_already_uploaded",
-            "配对文件已上传过，如需重传请重新运行小助手",
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "配对码尝试太频繁，10 分钟后再试",
         );
     }
-    if now() - session.created_at > PAIRING_UPLOAD_WINDOW_SECS {
+    let req: CodeVerifyRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "请求格式不对")
+        }
+    };
+    let Some(session) = load_session_by_code(&state, &req.code).await else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "onboard_code_mismatch",
+            "一次性配对码不对或已过期，请核对向导页的 6 位数字",
+        );
+    };
+    if session.code_used_at.is_some() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "pairing_code_used",
+            "这个配对码已经用过了，请重新生成",
+        );
+    }
+    if auth::now() - session.created_at > PAIRING_UPLOAD_WINDOW_SECS {
         return api_error(
             StatusCode::GONE,
             "pairing_window_expired",
-            "配对文件上传已超时（15 分钟），请重新运行小助手",
+            "配对码已超时（15 分钟），请在向导页重新生成",
         );
     }
-    if let Some(code) = headers.get("x-onboard-code").and_then(|v| v.to_str().ok()) {
-        let ok: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM onboard_sessions WHERE id = ? AND code_hash = ?",
-        )
-        .bind(&session.id)
-        .bind(hash_hex(code.trim()))
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-        if ok.is_none() {
-            return api_error(
-                StatusCode::UNAUTHORIZED,
-                "onboard_code_mismatch",
-                "一次性配对码不对，请核对小助手显示的 6 位数字",
-            );
+    let _ = sqlx::query(
+        "UPDATE onboard_sessions SET code_verified_at = COALESCE(code_verified_at, ?) \
+         WHERE id = ?",
+    )
+    .bind(auth::now())
+    .bind(&session.id)
+    .execute(&state.db)
+    .await;
+    Json(json!({ "ok": true, "pairingStatus": "ready_to_upload" })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Pairing upload: POST /device/pairing (JSON) and the helper's raw upload
+// POST /onboard/api/pairing?type=lockdown|rppairing (X-Device-Udid header).
+// Both land in store_pairing: encrypted, per UDID, per type.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingUploadRequest {
+    udid: String,
+    #[serde(rename = "type")]
+    pairing_type: String,
+    pairing_base64: String,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Resolve the wizard session for a pairing upload from, in order:
+/// session token, one-time code, or device token + code (re-pairing).
+/// Returns the session plus the UDID a presented device token is bound to.
+async fn pairing_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    code_hint: Option<&str>,
+) -> Result<(Session, Option<String>), Response> {
+    let ip = auth::client_ip(headers);
+    let code = headers
+        .get("x-onboard-code")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .or_else(|| code_hint.map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+
+    // A presented device token must always be valid.
+    let mut token_udid = None;
+    if let Some(token) = headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        match auth::verify_device_token(state, &token).await {
+            Some(udid) => token_udid = Some(udid),
+            None => {
+                return Err(api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "device_token_invalid",
+                    "设备令牌不对或已被更换",
+                ))
+            }
         }
     }
-    if body.is_empty() || body.len() > PAIRING_MAX_BYTES {
+
+    if let Some(token) = token_from(headers, None) {
+        let session = load_session(state, &token).await.ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "onboard_session_expired",
+                "向导会话不存在或已过期，请重新运行小助手",
+            )
+        })?;
+        // With a session token the code is a cross-check when presented.
+        if let Some(code) = &code {
+            let ok: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM onboard_sessions WHERE id = ? AND code_hash = ?",
+            )
+            .bind(&session.id)
+            .bind(auth::hash_hex(code))
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+            if ok.is_none() {
+                return Err(api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "onboard_code_mismatch",
+                    "一次性配对码不对，请核对小助手显示的 6 位数字",
+                ));
+            }
+        }
+        return Ok((session, token_udid));
+    }
+
+    // No session token: the one-time code itself is the credential.
+    let Some(code) = code else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "pairing_code_missing",
+            "缺少一次性配对码（X-Onboard-Code）",
+        ));
+    };
+    if !auth::rate_limit_ok(&format!("code:{ip}"), 10, 600) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "配对码尝试太频繁，10 分钟后再试",
+        ));
+    }
+    let session = load_session_by_code(state, &code).await.ok_or_else(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "onboard_code_mismatch",
+            "一次性配对码不对或已过期，请核对向导页的 6 位数字",
+        )
+    })?;
+    Ok((session, token_udid))
+}
+
+async fn store_pairing(
+    state: &AppState,
+    session: &Session,
+    token_udid: Option<&str>,
+    udid_raw: &str,
+    pairing_type: &str,
+    bytes: &[u8],
+    device_name: Option<&str>,
+) -> Response {
+    let Some(udid) = normalize_udid(udid_raw) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "udid_invalid",
+            "UDID 格式不对，请核对设备 UDID",
+        );
+    };
+    if pairing_type != "lockdown" && pairing_type != "rppairing" {
         return api_error(
             StatusCode::BAD_REQUEST,
             "bad_request",
-            "配对文件为空或过大",
+            "type 只能是 lockdown 或 rppairing",
         );
     }
-    if let Err(e) = sideload::validate_pairing_bytes(&body) {
+    if let Some(bound) = token_udid {
+        if bound != udid {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "device_token_udid_mismatch",
+                "设备令牌绑定的不是这台设备",
+            );
+        }
+    }
+    if let Some(locked) = &session.udid {
+        if locked != &udid {
+            return api_error(
+                StatusCode::CONFLICT,
+                "udid_locked",
+                "这个向导会话已经锁定另一台设备，请重新生成配对码",
+            );
+        }
+    }
+    if auth::now() - session.created_at > PAIRING_UPLOAD_WINDOW_SECS {
+        return api_error(
+            StatusCode::GONE,
+            "pairing_window_expired",
+            "配对文件上传已超时（15 分钟），请重新生成配对码",
+        );
+    }
+    if bytes.is_empty() || bytes.len() > PAIRING_MAX_BYTES {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "配对文件为空或过大");
+    }
+    let validated = if pairing_type == "lockdown" {
+        sideload::validate_lockdown_pairing_bytes(bytes)
+    } else {
+        sideload::validate_pairing_bytes(bytes)
+    };
+    if let Err(e) = validated {
         return api_error(
             StatusCode::BAD_REQUEST,
             "pairing_invalid",
             format!("配对文件格式不对：{e}"),
         );
     }
-    let encrypted = state.crypto.encrypt(&body);
-    let result = sqlx::query(
+
+    let encrypted = state.crypto.encrypt(bytes);
+    let stored = sqlx::query(
+        "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+         pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+    )
+    .bind(&udid)
+    .bind(pairing_type)
+    .bind(&encrypted)
+    .bind(auth::now())
+    .execute(&state.db)
+    .await;
+    if let Err(e) = stored {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
+    }
+
+    // Keep the devices row in step for the portal/scheduler. Only the
+    // RPPairing blob goes there (that is what the scheduler speaks);
+    // a lockdown-only device gets no row yet (ip/pairing are NOT NULL).
+    if pairing_type == "rppairing" {
+        let name = device_name
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| n.trim().to_string())
+            .or_else(|| session.device_name.clone())
+            .unwrap_or_else(|| format!("设备 {}", auth::mask_tail(&udid)));
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT id FROM devices WHERE udid = ?")
+                .bind(&udid)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        match existing {
+            Some(device_id) => {
+                let _ = sqlx::query(
+                    "UPDATE devices SET name = ?, pairing_blob = ?, last_seen = ? WHERE id = ?",
+                )
+                .bind(&name)
+                .bind(&encrypted)
+                .bind(auth::now())
+                .bind(&device_id)
+                .execute(&state.db)
+                .await;
+            }
+            None => {
+                let _ = sqlx::query(
+                    "INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery) \
+                     VALUES (?, ?, ?, '', 49152, ?, 'direct')",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&name)
+                .bind(&udid)
+                .bind(&encrypted)
+                .execute(&state.db)
+                .await;
+            }
+        }
+    }
+
+    // Lock the session to this UDID. Step moves to 'identified' (the
+    // helper's label for 等注册）; later steps are never regressed by the
+    // second pairing file arriving.
+    let advance = matches!(
+        session.step.as_str(),
+        "created" | "pairing_uploaded" | "identified" | "ts_not_found" | "ts_unavailable"
+    );
+    let _ = sqlx::query(
         "UPDATE onboard_sessions SET pairing_blob = ?, pairing_uploaded_at = ?, \
-         step = 'pairing_uploaded', error = NULL WHERE id = ?",
+         code_used_at = COALESCE(code_used_at, ?), udid = ?, \
+         device_name = COALESCE(?, device_name), \
+         step = CASE WHEN ? THEN 'identified' ELSE step END, error = NULL \
+         WHERE id = ?",
     )
     .bind(&encrypted)
-    .bind(now())
+    .bind(auth::now())
+    .bind(auth::now())
+    .bind(&udid)
+    .bind(device_name)
+    .bind(advance as i64)
     .bind(&session.id)
     .execute(&state.db)
     .await;
-    if let Err(e) = result {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
+
+    info!(
+        "Pairing {} stored for UDID {} ({} bytes)",
+        pairing_type,
+        auth::mask_tail(&udid),
+        bytes.len()
+    );
+    Json(json!({
+        "ok": true,
+        "step": if advance { "identified" } else { session.step.as_str() },
+        "pairingStatus": "uploaded",
+        "pairingType": pairing_type,
+        "udidTail": auth::mask_tail(&udid),
+    }))
+    .into_response()
+}
+
+async fn upload_pairing_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: PairingUploadRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("请求格式不对：{e}"),
+            )
+        }
+    };
+    let (session, token_udid) =
+        match pairing_session(&state, &headers, req.code.as_deref()).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let bytes = match BASE64_STANDARD.decode(req.pairing_base64.trim()) {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "pairing_invalid",
+                "pairingBase64 不是有效的 base64",
+            )
+        }
+    };
+    store_pairing(
+        &state,
+        &session,
+        token_udid.as_deref(),
+        &req.udid,
+        &req.pairing_type,
+        &bytes,
+        req.device_name.as_deref(),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct PairingTypeQuery {
+    #[serde(rename = "type")]
+    pairing_type: Option<String>,
+}
+
+/// Helper raw upload: body is the pairing file bytes, type/UDID in
+/// query/header. No type = rppairing (pre-dual-mode behaviour); no UDID
+/// header = legacy session-only upload (wizard then asks for the UDID).
+async fn upload_pairing_raw(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PairingTypeQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let (session, token_udid) = match pairing_session(&state, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let pairing_type = q.pairing_type.as_deref().unwrap_or("rppairing");
+    let udid_header = headers
+        .get("x-device-udid")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    match udid_header {
+        Some(udid) => {
+            store_pairing(&state, &session, token_udid.as_deref(), &udid, pairing_type, &body, None)
+                .await
+        }
+        None => {
+            if auth::now() - session.created_at > PAIRING_UPLOAD_WINDOW_SECS {
+                return api_error(
+                    StatusCode::GONE,
+                    "pairing_window_expired",
+                    "配对文件上传已超时（15 分钟），请重新运行小助手",
+                );
+            }
+            // Legacy: validate + keep on the session only.
+            if body.is_empty() || body.len() > PAIRING_MAX_BYTES {
+                return api_error(StatusCode::BAD_REQUEST, "bad_request", "配对文件为空或过大");
+            }
+            if let Err(e) = sideload::validate_pairing_bytes(&body) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "pairing_invalid",
+                    format!("配对文件格式不对：{e}"),
+                );
+            }
+            let encrypted = state.crypto.encrypt(&body);
+            let _ = sqlx::query(
+                "UPDATE onboard_sessions SET pairing_blob = ?, pairing_uploaded_at = ?, \
+                 code_used_at = COALESCE(code_used_at, ?), step = 'pairing_uploaded', \
+                 error = NULL WHERE id = ?",
+            )
+            .bind(&encrypted)
+            .bind(auth::now())
+            .bind(auth::now())
+            .bind(&session.id)
+            .execute(&state.db)
+            .await;
+            Json(json!({ "ok": true, "step": "pairing_uploaded", "pairingStatus": "uploaded" }))
+                .into_response()
+        }
     }
-    info!("Onboard session {} pairing uploaded ({} bytes)", session.id, body.len());
-    Json(json!({ "ok": true, "step": "pairing_uploaded" })).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -305,297 +726,38 @@ async fn session_state(
         Ok(a) => a.map(|(row, _)| row.apple_id),
         Err(_) => None,
     };
+    let pairing_types: Vec<String> = match &session.udid {
+        Some(udid) => sqlx::query_scalar(
+            "SELECT pairing_type FROM device_pairings WHERE udid = ? ORDER BY pairing_type",
+        )
+        .bind(udid)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let token_issued = match &session.udid {
+        Some(udid) => auth::device_token_issued(&state, udid).await,
+        None => false,
+    };
     Json(json!({
         "step": session.step,
+        "pairingStatus": pairing_status(&session),
         "pairingUploaded": session.pairing_uploaded_at.is_some(),
+        "pairingTypes": pairing_types,
         "appleIdLoggedIn": account.is_some(),
         "appleId": account,
         "deviceName": session.device_name,
-        "udidTail": session.udid.as_ref().map(|u| u.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()),
-        "tsIp": session.ts_ip,
-        "tsHostname": session.ts_hostname,
+        "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
+        "deviceTokenIssued": token_issued,
         "bundleId": session.bundle_id,
         "error": session.error,
-        "probeStatus": session.probe_status,
     }))
     .into_response()
 }
 
 // ---------------------------------------------------------------------------
-// Tailscale peer discovery + connectivity-verified identification
-// ---------------------------------------------------------------------------
-
-struct TsPeer {
-    node_id: String,
-    hostname: String,
-    os: String,
-    ip: String,
-    online: bool,
-}
-
-/// Read `tailscale status --json` equivalent: LocalAPI unix socket first,
-/// then a status JSON file (for setups where tailscaled lives in another
-/// container and a host timer refreshes the file).
-async fn tailscale_status_json() -> Option<Value> {
-    let socket_path = std::env::var("JAS_TAILSCALED_SOCKET")
-        .unwrap_or_else(|_| "/var/run/tailscale/tailscaled.sock".to_string());
-    if let Some(v) = localapi_status(&socket_path).await {
-        return Some(v);
-    }
-    let file_path = std::env::var("JAS_TS_STATUS_FILE")
-        .unwrap_or_else(|_| "ts-status.json".to_string());
-    let bytes = tokio::fs::read(&file_path).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-async fn localapi_status(socket_path: &str) -> Option<Value> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::UnixStream::connect(socket_path),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let req = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
-    stream.write_all(req.as_bytes()).await.ok()?;
-    let mut raw = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut raw))
-        .await
-        .ok()?
-        .ok()?;
-    let text = String::from_utf8_lossy(&raw);
-    let body = text.split("\r\n\r\n").nth(1)?;
-    // LocalAPI replies without chunked encoding for this endpoint; if a
-    // future version chunks, the JSON parse fails and we fall back to file.
-    serde_json::from_str(body.trim()).ok()
-}
-
-fn parse_peers(status: &Value) -> Vec<TsPeer> {
-    let mut peers = Vec::new();
-    if let Some(map) = status.get("Peer").and_then(|p| p.as_object()) {
-        for peer in map.values() {
-            let ip = peer
-                .get("TailscaleIPs")
-                .and_then(|v| v.as_array())
-                .and_then(|ips| {
-                    ips.iter()
-                        .filter_map(|i| i.as_str())
-                        .find(|i| i.contains('.'))
-                        .map(|s| s.to_string())
-                });
-            let Some(ip) = ip else { continue };
-            peers.push(TsPeer {
-                node_id: peer
-                    .get("ID")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                hostname: peer
-                    .get("HostName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                os: peer
-                    .get("OS")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                ip,
-                online: peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(false),
-            });
-        }
-    }
-    peers
-}
-
-async fn identify(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    let session = match require_session(&state, &headers, q.token.as_deref()).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    if session.pairing_blob.is_none() {
-        return api_error(
-            StatusCode::CONFLICT,
-            "pairing_missing",
-            "还没收到配对文件，请先运行电脑小助手插线生成并上传",
-        );
-    }
-    if session.step == "identifying" {
-        return Json(json!({ "ok": true, "step": "identifying" })).into_response();
-    }
-    set_step(&state, &session.id, "identifying", None).await;
-    let _ = sqlx::query("UPDATE onboard_sessions SET probe_status = ? WHERE id = ?")
-        .bind("正在读取 Tailscale 设备列表…")
-        .bind(&session.id)
-        .execute(&state.db)
-        .await;
-    tokio::spawn(run_identify(state, session));
-    Json(json!({ "ok": true, "step": "identifying" })).into_response()
-}
-
-async fn run_identify(state: AppState, session: Session) {
-    let fail = |state: AppState, id: String, step: &'static str, msg: String| async move {
-        warn!("Onboard identify {id}: {msg}");
-        set_step(&state, &id, step, Some(&msg)).await;
-    };
-
-    let Some(pairing_encrypted) = session.pairing_blob.clone() else {
-        fail(state, session.id, "pairing_uploaded", "配对文件丢失，请重新运行小助手".into()).await;
-        return;
-    };
-    let pairing_bytes = match state.crypto.decrypt(&pairing_encrypted) {
-        Ok(b) => b,
-        Err(_) => {
-            fail(state, session.id, "pairing_uploaded", "配对文件解密失败".into()).await;
-            return;
-        }
-    };
-
-    let Some(status) = tailscale_status_json().await else {
-        fail(
-            state,
-            session.id,
-            "ts_unavailable",
-            "服务器读不到 Tailscale 状态：确认服务器已加入 tailnet（tailscaled socket 或状态文件）".into(),
-        )
-        .await;
-        return;
-    };
-    let peers = parse_peers(&status);
-    let candidates: Vec<&TsPeer> = peers
-        .iter()
-        .filter(|p| p.online && p.os.eq_ignore_ascii_case("ios"))
-        .collect();
-    if candidates.is_empty() {
-        fail(
-            state,
-            session.id,
-            "ts_not_found",
-            "tailnet 里没有在线的 iOS 设备：请先在手机上装 Tailscale、登录并打开开关".into(),
-        )
-        .await;
-        return;
-    }
-
-    // Connectivity verification: only the real device completes the
-    // RPPairing handshake with this pairing file and returns its UDID.
-    for (idx, peer) in candidates.iter().enumerate() {
-        let _ = sqlx::query("UPDATE onboard_sessions SET probe_status = ? WHERE id = ?")
-            .bind(format!(
-                "正在验证第 {}/{} 台在线 iOS 设备（{}）…",
-                idx + 1,
-                candidates.len(),
-                peer.hostname
-            ))
-            .bind(&session.id)
-            .execute(&state.db)
-            .await;
-        let probe = tokio::time::timeout(
-            std::time::Duration::from_secs(12),
-            sideload::fetch_device_identity(&peer.ip, &pairing_bytes),
-        )
-        .await;
-        let (udid, name) = match probe {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                info!("Onboard probe {} ({}) no match: {e}", peer.hostname, peer.ip);
-                continue;
-            }
-            Err(_) => {
-                info!("Onboard probe {} ({}) timed out", peer.hostname, peer.ip);
-                continue;
-            }
-        };
-
-        // Matched. Remember UDID <-> TS node, upsert the device row.
-        let _ = sqlx::query(
-            "INSERT INTO device_ts_map (udid, ts_node_id, ts_ip, hostname, updated_at) \
-             VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT(udid) DO UPDATE SET ts_node_id = excluded.ts_node_id, \
-             ts_ip = excluded.ts_ip, hostname = excluded.hostname, \
-             updated_at = excluded.updated_at",
-        )
-        .bind(&udid)
-        .bind(&peer.node_id)
-        .bind(&peer.ip)
-        .bind(&peer.hostname)
-        .bind(now())
-        .execute(&state.db)
-        .await;
-
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT id FROM devices WHERE udid = ?")
-                .bind(&udid)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten();
-        match existing {
-            Some(device_id) => {
-                let _ = sqlx::query(
-                    "UPDATE devices SET name = ?, ip = ?, pairing_blob = ?, \
-                     discovery = 'tailscale' WHERE id = ?",
-                )
-                .bind(&name)
-                .bind(&peer.ip)
-                .bind(&pairing_encrypted)
-                .bind(&device_id)
-                .execute(&state.db)
-                .await;
-            }
-            None => {
-                let device_id = uuid::Uuid::new_v4().to_string();
-                if let Err(e) = db::insert_device(
-                    &state.db,
-                    &device_id,
-                    &name,
-                    &udid,
-                    &peer.ip,
-                    49152,
-                    &pairing_encrypted,
-                    "tailscale",
-                )
-                .await
-                {
-                    fail(state, session.id, "identified", format!("保存设备失败：{e}")).await;
-                    return;
-                }
-            }
-        }
-
-        let _ = sqlx::query(
-            "UPDATE onboard_sessions SET step = 'identified', error = NULL, \
-             probe_status = NULL, udid = ?, device_name = ?, ts_ip = ?, \
-             ts_node_id = ?, ts_hostname = ? WHERE id = ?",
-        )
-        .bind(&udid)
-        .bind(&name)
-        .bind(&peer.ip)
-        .bind(&peer.node_id)
-        .bind(&peer.hostname)
-        .bind(&session.id)
-        .execute(&state.db)
-        .await;
-        info!("Onboard session {} identified device {name} at {}", session.id, peer.ip);
-        return;
-    }
-
-    fail(
-        state,
-        session.id,
-        "ts_not_found",
-        "在线 iOS 设备都验证不通过：确认这台手机已加入同一个 tailnet、Tailscale 开关打开，且配对文件是这台手机生成的".into(),
-    )
-    .await;
-}
-
-// ---------------------------------------------------------------------------
-// Team registration (independent step)
+// Team registration (independent step) + device token issuance
 // ---------------------------------------------------------------------------
 
 async fn register_team(
@@ -607,13 +769,17 @@ async fn register_team(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let (Some(udid), Some(name)) = (session.udid.clone(), session.device_name.clone()) else {
+    let Some(udid) = session.udid.clone() else {
         return api_error(
             StatusCode::CONFLICT,
             "device_not_identified",
-            "还没识别到设备，先完成 Tailscale 识别",
+            "还没锁定设备 UDID，先完成配对上传",
         );
     };
+    let name = session
+        .device_name
+        .clone()
+        .unwrap_or_else(|| format!("设备 {}", auth::mask_tail(&udid)));
     let account = match api::first_account(&state).await {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -643,8 +809,43 @@ async fn register_team(
         return api_error(StatusCode::BAD_GATEWAY, "team_register_failed", message);
     }
     set_step(&state, &session.id, "team_registered", None).await;
-    info!("Onboard session {} device registered on team {}", session.id, team.team_id);
-    Json(json!({ "ok": true, "step": "team_registered", "teamId": team.team_id })).into_response()
+    info!(
+        "Onboard session {} device {} registered on team {}",
+        auth::mask_tail(&session.id),
+        auth::mask_tail(&udid),
+        auth::mask_tail(&team.team_id)
+    );
+    Json(json!({ "ok": true, "step": "team_registered" })).into_response()
+}
+
+/// Issue/rotate the device token from the wizard session. The plaintext
+/// is returned once for the user to paste into SideBridge.
+async fn issue_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let session = match require_session(&state, &headers, q.token.as_deref()).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Some(udid) = session.udid.clone() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "device_not_identified",
+            "还没锁定设备 UDID，先完成配对上传再生成令牌",
+        );
+    };
+    match auth::issue_device_token(&state, &udid).await {
+        Ok(token) => Json(json!({
+            "ok": true,
+            "deviceToken": token,
+            "udidTail": auth::mask_tail(&udid),
+            "warning": "令牌只显示这一次；重新生成会让旧令牌失效，SideBridge 里要同步更换",
+        }))
+        .into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -698,13 +899,6 @@ struct SignSbRequest {
     confirm_cert_risk: bool,
 }
 
-fn sidebridge_ipa_path(state: &AppState) -> PathBuf {
-    if let Ok(p) = std::env::var("JAS_SIDEBRIDGE_IPA") {
-        return PathBuf::from(p);
-    }
-    PathBuf::from(&state.config.storage.ipa_dir).join("sidebridge.ipa")
-}
-
 fn session_dir(state: &AppState, session_id: &str) -> PathBuf {
     PathBuf::from(&state.config.storage.ipa_dir)
         .join("onboard")
@@ -738,15 +932,12 @@ async fn sign_sb(
             "先把设备注册到 team 再签名",
         );
     }
-    let ipa_path = sidebridge_ipa_path(&state);
+    let ipa_path = api::sidebridge_ipa_path(&state);
     if tokio::fs::metadata(&ipa_path).await.is_err() {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "sidebridge_ipa_missing",
-            format!(
-                "服务器上没有未签名的 SideBridge 安装包（{}），请管理员先放好",
-                ipa_path.display()
-            ),
+            "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
         );
     }
     set_step(&state, &session.id, "signing", None).await;
@@ -769,10 +960,28 @@ async fn run_sign_sb(state: AppState, session: Session, ipa_path: PathBuf) {
             .bind(&session.id)
             .execute(&state.db)
             .await;
-            info!("Onboard session {} SideBridge signed: {bundle_id}", session.id);
+            if let Some(udid) = &session.udid {
+                let _ = sqlx::query(
+                    "INSERT INTO sb_resign (udid, bundle_id, last_signed_at) VALUES (?, ?, ?) \
+                     ON CONFLICT(udid) DO UPDATE SET bundle_id = excluded.bundle_id, \
+                     last_signed_at = excluded.last_signed_at",
+                )
+                .bind(udid)
+                .bind(&bundle_id)
+                .bind(auth::now())
+                .execute(&state.db)
+                .await;
+            }
+            info!(
+                "Onboard session {} SideBridge signed: {bundle_id}",
+                auth::mask_tail(&session.id)
+            );
         }
         Err(message) => {
-            warn!("Onboard sign {} failed: {message}", session.id);
+            warn!(
+                "Onboard sign {} failed: {message}",
+                auth::mask_tail(&session.id)
+            );
             set_step(&state, &session.id, "team_registered", Some(&message)).await;
         }
     }
@@ -780,7 +989,8 @@ async fn run_sign_sb(state: AppState, session: Session, ipa_path: PathBuf) {
 
 fn base_url(headers: &HeaderMap) -> String {
     let host = headers
-        .get(header::HOST)
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
     let proto = headers
@@ -801,10 +1011,7 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn signed_session(
-    state: &AppState,
-    token: &str,
-) -> Result<Session, Response> {
+async fn signed_session(state: &AppState, token: &str) -> Result<Session, Response> {
     let session = load_session(state, token).await.ok_or_else(|| {
         api_error(StatusCode::NOT_FOUND, "job_not_found", "安装链接不存在或已过期")
     })?;
@@ -830,11 +1037,6 @@ async fn manifest(
     let base = base_url(&headers);
     let ipa_url = format!("{base}/onboard/install/{token}/app.ipa");
     let bundle_id = session.bundle_id.clone().unwrap_or_default();
-    let title = session
-        .device_name
-        .as_ref()
-        .map(|_| "SideBridge".to_string())
-        .unwrap_or_else(|| "SideBridge".to_string());
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -861,7 +1063,7 @@ async fn manifest(
         <key>kind</key>
         <string>software</string>
         <key>title</key>
-        <string>{}</string>
+        <string>SideBridge</string>
       </dict>
     </dict>
   </array>
@@ -870,7 +1072,6 @@ async fn manifest(
 "#,
         xml_escape(&ipa_url),
         xml_escape(&bundle_id),
-        xml_escape(&title),
     );
     (
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
@@ -910,3 +1111,4 @@ async fn wizard_page() -> Html<&'static str> {
 }
 
 const WIZARD_HTML: &str = include_str!("onboard_wizard.html");
+

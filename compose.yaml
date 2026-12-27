@@ -6,5 +6,22 @@ services:
     environment:
       JAS_SECRET_KEY: ${JAS_SECRET_KEY:?generate one with `openssl rand -hex 32`}
     volumes:
+      # JAS only ever writes inside its own data directory.
       - ./data:/var/lib/jas
     restart: unless-stopped
+    # Resource caps: signing is bursty but must not starve the host.
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

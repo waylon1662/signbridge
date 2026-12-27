@@ -34,7 +34,7 @@ use isideload::{
 };
 use std::io::Write;
 
-use crate::server::{crypto::Crypto, db::storage::DbStorage};
+use crate::server::{auth::mask_tail, crypto::Crypto, db::storage::DbStorage};
 
 async fn open_cdtunnel(
     device_ip: &str,
@@ -43,14 +43,14 @@ async fn open_cdtunnel(
     let mut rpf = RpPairingFile::from_bytes(pairing_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid pairing file: {e:?}"))?;
 
-    info!("Connecting to RPPairing at {device_ip}:49152");
+    info!("Connecting to RPPairing at {}:49152", mask_tail(device_ip));
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::TcpStream::connect((device_ip, 49152u16)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {device_ip}:49152 timed out"))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {device_ip}:49152 failed: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {}:49152 timed out", mask_tail(device_ip)))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {}:49152 failed: {e}", mask_tail(device_ip)))?;
 
     let socket = RpPairingSocket::new(stream);
     let mut rpc = RemotePairingClient::new(socket, "jas");
@@ -66,7 +66,7 @@ async fn open_cdtunnel(
         .create_tcp_listener()
         .await
         .map_err(|e| anyhow::anyhow!("create_tcp_listener failed: {e:?}"))?;
-    info!("CDTunnel listener on {device_ip}:{tunnel_port}");
+    info!("CDTunnel listener on {}:{tunnel_port}", mask_tail(device_ip));
 
     let tunnel_stream = tokio::net::TcpStream::connect((device_ip, tunnel_port))
         .await
@@ -88,7 +88,7 @@ async fn open_cdtunnel(
         .map_err(|e| anyhow::anyhow!("Invalid tunnel server IP: {e}"))?;
     let mtu = tunnel.info.mtu;
     let rsd_port = tunnel.info.server_rsd_port;
-    info!("CDTunnel up: client={client_ip} server={server_ip} rsd={rsd_port} mtu={mtu}");
+    info!("CDTunnel up: client={} server={} rsd={rsd_port} mtu={mtu}", mask_tail(&client_ip.to_string()), mask_tail(&server_ip.to_string()));
 
     let raw = tunnel.into_inner();
     let mut adapter = tcp::adapter::Adapter::new(Box::new(raw), client_ip, server_ip);
@@ -116,7 +116,7 @@ async fn open_cdtunnel_preferring_mdns(
             match open_cdtunnel(ip, pairing_bytes).await {
                 Ok(out) => return Ok(out),
                 Err(e) => {
-                    info!("mDNS IP {ip} failed ({e}); falling back to manual IP {manual_ip}");
+                    info!("mDNS IP {} failed; falling back to manual IP {}", mask_tail(ip), mask_tail(manual_ip));
                 }
             }
         }
@@ -150,7 +150,7 @@ pub async fn list_installed_bundle_ids(
         }
     }
 
-    info!("Device {device_ip} reports {} installed apps", ids.len());
+    info!("Device {} reports {} installed apps", mask_tail(device_ip), ids.len());
     Ok(ids)
 }
 
@@ -167,7 +167,7 @@ pub async fn uninstall_app(
         .await
         .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
 
-    info!("Uninstalling {bundle_id} from {device_ip}");
+    info!("Uninstalling {bundle_id} from {}", mask_tail(device_ip));
     instproxy
         .uninstall(bundle_id, None)
         .await
@@ -217,8 +217,8 @@ async fn tcp_ping_one(ip: &str) -> anyhow::Result<u64> {
         tokio::net::TcpStream::connect((ip, 49152u16)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {ip}:49152 timed out"))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {ip}:49152 failed: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {}:49152 timed out", mask_tail(ip)))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {}:49152 failed: {e}", mask_tail(ip)))?;
     Ok(start.elapsed().as_millis() as u64)
 }
 
@@ -231,7 +231,7 @@ pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<
         match tcp_ping_one(ip).await {
             Ok(ms) => return Ok(ms),
             Err(e) => {
-                info!("mDNS IP {ip} unreachable ({e}); falling back to manual IP {device_ip}");
+                info!("mDNS IP {} unreachable; falling back to manual IP {}", mask_tail(ip), mask_tail(device_ip));
                 return tcp_ping_one(device_ip).await.map_err(|manual_err| {
                     anyhow::anyhow!("{manual_err} (mDNS IP also unreachable: {e})")
                 });
@@ -241,11 +241,31 @@ pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<
     tcp_ping_one(device_ip).await
 }
 
-/// Parse a pairing plist to confirm it is structurally valid.
+/// Parse an RPPairing plist to confirm it is structurally valid.
 pub fn validate_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
     RpPairingFile::from_bytes(bytes)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Invalid pairing file: {e:?}"))
+}
+
+/// Parse a lockdown pairing plist (direct mode) and require the keys a
+/// real pair record carries, so junk uploads are rejected up front.
+pub fn validate_lockdown_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
+    let dict: plist::Dictionary = plist::from_bytes(bytes)
+        .map_err(|e| anyhow::anyhow!("Invalid lockdown pairing file: {e}"))?;
+    let has = |k: &str| dict.contains_key(k);
+    let identity = has("HostID") || has("SystemBUID");
+    let credential = has("DeviceCertificate")
+        || has("HostCertificate")
+        || has("RootCertificate")
+        || has("HostPrivateKey");
+    if identity && credential {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Invalid lockdown pairing file: missing HostID/SystemBUID or certificate keys"
+        ))
+    }
 }
 
 /// Storage prefix used to scope anisette state (and other sideload storage)
@@ -415,7 +435,7 @@ pub async fn get_dev_session(
                     duration: cached.duration,
                     expiry: cached.expiry,
                 };
-                info!("Using cached xcode.auth token for {apple_id}");
+                info!("Using cached xcode.auth token for {}", mask_tail(apple_id));
                 return Ok(DeveloperSession::new(
                     token,
                     adsid,

@@ -1,12 +1,14 @@
 //! REST API for the SideBridge client (方案 B: login + signing stay server-side).
 //!
 //! Routes (served on the same listener as the Leptos portal; clients reach
-//! them over Tailscale Serve, never the public internet):
-//!   GET  /status              -> {loggedIn, account, team}
+//! them over public HTTPS with a device token, or over Tailscale Serve
+//! 8443 as the management channel — see auth.rs for the exact policy):
+//!   GET  /status              -> {loggedIn, account, team, sidebridge}
 //!   POST /refresh-profiles    -> {profiles: [{bundleIdentifier, profileDataBase64}]}
 //!   POST /sign                -> 202 {jobId}   (multipart: ipa file + profiles JSON)
 //!   GET  /sign/{jobId}        -> {jobId, status, error, bundleId, createdAt}
 //!   GET  /sign/{jobId}/download -> signed IPA bytes
+//!   POST /device/resign-sb    -> 202 {jobId}   (re-sign stored SideBridge IPA)
 //!
 //! Errors are uniformly `{error: {code, message}}`.
 
@@ -18,7 +20,7 @@ use std::{
 
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -37,6 +39,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::server::{
+    auth,
     db::{self, storage::DbStorage, AccountRow},
     sideload,
     state::AppState,
@@ -55,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/sign/{job_id}", get(sign_status))
         .route("/sign/{job_id}/download", get(sign_download))
+        .route("/device/resign-sb", post(resign_sb))
         .with_state(state)
 }
 
@@ -189,14 +193,25 @@ pub(crate) async fn fetch_team(
 // GET /status
 // ---------------------------------------------------------------------------
 
-async fn status(State(state): State<AppState>) -> Response {
+async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let device_udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let device_auth = if device_udid.is_some() { "token" } else { "management" };
+    let sidebridge = sidebridge_status(&state).await;
     let account = match first_account(&state).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
     let Some((row, encrypted_spd)) = account else {
-        return Json(json!({ "loggedIn": false, "account": null, "team": null }))
-            .into_response();
+        return Json(json!({
+            "loggedIn": false, "account": null, "team": null,
+            "deviceAuth": device_auth,
+            "deviceTokenRequired": auth::token_required(&headers),
+            "sidebridge": sidebridge,
+        }))
+        .into_response();
     };
 
     // Enrich with live portal data (team name/type, session validity) but
@@ -254,6 +269,9 @@ async fn status(State(state): State<AppState>) -> Response {
         "account": { "appleID": row.apple_id, "identifier": row.id },
         "team": team,
         "sessionValid": session_valid,
+        "deviceAuth": device_auth,
+        "deviceTokenRequired": auth::token_required(&headers),
+        "sidebridge": sidebridge,
     }))
     .into_response()
 }
@@ -284,7 +302,14 @@ struct RefreshItem {
     is_extension: bool,
 }
 
-async fn refresh_profiles(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+async fn refresh_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
+        return resp;
+    }
     let req: RefreshRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
@@ -422,6 +447,8 @@ struct SignJob {
     bundle_id: Option<String>,
     created_at: i64,
     dir: PathBuf,
+    kind: &'static str, // "upload" | "sidebridge"
+    udid: Option<String>,
 }
 
 fn sign_jobs() -> &'static Arc<Mutex<HashMap<String, SignJob>>> {
@@ -454,7 +481,14 @@ fn set_job(job_id: &str, update: impl FnOnce(&mut SignJob)) {
     }
 }
 
-async fn sign(State(state): State<AppState>, mut multipart: Multipart) -> Response {
+async fn sign(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
+        return resp;
+    }
     cleanup_expired_jobs();
 
     // Fail fast when there is no account to sign with.
@@ -562,10 +596,12 @@ async fn sign(State(state): State<AppState>, mut multipart: Multipart) -> Respon
                 bundle_id: None,
                 created_at: chrono::Utc::now().timestamp(),
                 dir: dir.clone(),
+                kind: "upload",
+                udid: None,
             },
         );
     }
-    info!("API sign job {job_id} queued");
+    info!("API sign job {} queued", auth::mask_tail(&job_id));
     tokio::spawn(run_sign_job(state, job_id.clone(), ipa_path, dir));
 
     (
@@ -579,14 +615,18 @@ async fn run_sign_job(state: AppState, job_id: String, ipa_path: PathBuf, dir: P
     set_job(&job_id, |j| j.status = "running");
     match sign_ipa(&state, &ipa_path, &dir).await {
         Ok(bundle_id) => {
-            info!("API sign job {job_id} done: {bundle_id}");
+            info!(
+                "API sign job {} done: {bundle_id}",
+                auth::mask_tail(&job_id)
+            );
+            record_sb_resign(&state, &job_id, &bundle_id).await;
             set_job(&job_id, |j| {
                 j.status = "done";
                 j.bundle_id = Some(bundle_id);
             });
         }
         Err(message) => {
-            warn!("API sign job {job_id} failed: {message}");
+            warn!("API sign job {} failed: {message}", auth::mask_tail(&job_id));
             let (_, code) = map_portal_error(&message);
             set_job(&job_id, |j| {
                 j.status = "failed";
@@ -668,7 +708,14 @@ fn get_job(job_id: &str) -> Option<SignJob> {
         .cloned()
 }
 
-async fn sign_status(Path(job_id): Path<String>) -> Response {
+async fn sign_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Response {
+    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
+        return resp;
+    }
     match get_job(&job_id) {
         Some(job) => Json(json!({
             "jobId": job_id,
@@ -686,7 +733,14 @@ async fn sign_status(Path(job_id): Path<String>) -> Response {
     }
 }
 
-async fn sign_download(Path(job_id): Path<String>) -> Response {
+async fn sign_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Response {
+    if let Err(resp) = auth::require_device_auth(&state, &headers).await {
+        return resp;
+    }
     let Some(job) = get_job(&job_id) else {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -719,4 +773,131 @@ async fn sign_download(Path(job_id): Path<String>) -> Response {
             format!("read signed IPA: {e}"),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// SideBridge self-resign: the stored unsigned IPA (data/ipas/sidebridge.ipa)
+// is re-signed on demand, including SideBridge itself, so the client can
+// renew before the free certificate expires (~7 days). Same confirmation
+// and async job flow as the wizard's sign-sb.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn sidebridge_ipa_path(state: &AppState) -> PathBuf {
+    if let Ok(p) = std::env::var("JAS_SIDEBRIDGE_IPA") {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(&state.config.storage.ipa_dir).join("sidebridge.ipa")
+}
+
+async fn sidebridge_status(state: &AppState) -> Value {
+    let last_signed_at: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(last_signed_at) FROM sb_resign")
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    json!({
+        "ipaPresent": tokio::fs::metadata(sidebridge_ipa_path(state)).await.is_ok(),
+        "lastSignedAt": last_signed_at,
+        // Free-certificate lifetime is about 7 days; exact expiry is in
+        // the embedded profile, this is the client's renew-by hint.
+        "expiresAt": last_signed_at.map(|t| t + 7 * 86400),
+    })
+}
+
+async fn record_sb_resign(state: &AppState, job_id: &str, bundle_id: &str) {
+    let job = get_job(job_id);
+    let Some(job) = job else { return };
+    if job.kind != "sidebridge" {
+        return;
+    }
+    let udid = job.udid.unwrap_or_else(|| "management".to_string());
+    let _ = sqlx::query(
+        "INSERT INTO sb_resign (udid, bundle_id, last_signed_at) VALUES (?, ?, ?) \
+         ON CONFLICT(udid) DO UPDATE SET bundle_id = excluded.bundle_id, \
+         last_signed_at = excluded.last_signed_at",
+    )
+    .bind(&udid)
+    .bind(bundle_id)
+    .bind(auth::now())
+    .execute(&state.db)
+    .await;
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResignSbRequest {
+    #[serde(default)]
+    confirm_cert_risk: bool,
+}
+
+async fn resign_sb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let udid = match auth::require_device_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let req: ResignSbRequest = serde_json::from_slice(&body).unwrap_or(ResignSbRequest {
+        confirm_cert_risk: false,
+    });
+    if !req.confirm_cert_risk {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "cert_risk_not_confirmed",
+            "请先确认证书吊销风险再重签（confirmCertRisk=true）",
+        );
+    }
+    match first_account(&state).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_logged_in(),
+        Err(resp) => return resp,
+    }
+    let ipa_path = sidebridge_ipa_path(&state);
+    if tokio::fs::metadata(&ipa_path).await.is_err() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sidebridge_ipa_missing",
+            "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
+        );
+    }
+    cleanup_expired_jobs();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let dir = PathBuf::from(&state.config.storage.ipa_dir)
+        .join("sign-jobs")
+        .join(&job_id);
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("create job dir: {e}"),
+        );
+    }
+    {
+        let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        jobs.insert(
+            job_id.clone(),
+            SignJob {
+                status: "queued",
+                error: None,
+                bundle_id: None,
+                created_at: chrono::Utc::now().timestamp(),
+                dir: dir.clone(),
+                kind: "sidebridge",
+                udid,
+            },
+        );
+    }
+    info!(
+        "API SideBridge resign job {} queued",
+        auth::mask_tail(&job_id)
+    );
+    tokio::spawn(run_sign_job(state, job_id.clone(), ipa_path, dir));
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "jobId": job_id, "status": "queued" })),
+    )
+        .into_response()
 }

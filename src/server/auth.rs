@@ -1,0 +1,203 @@
+//! Device-token authentication for the SideBridge client API.
+//!
+//! Policy (direct + loopback dual mode, agreed 2026-12-27):
+//!   - Public HTTPS (reverse proxy, e.g. sr.example.com via Caddy):
+//!     `X-Device-Token` is REQUIRED. The proxy bypasses the portal login
+//!     (Authelia) for API paths only; the device token is the credential.
+//!   - Management channel (Tailscale Serve 8443 / localhost): token is
+//!     optional so already-deployed clients keep working during trial.
+//!     A token that IS presented must be valid, on every channel.
+//!   - `JAS_REQUIRE_DEVICE_TOKEN=1` forces the token on every channel
+//!     once all clients send it.
+//!
+//! Tokens are issued by the onboarding wizard (bound to a UDID), shown
+//! once, and stored only as sha256 hashes. Re-issuing rotates the token
+//! and invalidates the previous one.
+
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
+
+use axum::{
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use rand::RngCore;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tracing::info;
+
+use crate::server::state::AppState;
+
+pub fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "error": { "code": code, "message": message.into() } })),
+    )
+        .into_response()
+}
+
+pub fn hash_hex(input: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Log-safe identifier: only the last four characters survive.
+pub fn mask_tail(value: &str) -> String {
+    let tail: String = value.chars().rev().take(4).collect();
+    format!("…{}", tail.chars().rev().collect::<String>())
+}
+
+/// First hop of X-Forwarded-For, else "local" (Serve / localhost).
+pub fn client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+/// True when the request arrived via the public reverse proxy rather than
+/// Tailscale Serve / localhost. Forging X-Forwarded-Host on the management
+/// channel only makes auth stricter, never weaker; the public proxy sets
+/// it itself and clients cannot strip it.
+pub fn is_public_request(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-forwarded-host") {
+        return true;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let host = host.rsplit(':').next_back().unwrap_or(host);
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    !(host.is_empty()
+        || host == "localhost"
+        || host.starts_with("127.")
+        || host == "::1"
+        || host.ends_with(".ts.net"))
+}
+
+pub fn token_required(headers: &HeaderMap) -> bool {
+    matches!(
+        std::env::var("JAS_REQUIRE_DEVICE_TOKEN").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    ) || is_public_request(headers)
+}
+
+/// Issue (or rotate) the device token for a UDID. Plaintext is returned
+/// exactly once; only its hash is stored.
+pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, String> {
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let token = hex::encode(raw);
+    sqlx::query(
+        "INSERT INTO device_tokens (udid, token_hash, created_at, last_used_at, revoked_at) \
+         VALUES (?, ?, ?, NULL, NULL) \
+         ON CONFLICT(udid) DO UPDATE SET token_hash = excluded.token_hash, \
+         created_at = excluded.created_at, last_used_at = NULL, revoked_at = NULL",
+    )
+    .bind(udid)
+    .bind(hash_hex(&token))
+    .bind(now())
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    info!("Device token issued for UDID {}", mask_tail(udid));
+    Ok(token)
+}
+
+pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String> {
+    let udid: Option<String> = sqlx::query_scalar(
+        "SELECT udid FROM device_tokens WHERE token_hash = ? AND revoked_at IS NULL",
+    )
+    .bind(hash_hex(token.trim()))
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    if let Some(udid) = &udid {
+        let _ = sqlx::query("UPDATE device_tokens SET last_used_at = ? WHERE udid = ?")
+            .bind(now())
+            .bind(udid)
+            .execute(&state.db)
+            .await;
+    }
+    udid
+}
+
+pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM device_tokens WHERE udid = ? AND revoked_at IS NULL",
+    )
+    .bind(udid)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    found.is_some()
+}
+
+/// Gate for client API routes. Returns the token's UDID when a valid token
+/// was presented, `None` for the management channel without a token.
+pub async fn require_device_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<String>, Response> {
+    let presented = headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match presented {
+        Some(token) => match verify_device_token(state, &token).await {
+            Some(udid) => Ok(Some(udid)),
+            None => Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "device_token_invalid",
+                "设备令牌不对或已被更换，请在向导页重新生成并填进 SideBridge",
+            )),
+        },
+        None if token_required(headers) => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "device_token_required",
+            "公网访问需要设备令牌（X-Device-Token），请先在向导页生成并填进 SideBridge",
+        )),
+        None => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pairing-code / session-creation rate limiting (in-memory; the code is
+// only 6 digits, so guessing must be throttled per source IP).
+// ---------------------------------------------------------------------------
+
+fn attempts() -> &'static Mutex<HashMap<String, Vec<i64>>> {
+    static ATTEMPTS: OnceLock<Mutex<HashMap<String, Vec<i64>>>> = OnceLock::new();
+    ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record an attempt under `key`; false when the budget is exhausted.
+pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
+    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
+    let cutoff = now() - window_secs;
+    map.retain(|_, v| {
+        v.retain(|t| *t > cutoff);
+        !v.is_empty()
+    });
+    let entry = map.entry(key.to_string()).or_default();
+    if entry.len() >= max {
+        return false;
+    }
+    entry.push(now());
+    true
+}
