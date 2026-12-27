@@ -84,8 +84,9 @@ the wizard; 5) install over USB with both pairings injected. The web wizard at
 server. Free-account limits: at most 3 sideloaded apps at once, 10 App IDs per
 7 days, 3 devices, 2 certificates; signing with full certificates revokes an old
 one. Dual transport: direct lockdownd 62078 first, loopback 49152 fallback.
-Backup export: `POST /admin/backup/export`, admin only (helper tokens rejected),
-data directory encrypted with a key derived from the export password.
+Backup export/import: `POST /admin/backup/export` / `POST /admin/backup/import`
+(or the portal page `/admin/backup`), admin only (helper tokens rejected),
+whitelisted contents encrypted with a PBKDF2-derived key; import applies on restart.
 
 ### Our changes
 
@@ -138,6 +139,18 @@ data directory encrypted with a key derived from the export password.
   download-only token, not the wizard session token. Reverse-proxy paths
   that bypass the login layer must strip client-supplied `Remote-*`,
   `X-Forwarded-User` and `X-Auth-Request-*` headers.
+- Channel classification is by peer IP (the forgeable Host header
+  is never trusted): loopback/tailnet direct or Tailscale Serve is
+  the management channel; a public reverse proxy forwarding a
+  public client IP is the public channel and requires portal
+  login. Declare a non-local proxy with `SIGNBRIDGE_TRUSTED_PROXIES`
+  (comma-separated CIDRs); override management ranges with
+  `SIGNBRIDGE_MANAGEMENT_CIDRS` (default loopback + tailnet).
+  Missing/invalid/all-zero `JAS_SECRET_KEY` refuses to start.
+- Backup: export/import from Settings or `/admin/backup` (admin
+  password + export password, PBKDF2-encrypted, whitelisted
+  contents, tokens excluded); import is staged and applied on
+  restart after backing up current data to `pre-import-<ts>/`.
 - Deployment: binds `127.0.0.1:3000` by default; `compose.yaml` pulls the GHCR
   image — set `JAS_IMAGE_TAG` in `.env` to the commit-sha tag to deploy —
   and requires device tokens. `idevice` is pinned to `=0.1.68`.

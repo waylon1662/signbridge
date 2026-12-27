@@ -133,9 +133,16 @@ async fn check_and_enqueue(state: &AppState) {
             continue;
         }
         let job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(e) = db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
-            error!("Scheduler: failed to insert job: {e}");
-            continue;
+        match db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
+            Ok(true) => {}
+            Ok(false) => {
+                info!("Scheduler: refresh already active for app {}, skipping", app.id);
+                continue;
+            }
+            Err(e) => {
+                error!("Scheduler: failed to insert job: {e}");
+                continue;
+            }
         }
 
         let req = JobRequest {
@@ -184,9 +191,18 @@ async fn execute_job(state: AppState, req: JobRequest) {
         }
     );
 
-    if let Err(e) = db::update_job_status(&state.db, job_id, "running", None).await {
-        error!("Job {job_id}: failed to mark running: {e}");
-        return;
+    // CAS queued -> running: a job recovered as orphan, already
+    // claimed, or never inserted (unique-index conflict) must not run.
+    match db::claim_job(&state.db, job_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!("Job {job_id}: not queued anymore, skipping");
+            return;
+        }
+        Err(e) => {
+            error!("Job {job_id}: failed to claim: {e}");
+            return;
+        }
     }
 
     // 续签（定时/手动都走这里）失败自动重试：最多 3 次，
@@ -209,7 +225,9 @@ async fn execute_job(state: AppState, req: JobRequest) {
         .await;
         match run_job(&state, &req).await {
             Ok(v) => break Ok(v),
-            Err(e) if attempt < max_attempts => {
+            Err(e) if attempt < max_attempts
+                && crate::server::api::is_transient_portal_error(&e.to_string()) =>
+            {
                 warn!(
                     "Job {job_id} attempt {attempt}/{max_attempts} failed: {e}; retrying"
                 );
@@ -234,8 +252,8 @@ async fn execute_job(state: AppState, req: JobRequest) {
             info!("Job {job_id} complete (bundle id: {real_bundle_id})");
         }
         Err(e) => {
-            let msg = if max_attempts > 1 {
-                format!("续签失败（已自动重试 {max_attempts} 次）：{e}")
+            let msg = if attempt > 1 {
+                format!("续签失败（已自动重试 {attempt} 次）：{e}")
             } else {
                 e.to_string()
             };
@@ -250,13 +268,22 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("Device {} not found", req.device_id))?;
 
-    let account_row = sqlx::query!(
-        "SELECT apple_id, session_blob FROM apple_accounts WHERE id = ?",
-        req.account_id
-    )
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("Account {} not found", req.account_id))?;
+    let account_row = {
+        use sqlx::Row;
+        let row = sqlx::query(
+            "SELECT apple_id, session_blob, team_id FROM apple_accounts WHERE id = ?",
+        )
+        .bind(&req.account_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Account {} not found", req.account_id))?;
+        (
+            row.get::<String, _>("apple_id"),
+            row.get::<Vec<u8>, _>("session_blob"),
+            row.get::<Option<String>, _>("team_id"),
+        )
+    };
+    let (account_apple_id, account_session_blob, account_team_id) = &account_row;
 
     let anisette_url = state.anisette_url.read().await.clone();
 
@@ -271,13 +298,14 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         match crate::server::sideload::refresh_provisioning_profile(
             &state.db,
             &state.crypto,
-            &account_row.apple_id,
-            &account_row.session_blob,
+            account_apple_id,
+            account_session_blob,
             &device.ip,
             device.mdns_ip.as_deref(),
             &device.pairing_blob,
             &app.bundle_id,
             &anisette_url,
+            account_team_id.as_deref(),
         )
         .await
         {
@@ -312,8 +340,8 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
     crate::server::sideload::install_ipa(
         &state.db,
         &state.crypto,
-        &account_row.apple_id,
-        &account_row.session_blob,
+        account_apple_id,
+        account_session_blob,
         &device.ip,
         device.mdns_ip.as_deref(),
         &device.name,
@@ -323,6 +351,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         &anisette_url,
         // Scheduled installs/refreshes never revoke a certificate.
         false,
+        account_team_id.as_deref(),
         move |progress, stage| {
             let db = db.clone();
             let job_id = job_id.clone();

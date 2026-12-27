@@ -23,6 +23,12 @@ pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
 
     sqlx::migrate!("./migrations").run(&pool).await?;
 
+    // Jobs queued/running when the process died will never resume
+    // (the in-memory channel is gone); fail them so they stop
+    // blocking the app as "already queued" forever. The scheduler
+    // re-enqueues refreshes that are still needed.
+    recover_orphaned_jobs(&pool).await;
+
     Ok(pool)
 }
 
@@ -152,10 +158,31 @@ pub async fn update_device_pairing(pool: &SqlitePool, id: &str, blob: &[u8]) -> 
     Ok(())
 }
 
+/// Delete a device and everything bound to its UDID: pairings,
+/// device token, self-resign record, TS mapping, wizard sessions.
+/// Apps/jobs cascade via foreign keys.
 pub async fn delete_device(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
-    sqlx::query!("DELETE FROM devices WHERE id = ?", id)
-        .execute(pool)
+    let udid: Option<String> = sqlx::query_scalar("SELECT udid FROM devices WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
         .await?;
+    let mut tx = pool.begin().await?;
+    if let Some(udid) = &udid {
+        for stmt in [
+            "DELETE FROM device_pairings WHERE udid = ?",
+            "DELETE FROM device_tokens WHERE udid = ?",
+            "DELETE FROM sb_resign WHERE udid = ?",
+            "DELETE FROM device_ts_map WHERE udid = ?",
+            "DELETE FROM onboard_sessions WHERE udid = ?",
+        ] {
+            sqlx::query(stmt).bind(udid).execute(&mut *tx).await?;
+        }
+    }
+    sqlx::query("DELETE FROM devices WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -206,10 +233,28 @@ pub async fn insert_account(
     Ok(())
 }
 
+/// Delete an account and its scoped sideload storage (anisette
+/// state, cached xcode token, signing certificate/key material).
+/// Apps keep their rows with account_id set NULL via foreign key.
 pub async fn delete_account(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
-    sqlx::query!("DELETE FROM apple_accounts WHERE id = ?", id)
-        .execute(pool)
+    let apple_id: Option<String> =
+        sqlx::query_scalar("SELECT apple_id FROM apple_accounts WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let mut tx = pool.begin().await?;
+    if let Some(apple_id) = &apple_id {
+        let prefix = crate::server::sideload::account_storage_prefix(apple_id);
+        sqlx::query("DELETE FROM sideload_storage WHERE key LIKE ? ESCAPE '\\'")
+            .bind(format!("{}/%", prefix.replace('%', "\\%").replace('_', "\\_")))
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM apple_accounts WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -487,16 +532,65 @@ pub async fn update_job_progress(
     Ok(())
 }
 
-pub async fn insert_job(pool: &SqlitePool, id: &str, app_id: &str, kind: &str) -> sqlx::Result<()> {
-    sqlx::query!(
-        "INSERT INTO jobs (id, app_id, kind, status) VALUES (?, ?, ?, 'queued')",
-        id,
-        app_id,
-        kind
+/// Insert a queued job. Returns false when the app already has an
+/// active job (partial unique index), so callers must not enqueue a
+/// worker request for a job row that does not exist.
+pub async fn insert_job(
+    pool: &SqlitePool,
+    id: &str,
+    app_id: &str,
+    kind: &str,
+) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO jobs (id, app_id, kind, status) VALUES (?, ?, ?, 'queued')          ON CONFLICT(app_id) WHERE status IN ('queued', 'running') DO NOTHING",
     )
+    .bind(id)
+    .bind(app_id)
+    .bind(kind)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
+}
+
+/// Fail jobs left queued/running by a previous process. Returns how
+/// many were recovered.
+pub async fn recover_orphaned_jobs(pool: &SqlitePool) -> u64 {
+    let now = chrono::Utc::now().timestamp();
+    match sqlx::query(
+        "UPDATE jobs SET status = 'failed',          error = '服务器重启，任务中断，请重新发起', finished_at = ?          WHERE status IN ('queued', 'running')",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    {
+        Ok(r) => {
+            if r.rows_affected() > 0 {
+                tracing::warn!(
+                    "Recovered {} orphaned job(s) from previous run",
+                    r.rows_affected()
+                );
+            }
+            r.rows_affected()
+        }
+        Err(e) => {
+            tracing::error!("Orphaned-job recovery failed: {e}");
+            0
+        }
+    }
+}
+
+/// CAS queued -> running; false when the job was already taken,
+/// finished, or recovered as an orphan (worker must not run it).
+pub async fn claim_job(pool: &SqlitePool, id: &str) -> sqlx::Result<bool> {
+    let now = chrono::Utc::now().timestamp();
+    let result = sqlx::query(
+        "UPDATE jobs SET status = 'running', started_at = ?          WHERE id = ? AND status = 'queued'",
+    )
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn update_job_status(

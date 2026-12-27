@@ -21,8 +21,14 @@ pub struct PendingLogin {
     /// pollers can't insert it twice.
     pub finalized: AtomicBool,
     /// Set on abort / superseded by a new login; the login thread
-    /// checks it between attempts and before finalizing.
+    /// checks it between attempts, in the 2FA callback (abort wins
+    /// over a queued answer), and before finalizing.
     pub cancelled: AtomicBool,
+    /// Serializes finalization against abort so an abort that lands
+    /// first cannot be overwritten by a late account insert.
+    pub finalize_lock: Mutex<()>,
+    /// 2FA actions submitted (rate limit against Apple spam).
+    pub two_factor_actions: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]

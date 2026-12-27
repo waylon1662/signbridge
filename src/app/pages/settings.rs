@@ -165,6 +165,15 @@ pub fn Settings() -> impl IntoView {
                                         " 指定自定义路径），然后重启 JAS。"
                                     </p>
                                     <div class="card">
+                                        <h2>"备份"</h2>
+                                        <p class="hint">
+                                            "导出/导入服务端备份（登录态、配对、设备映射；令牌不导出）。需要管理员密码。"
+                                        </p>
+                                        <a class="btn btn-primary" href="/admin/backup">
+                                            "打开备份页"
+                                        </a>
+                                    </div>
+                                    <div class="card">
                                         <h2>"Anisette 服务器"</h2>
                                         <form on:submit=on_anisette_save>
                                             <div class="form-row">

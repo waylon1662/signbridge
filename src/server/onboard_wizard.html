@@ -100,6 +100,9 @@
 const params = new URLSearchParams(location.search);
 let token = params.get('token') || '';
 let code = params.get('code') || '';
+// Credentials live in memory + headers only; scrub them from the
+// URL so they don't leak via history, screenshots or Referer.
+if (token || code) history.replaceState(null, '', '/onboard');
 let state = null;
 
 function headers() { return { 'X-Onboard-Token': token }; }
@@ -119,7 +122,7 @@ function mark(id, cls) { document.getElementById(id).className = 'card ' + cls; 
 async function newSession() {
   const s = await api('/onboard/api/sessions', { method: 'POST', headers: {} });
   token = s.token; code = s.code;
-  history.replaceState(null, '', '/onboard?token=' + token + '&code=' + code);
+  history.replaceState(null, '', '/onboard');
   document.getElementById('code').textContent = code;
   refresh();
 }

@@ -12,24 +12,27 @@
 //!   `SIGNBRIDGE_ADMIN_PASSWORD_FILE`) and restart — a fresh one is
 //!   generated and printed once; all other data is untouched.
 //!
-//! The management channel (localhost / Tailscale Serve) and a
-//! reverse-proxy login (Authelia Remote-* headers) still count as
+//! The management channel (peer-IP based: loopback / tailnet, or
+//! Tailscale Serve through the trusted local proxy — never the
+//! forgeable Host header) and a reverse-proxy login (Authelia
+//! Remote-* headers from the trusted proxy only) still count as
 //! logged in, matching `auth::portal_logged_in`; the built-in
 //! password protects public access when no proxy login is set up.
 //! Client API and helper/install bypass paths keep their own
 //! scoped credentials and are not gated here.
 
 use std::{
+    net::SocketAddr,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 use axum::{
-    extract::{Form, Query, Request},
+    extract::{ConnectInfo, Form, Query, Request},
     http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::get,
     Router,
 };
 use base64::prelude::*;
@@ -42,13 +45,14 @@ use crate::server::{auth, config::Config};
 
 const COOKIE_NAME: &str = "sb_admin";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
-const HASH_ITERATIONS: u32 = 210_000;
+const HASH_ITERATIONS: u32 = 600_000;
+const LEGACY_HASH_ITERATIONS: u32 = 210_000;
 const MIN_NEW_PASSWORD_LEN: usize = 12;
 
 /// Call once at startup, after logging is up: resolve the password
 /// file inside the data volume and generate + print the first
 /// password if there is none yet.
-pub fn init(config: &Config) {
+pub fn init(config: &Config, secret_key: [u8; 32]) {
     let path = std::env::var("SIGNBRIDGE_ADMIN_PASSWORD_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -60,7 +64,7 @@ pub fn init(config: &Config) {
         });
     // OnceLock set is first-writer-wins; init runs once at startup.
     let _ = ADMIN_FILE.set(path);
-    let _ = ADMIN_SECRET.set(hex::encode(config.secret_key_bytes()));
+    let _ = ADMIN_SECRET.set(hex::encode(secret_key));
     ensure_password();
 }
 
@@ -78,7 +82,8 @@ fn secret() -> String {
     ADMIN_SECRET.get().cloned().unwrap_or_default()
 }
 
-fn hash_password(password: &str, salt_hex: &str, iterations: u32) -> String {
+/// Legacy iterated-SHA256 hash (v1 lines only; new lines are v2).
+fn hash_password_legacy(password: &str, salt_hex: &str, iterations: u32) -> String {
     let mut state = Sha256::digest(format!("{salt_hex}:{password}").as_bytes()).to_vec();
     for _ in 1..iterations {
         let mut h = Sha256::new();
@@ -93,17 +98,19 @@ fn make_hash_line(password: &str) -> String {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     let salt_hex = hex::encode(salt);
-    format!(
-        "v1${HASH_ITERATIONS}${salt_hex}${}",
-        hash_password(password, &salt_hex, HASH_ITERATIONS)
-    )
+    let dk = crate::server::crypto::pbkdf2_hmac_sha256(
+        password.as_bytes(),
+        &salt,
+        HASH_ITERATIONS,
+    );
+    format!("v2${HASH_ITERATIONS}${salt_hex}${}", hex::encode(dk))
 }
 
 fn read_hash_line() -> Option<String> {
     let line = std::fs::read_to_string(file_path()).ok()?;
     let line = line.trim().to_string();
     let parts: Vec<&str> = line.split('$').collect();
-    if parts.len() == 4 && parts[0] == "v1" && parts[1].parse::<u32>().is_ok() {
+    if parts.len() == 4 && (parts[0] == "v1" || parts[0] == "v2") && parts[1].parse::<u32>().is_ok() {
         Some(line)
     } else {
         None
@@ -180,14 +187,49 @@ pub fn password_fingerprint() -> String {
     hex::encode(Sha256::digest(line.as_bytes()))
 }
 
+/// Short-lived cache of a just-verified password so Basic/header
+/// auth on every request does not run the KDF every time (which
+/// would itself be a CPU DoS). Keyed by password hash + the hash
+/// line in force; a password change invalidates it immediately.
+fn verified_cache() -> &'static Mutex<Option<(String, String, i64)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, String, i64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 pub fn verify_password(password: &str) -> bool {
+    // Passwords are exact: no trimming (a trailing space is part of it).
     let Some(line) = read_hash_line() else {
         return false;
     };
+    let pw_hash = auth::hash_hex(password);
+    {
+        let cache = verified_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_line, cached_pw, expiry)) = cache.as_ref() {
+            if cached_line == &line && cached_pw == &pw_hash && *expiry > auth::now() {
+                return true;
+            }
+        }
+    }
     let parts: Vec<&str> = line.split('$').collect();
-    let iterations: u32 = parts[1].parse().unwrap_or(HASH_ITERATIONS);
-    let candidate = hash_password(password.trim(), parts[2], iterations);
-    constant_time_eq(candidate.as_bytes(), parts[3].as_bytes())
+    let iterations: u32 = parts[1].parse().unwrap_or(LEGACY_HASH_ITERATIONS);
+    let candidate = if parts[0] == "v2" {
+        match hex::decode(parts[2]) {
+            Ok(salt) => hex::encode(crate::server::crypto::pbkdf2_hmac_sha256(
+                password.as_bytes(),
+                &salt,
+                iterations,
+            )),
+            Err(_) => return false,
+        }
+    } else {
+        hash_password_legacy(password, parts[2], iterations)
+    };
+    let ok = constant_time_eq(candidate.as_bytes(), parts[3].as_bytes());
+    if ok {
+        *verified_cache().lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((line, pw_hash, auth::now() + 300));
+    }
+    ok
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -201,19 +243,39 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Session epoch: bumping it (logout, password change) revokes every
+/// outstanding login cookie at once, not just the current browser's.
+fn epoch_path() -> PathBuf {
+    file_path().with_extension("epoch")
+}
+
+fn session_epoch() -> u64 {
+    std::fs::read_to_string(epoch_path())
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn bump_session_epoch() {
+    let next = session_epoch() + 1;
+    let _ = std::fs::write(epoch_path(), next.to_string());
+}
+
 fn session_mac(expiry: i64) -> String {
     let hash_line = read_hash_line().unwrap_or_default();
     let mut h = Sha256::new();
     h.update(secret().as_bytes());
     h.update(expiry.to_string().as_bytes());
     h.update(hash_line.as_bytes());
+    h.update(session_epoch().to_string().as_bytes());
     hex::encode(h.finalize())
 }
 
-fn make_cookie() -> String {
+fn make_cookie(headers: &HeaderMap) -> String {
     let expiry = auth::now() + SESSION_TTL_SECS;
+    let secure = if auth::is_https_request(headers) { "; Secure" } else { "" };
     format!(
-        "{COOKIE_NAME}={expiry}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}",
+        "{COOKIE_NAME}={expiry}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}",
         session_mac(expiry)
     )
 }
@@ -239,13 +301,13 @@ fn cookie_valid(headers: &HeaderMap) -> bool {
     false
 }
 
-fn basic_or_header_valid(headers: &HeaderMap) -> bool {
+fn presented_admin_password(headers: &HeaderMap) -> Option<String> {
     if let Some(pw) = headers
         .get("x-admin-password")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.is_empty())
     {
-        return verify_password(pw);
+        return Some(pw.to_string());
     }
     if let Some(authz) = headers
         .get(header::AUTHORIZATION)
@@ -256,13 +318,32 @@ fn basic_or_header_valid(headers: &HeaderMap) -> bool {
                 if let Ok(text) = String::from_utf8(decoded) {
                     // Single password: username is ignored.
                     if let Some((_, pw)) = text.split_once(':') {
-                        return verify_password(pw);
+                        return Some(pw.to_string());
                     }
                 }
             }
         }
     }
-    false
+    None
+}
+
+/// Header/Basic admin auth, failure-rate-limited per client IP just
+/// like the login form (previously this path was unthrottled).
+fn basic_or_header_valid(headers: &HeaderMap) -> bool {
+    let Some(pw) = presented_admin_password(headers) else {
+        return false;
+    };
+    let bucket = format!("admin-cred:{}", auth::client_ip(headers));
+    if !auth::rate_limit_check(&bucket, 10, 600) {
+        return false;
+    }
+    if verify_password(&pw) {
+        auth::rate_limit_clear(&bucket);
+        true
+    } else {
+        auth::rate_limit_record_failure(&bucket);
+        false
+    }
 }
 
 /// Built-in-password login via cookie, Basic auth, or header.
@@ -280,6 +361,7 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
         || path == "/version"
         || path == "/backup/ack"
         || path == "/refresh-profiles"
+        || path == "/device/token/revoke"
         || path == "/sign"
         || path.starts_with("/sign/")
         || path.starts_with("/device/")
@@ -333,12 +415,98 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
             ))
 }
 
+/// Mutating requests that rely on ambient auth (admin cookie,
+/// management channel, proxy identity) must carry a same-site
+/// Origin/Referer: browsers always send Origin on POST, so a
+/// cross-site form/fetch is rejected even though no cookie check
+/// would catch the management channel. Requests carrying their own
+/// token/password headers are not ambient and are exempt.
+fn csrf_ok(req: &Request) -> bool {
+    use axum::http::Method;
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    let headers = req.headers();
+    let own_credential = [
+        "x-device-token",
+        "x-helper-admin-token",
+        "x-helper-token",
+        "x-onboard-token",
+        "x-admin-password",
+    ]
+    .iter()
+    .any(|h| headers.contains_key(*h))
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("Bearer ") || s.starts_with("Basic "))
+            .unwrap_or(false);
+    if own_credential {
+        return true;
+    }
+    let expected_host = headers
+        .get("x-sb-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let origin_host = headers
+        .get(header::ORIGIN)
+        .or_else(|| headers.get(header::REFERER))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split("://").nth(1))
+        .map(|rest| rest.split('/').next().unwrap_or_default().to_ascii_lowercase());
+    match origin_host {
+        Some(host) => !expected_host.is_empty() && host == expected_host,
+        // No Origin/Referer: only the login form itself is allowed
+        // (login CSRF is bounded by the failure rate limit); every
+        // other ambient-auth mutation must prove same-site origin.
+        None => req.uri().path() == "/login",
+    }
+}
+
+fn add_security_headers(resp: &mut Response, path: &str) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        "nosniff".parse().unwrap(),
+    );
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    if path.starts_with("/onboard")
+        || path.starts_with("/helper")
+        || path.starts_with("/admin")
+        || path.starts_with("/device")
+        || path.starts_with("/sign")
+        || path == "/login"
+        || path == "/status"
+        || path == "/refresh-profiles"
+        || path == "/backup/ack"
+    {
+        headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
+}
+
 /// Gate portal pages, the wizard, and Leptos server functions.
-/// Exempt paths keep their own scoped credentials.
-pub async fn gate(req: Request, next: Next) -> Response {
+/// Exempt paths keep their own scoped credentials. Also the single
+/// place the request channel is classified from the peer IP.
+pub async fn gate(mut req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    auth::normalize_channel(req.headers_mut(), peer);
     let path = req.uri().path().to_string();
     if is_exempt(&path, req.headers()) || auth::portal_logged_in(req.headers()) {
-        return next.run(req).await;
+        if !csrf_ok(&req) {
+            return auth::api_error(
+                StatusCode::FORBIDDEN,
+                "csrf_check_failed",
+                "请求来源校验失败，请从门户页面操作",
+            );
+        }
+        let mut resp = next.run(req).await;
+        add_security_headers(&mut resp, &path);
+        return resp;
     }
     if path.starts_with("/onboard/api/")
         || path.starts_with("/api/")
@@ -436,8 +604,8 @@ async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response
 }
 
 async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
-    let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("admin-login:{ip}"), 10, 600) {
+    let bucket = format!("admin-login:{}", auth::client_ip(&headers));
+    if !auth::rate_limit_check(&bucket, 10, 600) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             page("SignBridge-签名门户", "<p class=\"err\">尝试太多次，请稍后再试 / Too many attempts</p>"),
@@ -445,18 +613,24 @@ async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Respon
             .into_response();
     }
     if !verify_password(&form.password) {
+        auth::rate_limit_record_failure(&bucket);
         return Redirect::to("/login?error=1").into_response();
     }
+    auth::rate_limit_clear(&bucket);
     let mut resp = Redirect::to(&safe_next(form.next)).into_response();
-    if let Ok(value) = make_cookie().parse() {
+    if let Ok(value) = make_cookie(&headers).parse() {
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
     resp
 }
 
-async fn logout() -> Response {
+async fn logout(headers: HeaderMap) -> Response {
+    // Revoke every outstanding session cookie, not just this one.
+    bump_session_epoch();
+    let secure = if auth::is_https_request(&headers) { "; Secure" } else { "" };
     let mut resp = Redirect::to("/login").into_response();
-    if let Ok(value) = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0").parse()
+    if let Ok(value) =
+        format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}").parse()
     {
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -491,23 +665,29 @@ async fn change_page(Query(q): Query<LoginQuery>) -> Response {
 }
 
 async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Response {
-    let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("admin-change:{ip}"), 10, 600) {
+    let bucket = format!("admin-change:{}", auth::client_ip(&headers));
+    if !auth::rate_limit_check(&bucket, 10, 600) {
         return Redirect::to("/admin/password?error=1").into_response();
     }
-    let new = form.new_password.trim();
-    if !verify_password(&form.current)
-        || new.chars().count() < MIN_NEW_PASSWORD_LEN
-        || new != form.confirm.trim()
-        || new == form.current.trim()
+    // Exact passwords, no trimming.
+    let new = form.new_password.as_str();
+    if !verify_password(&form.current) {
+        auth::rate_limit_record_failure(&bucket);
+        return Redirect::to("/admin/password?error=1").into_response();
+    }
+    if new.chars().count() < MIN_NEW_PASSWORD_LEN
+        || new != form.confirm.as_str()
+        || new == form.current.as_str()
     {
         return Redirect::to("/admin/password?error=1").into_response();
     }
     match write_hash_line(&make_hash_line(new)) {
         Ok(()) => {
+            bump_session_epoch();
+            auth::rate_limit_clear(&bucket);
             info!("Portal admin password changed");
             let mut resp = Redirect::to("/admin/password?error=done").into_response();
-            if let Ok(value) = make_cookie().parse() {
+            if let Ok(value) = make_cookie(&headers).parse() {
                 resp.headers_mut().insert(header::SET_COOKIE, value);
             }
             resp
@@ -522,6 +702,6 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
 pub fn router() -> Router {
     Router::new()
         .route("/login", get(login_page).post(login_submit))
-        .route("/logout", post(logout))
+        .route("/logout", axum::routing::post(logout))
         .route("/admin/password", get(change_page).post(change_submit))
 }

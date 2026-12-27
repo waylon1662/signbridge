@@ -265,6 +265,13 @@ pub enum LoginStep {
     },
     /// Logged in and the account has been saved.
     Complete { progress: LoginProgress },
+    /// Terminal failure/abort, with the final progress. Polling a
+    /// finished login returns this instead of an opaque error, so
+    /// callers always reach a terminal state.
+    Failed {
+        message: String,
+        progress: LoginProgress,
+    },
 }
 
 impl LoginStep {
@@ -272,7 +279,8 @@ impl LoginStep {
         match self {
             LoginStep::Pending { progress }
             | LoginStep::TwoFactor { progress, .. }
-            | LoginStep::Complete { progress } => progress,
+            | LoginStep::Complete { progress }
+            | LoginStep::Failed { progress, .. } => progress,
         }
     }
 }
@@ -467,6 +475,13 @@ pub async fn register_device(
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
+    // Literal-IP only, no metadata/link-local (SSRF guard).
+    let ip = crate::server::auth::validate_device_ip(&ip)
+        .map_err(ServerFnError::new)?
+        .to_string();
+    if pairing_blob_b64.len() > 2 * 1024 * 1024 {
+        return Err(ServerFnError::new("配对文件过大"));
+    }
     let pairing_bytes = base64::engine::general_purpose::STANDARD
         .decode(&pairing_blob_b64)
         .map_err(|e| ServerFnError::new(format!("base64 无效：{e}")))?;
@@ -496,7 +511,9 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     db::delete_device(&state.db, &id)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    crate::server::api::clear_portal_caches(&state);
+    Ok(())
 }
 
 #[server]
@@ -530,7 +547,8 @@ pub async fn begin_login(
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    apple_login::begin_login(&state, apple_id, password)
+    // Apple ID trimmed; password exact (never trimmed).
+    apple_login::begin_login(&state, apple_id.trim().to_string(), password)
         .await
         .map_err(ServerFnError::new)
 }
@@ -570,7 +588,9 @@ pub async fn delete_account(id: String) -> Result<(), ServerFnError> {
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
     db::delete_account(&state.db, &id)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    crate::server::api::clear_portal_caches(&state);
+    Ok(())
 }
 
 #[server]
@@ -630,9 +650,7 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
         .list_teams()
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
-    let team = teams
-        .into_iter()
-        .next()
+    let team = crate::server::sideload::pick_team(teams, row.team_id.as_deref())
         .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
     let resp = dev_session
@@ -848,9 +866,12 @@ pub async fn install_ipa(
     .map_err(|e| ServerFnError::new(format!("保存应用记录失败：{e}")))?;
 
     let job_id = uuid::Uuid::new_v4().to_string();
-    db::insert_job(&state.db, &job_id, &app_id, "install")
+    let inserted = db::insert_job(&state.db, &job_id, &app_id, "install")
         .await
         .map_err(|e| ServerFnError::new(format!("创建任务失败 (app_id={app_id})：{e}")))?;
+    if !inserted {
+        return Err(ServerFnError::new("此应用已有排队/运行中的任务"));
+    }
 
     let ipa_for_job = ipa_path.unwrap_or_default();
     let req = JobRequest {
@@ -899,9 +920,15 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
         return Ok(existing);
     }
     let job_id = uuid::Uuid::new_v4().to_string();
-    db::insert_job(&state.db, &job_id, &app_id, "refresh")
+    let inserted = db::insert_job(&state.db, &job_id, &app_id, "refresh")
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
+    if !inserted {
+        if let Some(existing) = db::active_job_for_app(&state.db, &app_id).await {
+            return Ok(existing);
+        }
+        return Err(ServerFnError::new("此应用已有排队/运行中的任务"));
+    }
 
     state
         .job_tx
@@ -946,9 +973,13 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
             continue;
         }
         let job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(e) = db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
-            tracing::warn!("refresh_device: insert_job for {} failed: {e}", app.id);
-            continue;
+        match db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!("refresh_device: insert_job for {} failed: {e}", app.id);
+                continue;
+            }
         }
 
         let req = JobRequest {
@@ -1069,9 +1100,24 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
         .map_err(|e| ServerFnError::new(format!("卸载失败：{e}")))?;
     }
 
+    let ipa_path = app.ipa_path.clone();
     db::delete_app(&state.db, &app_id)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    // Remove the stored IPA when no other app references it and it
+    // lives under our IPA directory.
+    if let Some(path) = ipa_path {
+        let shared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
+            .bind(&path)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(1);
+        let ipa_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir);
+        if shared == 0 && std::path::Path::new(&path).starts_with(&ipa_dir) {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+    Ok(())
 }
 
 /// Return the decrypted pairing plist as base64 so the client can download it.
@@ -1131,10 +1177,9 @@ pub async fn change_device_ip(device_id: String, ip: String) -> Result<(), Serve
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    let ip = ip.trim().to_string();
-    if ip.is_empty() {
-        return Err(ServerFnError::new("IP 不能为空"));
-    }
+    let ip = crate::server::auth::validate_device_ip(&ip)
+        .map_err(ServerFnError::new)?
+        .to_string();
     db::update_device_ip(&state.db, &device_id, &ip)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
@@ -1188,9 +1233,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let team = teams
-        .into_iter()
-        .next()
+    let team = crate::server::sideload::pick_team(teams, row.team_id.as_deref())
         .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
     let certs = dev_session
@@ -1325,10 +1368,8 @@ pub async fn set_anisette_url(url: String) -> Result<(), ServerFnError> {
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
 
-    let url = url.trim().to_string();
-    if url.is_empty() {
-        return Err(ServerFnError::new("URL 不能为空"));
-    }
+    let url = crate::server::auth::validate_anisette_url(&url)
+        .map_err(ServerFnError::new)?;
 
     sqlx::query!(
         "INSERT INTO sideload_storage (key, value) VALUES ('_server/anisette_url', ?)

@@ -21,32 +21,73 @@ pub struct TerminalLogin {
     pub done: bool,
 }
 
-fn terminal_login() -> &'static std::sync::Mutex<Option<TerminalLogin>> {
-    static TERMINAL: std::sync::OnceLock<std::sync::Mutex<Option<TerminalLogin>>> =
-        std::sync::OnceLock::new();
-    TERMINAL.get_or_init(|| std::sync::Mutex::new(None))
+/// Terminal states keyed by loginKey (bounded, 1-hour TTL): polling
+/// an old key after a newer login started still returns that
+/// login's own terminal state, not "in progress" or the new
+/// login's result.
+fn terminal_logins(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (i64, TerminalLogin)>> {
+    static TERMINAL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (i64, TerminalLogin)>>,
+    > = std::sync::OnceLock::new();
+    TERMINAL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 fn record_terminal(key: &str, progress: LoginProgress, error: Option<String>, done: bool) {
-    *terminal_login().lock().unwrap_or_else(|p| p.into_inner()) = Some(TerminalLogin {
-        key: key.to_string(),
-        progress,
-        error: error.map(|e| crate::server::auth::redact_sensitive(&e)),
-        done,
-    });
+    let mut map = terminal_logins().lock().unwrap_or_else(|p| p.into_inner());
+    let cutoff = crate::server::auth::now() - 3600;
+    map.retain(|_, (at, _)| *at > cutoff);
+    if map.len() >= 16 && !map.contains_key(key) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(
+        key.to_string(),
+        (
+            crate::server::auth::now(),
+            TerminalLogin {
+                key: key.to_string(),
+                progress,
+                error: error.map(|e| crate::server::auth::redact_sensitive(&e)),
+                done,
+            },
+        ),
+    );
 }
 
 pub fn login_terminal(session_key: &str) -> Option<TerminalLogin> {
-    terminal_login()
+    terminal_logins()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone()
-        .filter(|t| t.key == session_key)
+        .get(session_key)
+        .map(|(_, t)| t.clone())
 }
 
 pub fn latest_terminal() -> Option<TerminalLogin> {
-    terminal_login().lock().unwrap_or_else(|p| p.into_inner()).clone()
+    terminal_logins()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, t)| t.clone())
 }
+
+/// Login-thread executor cap: a superseded login may still be
+/// unwinding, but unbounded threads must never pile up.
+fn active_login_threads() -> &'static std::sync::atomic::AtomicUsize {
+    static ACTIVE: std::sync::OnceLock<std::sync::atomic::AtomicUsize> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::atomic::AtomicUsize::new(0))
+}
+
+const MAX_LOGIN_THREADS: usize = 2;
+const TWO_FACTOR_WAIT_SECS: u64 = 180;
+const MAX_TWO_FACTOR_ACTIONS: usize = 10;
 
 pub const LOGIN_RETRY_MESSAGE: &str = "服务器正在自动重试，请稍等，不要反复点登录";
 use crate::server::state::AppState;
@@ -66,6 +107,12 @@ pub async fn begin_login(
     };
     use std::sync::Arc;
 
+    if active_login_threads()
+        .load(std::sync::atomic::Ordering::SeqCst)
+        >= MAX_LOGIN_THREADS
+    {
+        return Err("已有登录正在进行，请等它结束或先取消再重试".to_string());
+    }
     let session_key = uuid::Uuid::new_v4().to_string();
 
     // Carries the user's chosen action to the login thread blocked in the 2FA callback.
@@ -87,6 +134,8 @@ pub async fn begin_login(
         result: result_cell.clone(),
         finalized: std::sync::atomic::AtomicBool::new(false),
         cancelled: std::sync::atomic::AtomicBool::new(false),
+        finalize_lock: tokio::sync::Mutex::new(()),
+        two_factor_actions: std::sync::atomic::AtomicUsize::new(0),
     });
 
     {
@@ -113,8 +162,19 @@ pub async fn begin_login(
     let result_clone = result_cell.clone();
     let pending_clone = pending.clone();
 
+    active_login_threads().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Spawn a thread with its own runtime so the sync 2FA callback doesn't block tokio threads.
-    std::thread::spawn(move || {
+    let spawn_result = std::thread::Builder::new()
+        .name("apple-login".to_string())
+        .spawn(move || {
+        struct ThreadGuard;
+        impl Drop for ThreadGuard {
+            fn drop(&mut self) {
+                active_login_threads()
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _thread_guard = ThreadGuard;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -129,7 +189,32 @@ pub async fn begin_login(
                     let mut prog = pending_clone.progress.lock().unwrap();
                     prog.message = "排队等待其他签名/登录任务…".to_string();
                 }
-                let _portal_guard = crate::server::auth::portal_lock().lock().await;
+                // The portal lock is held only while actually talking
+                // to Apple: it is released during the 2FA wait and
+                // retry backoff so signing/refresh are not blocked
+                // for minutes behind a user typing a code. Queue
+                // waits are bounded (no indefinite hang).
+                type GuardSlot = std::sync::Arc<
+                    std::sync::Mutex<
+                        Option<tokio::sync::MutexGuard<'static, ()>>,
+                    >,
+                >;
+                let guard_slot: GuardSlot =
+                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                match crate::server::auth::acquire_portal_lock_timeout(
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+                {
+                    Ok(guard) => {
+                        *guard_slot.lock().unwrap() = Some(guard);
+                    }
+                    Err(_) => {
+                        return Err(
+                            "服务器正忙：其他签名/登录任务排队中，请稍后重试".to_string()
+                        );
+                    }
+                }
                 if pending_clone
                     .cancelled
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -145,7 +230,7 @@ pub async fn begin_login(
                 // once and retry. Other errors fail immediately.
                 let action_rx = Arc::new(std::sync::Mutex::new(action_rx));
                 let saved_identity =
-                    sideload::load_saved_login_identity(&state_clone.db, &apple_id_clone).await;
+                    sideload::load_saved_login_identity(&state_clone.db, &apple_id_clone, &state_clone.crypto).await;
                 let mut attempt: u32 = 0;
                 let mut reset_45061_done = false;
                 let mut account = loop {
@@ -183,6 +268,7 @@ pub async fn begin_login(
                         &apple_id_clone,
                         &anisette_url,
                         Some(&identity),
+                        &state_clone.crypto,
                     )
                     .await
                     .map_err(|e| format!("Anisette 初始化失败：{e}"))?;
@@ -207,20 +293,56 @@ pub async fn begin_login(
                     // satisfy the `Sync` bound on the callback type.
                     let action_rx_cb = action_rx.clone();
                     let pending_cb = pending_clone.clone();
+                    let guard_cb = guard_slot.clone();
                     let login_result = account
                         .login(&password_clone, move |params: TwoFactorCallbackParams| {
                             let action_rx = action_rx_cb.clone();
                             let pending_clone = pending_cb.clone();
+                            let guard_slot = guard_cb.clone();
                             async move {
                                 // Publish what Apple wants so the UI can render the right options.
                                 *pending_clone.prompt.lock().unwrap() =
                                     Some(TwoFactorPrompt::from(params));
 
-                                // Block until the web UI answers (5-minute timeout). This runs on
-                                // the dedicated login thread's runtime, so blocking here is fine.
+                                // Release the portal lock while waiting
+                                // for the user; other portal work runs.
+                                drop(guard_slot.lock().unwrap().take());
+                                // Block until the UI answers (bounded).
+                                // This runs on the dedicated login
+                                // thread, so blocking here is fine.
                                 let action = action_rx.lock().ok().and_then(|rx| {
-                                    rx.recv_timeout(std::time::Duration::from_secs(300)).ok()
+                                    rx.recv_timeout(std::time::Duration::from_secs(
+                                        TWO_FACTOR_WAIT_SECS,
+                                    ))
+                                    .ok()
                                 });
+                                // Abort preempts any queued answer.
+                                let action = if pending_clone
+                                    .cancelled
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    Some(TwoFactorAction::Abort)
+                                } else {
+                                    action
+                                };
+                                if !matches!(action, Some(TwoFactorAction::Abort) | None) {
+                                    // Re-acquire before talking to Apple
+                                    // again; bounded queue wait.
+                                    match crate::server::auth::acquire_portal_lock_timeout(
+                                        std::time::Duration::from_secs(120),
+                                    )
+                                    .await
+                                    {
+                                        Ok(guard) => {
+                                            *guard_slot.lock().unwrap() = Some(guard);
+                                        }
+                                        Err(_) => {
+                                            return Ok(
+                                                TwoFactorCallbackResponse::Abort,
+                                            );
+                                        }
+                                    }
+                                }
 
                                 Ok(match action {
                                     Some(TwoFactorAction::SubmitCode(code)) => {
@@ -251,6 +373,7 @@ pub async fn begin_login(
                                 &state_clone.db,
                                 &apple_id_clone,
                                 &identity,
+                                &state_clone.crypto,
                             )
                             .await;
                             {
@@ -302,14 +425,38 @@ pub async fn begin_login(
                             sideload::reset_anisette_identity(
                                 &state_clone.db,
                                 &apple_id_clone,
+                                &state_clone.crypto,
                             )
                             .await
                             .map_err(|e| format!("Anisette 身份重置失败：{e}"))?;
-                            // 有限间隔退避，避免连打 Apple 限流。
+                            // 有限间隔退避，避免连打 Apple 限流；
+                            // 退避期间释放 portal 锁。
+                            drop(guard_slot.lock().unwrap().take());
                             let backoff = std::time::Duration::from_secs(
                                 (2 * attempt as u64).min(15),
                             );
                             tokio::time::sleep(backoff).await;
+                            if pending_clone
+                                .cancelled
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                return Err("已取消登录".to_string());
+                            }
+                            match crate::server::auth::acquire_portal_lock_timeout(
+                                std::time::Duration::from_secs(120),
+                            )
+                            .await
+                            {
+                                Ok(guard) => {
+                                    *guard_slot.lock().unwrap() = Some(guard);
+                                }
+                                Err(_) => {
+                                    return Err(
+                                        "服务器正忙：其他签名/登录任务排队中，请稍后重试"
+                                            .to_string(),
+                                    );
+                                }
+                            }
                         }
                     }
                 };
@@ -330,7 +477,7 @@ pub async fn begin_login(
                     .map_err(|e| format!("序列化会话失败：{e}"))?;
 
                 let xcode_token =
-                    sideload::cache_xcode_token_from_account(&state_clone.db, &mut account)
+                    sideload::cache_xcode_token_from_account(&state_clone.db, &mut account, &state_clone.crypto)
                         .await
                         .map_err(|e| format!("缓存 xcode 令牌失败：{e}"))?;
                 let adsid =
@@ -348,7 +495,19 @@ pub async fn begin_login(
                     .list_teams()
                     .await
                     .map_err(|e| format!("获取团队失败：{e}"))?;
-                let first_team = teams.into_iter().next();
+                // Re-login keeps the previously stored team when it
+                // still exists (unified selection, see sideload::pick_team).
+                let preferred_team: Option<String> = sqlx::query_scalar(
+                    "SELECT team_id FROM apple_accounts WHERE apple_id = ?",
+                )
+                .bind(&apple_id_clone)
+                .fetch_optional(&state_clone.db)
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+                let first_team =
+                    sideload::pick_team(teams, preferred_team.as_deref());
 
                 Ok(LoginData {
                     apple_id: apple_id_clone,
@@ -372,7 +531,12 @@ pub async fn begin_login(
         rt.block_on(async {
             *result_clone.lock().await = Some(outcome);
         });
-    });
+        });
+    if let Err(e) = spawn_result {
+        active_login_threads().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        state.pending_logins.lock().await.remove(&session_key);
+        return Err(format!("登录线程启动失败：{e}"));
+    }
 
     // Wait to see if it resolves without 2FA, or asks for a code.
     let step = await_login_step(state, &session_key, &pending).await?;
@@ -404,18 +568,52 @@ async fn await_login_step(
                     let mut progress = pending.progress.lock().unwrap().clone();
                     progress.retrying = false;
                     progress.message = message.clone();
-                    record_terminal(session_key, progress, Some(message.clone()), false);
-                    return Err(crate::server::auth::redact_sensitive(&message));
+                    record_terminal(
+                        session_key,
+                        progress.clone(),
+                        Some(message.clone()),
+                        false,
+                    );
+                    return Ok(LoginStep::Failed {
+                        message: crate::server::auth::redact_sensitive(&message),
+                        progress,
+                    });
                 }
             };
+            // Finalize vs abort: whoever takes the lock first wins.
+            // Abort sets `cancelled` before trying, so a finalize
+            // that starts after an abort observes it and inserts
+            // nothing.
+            let _finalize_guard = pending.finalize_lock.lock().await;
             if pending.cancelled.load(Ordering::SeqCst) {
                 let progress = pending.progress.lock().unwrap().clone();
-                record_terminal(session_key, progress, Some("已取消登录".to_string()), false);
-                return Err("已取消登录".to_string());
+                record_terminal(
+                    session_key,
+                    progress.clone(),
+                    Some("已取消登录".to_string()),
+                    false,
+                );
+                return Ok(LoginStep::Failed {
+                    message: "已取消登录".to_string(),
+                    progress,
+                });
             }
             // Guard against two in-flight pollers both inserting the account.
             if !pending.finalized.swap(true, Ordering::SeqCst) {
-                finalize_login(state, &data).await?;
+                if let Err(message) = finalize_login(state, &data).await {
+                    pending.finalized.store(false, Ordering::SeqCst);
+                    let progress = pending.progress.lock().unwrap().clone();
+                    record_terminal(
+                        session_key,
+                        progress.clone(),
+                        Some(message.clone()),
+                        false,
+                    );
+                    return Ok(LoginStep::Failed { message, progress });
+                }
+                // New session/team: cached profiles, packages and
+                // status snapshots from the old login are stale.
+                crate::server::api::clear_portal_caches(state);
             }
             let progress = pending.progress.lock().unwrap().clone();
             record_terminal(session_key, progress.clone(), None, true);
@@ -434,19 +632,6 @@ async fn await_login_step(
         }
         tokio::time::sleep(TICK).await;
     }
-}
-
-fn lookup_login(
-    logins: &std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::server::state::PendingLogin>,
-    >,
-    session_key: &str,
-) -> Result<std::sync::Arc<crate::server::state::PendingLogin>, String> {
-    logins
-        .get(session_key)
-        .cloned()
-        .ok_or_else(|| "会话未找到或已过期".to_string())
 }
 
 async fn finalize_login(
@@ -475,13 +660,23 @@ pub async fn poll_login(
     state: &AppState,
     session_key: String,
 ) -> Result<LoginStep, String> {
-
     let pending = {
         let logins = state.pending_logins.lock().await;
-        lookup_login(&logins, &session_key)?
+        logins.get(&session_key).cloned()
     };
-
-    await_login_step(state, &session_key, &pending).await
+    match pending {
+        Some(pending) => await_login_step(state, &session_key, &pending).await,
+        // Already finished and collected: return its terminal state
+        // (by key) instead of an opaque not-found error.
+        None => match login_terminal(&session_key) {
+            Some(t) if t.done => Ok(LoginStep::Complete { progress: t.progress }),
+            Some(t) => Ok(LoginStep::Failed {
+                message: t.error.unwrap_or_else(|| "登录失败".to_string()),
+                progress: t.progress,
+            }),
+            None => Err("会话未找到或已过期".to_string()),
+        },
+    }
 }
 
 /// Answer the outstanding [`TwoFactorPrompt`] and wait for whatever comes next.
@@ -493,37 +688,90 @@ pub async fn submit_two_factor(
 
     let pending = {
         let logins = state.pending_logins.lock().await;
-        lookup_login(&logins, &session_key)?
+        match logins.get(&session_key).cloned() {
+            Some(p) => p,
+            None => {
+                // Already terminal: answering again returns the
+                // terminal state, not a confusing not-found.
+                return match login_terminal(&session_key) {
+                    Some(t) if t.done => {
+                        Ok(LoginStep::Complete { progress: t.progress })
+                    }
+                    Some(t) => Ok(LoginStep::Failed {
+                        message: t.error.unwrap_or_else(|| "登录失败".to_string()),
+                        progress: t.progress,
+                    }),
+                    None => Err("会话未找到或已过期".to_string()),
+                };
+            }
+        }
     };
 
     let aborting = action == TwoFactorAction::Abort;
     if aborting {
-        // Abort works whether or not a 2FA prompt is outstanding:
-        // flag it, wake the callback if parked, drop the session.
+        // Abort preempts: flag first (the callback and finalize
+        // both check it), then wake the callback if parked. If
+        // finalization already completed, report that honestly.
         pending
             .cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = pending.prompt.lock().unwrap().take();
         let _ = pending.action_sender.try_send(TwoFactorAction::Abort);
+        let already_finalized = {
+            let _guard = pending.finalize_lock.lock().await;
+            pending
+                .finalized
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
         let mut progress = pending.progress.lock().unwrap().clone();
         progress.retrying = false;
+        if already_finalized {
+            progress.message = "登录已完成，无法取消".to_string();
+            record_terminal(&session_key, progress.clone(), None, true);
+            state.pending_logins.lock().await.remove(&session_key);
+            return Ok(LoginStep::Complete { progress });
+        }
         progress.message = "已取消登录".to_string();
-        record_terminal(&session_key, progress.clone(), Some("已取消登录".to_string()), false);
+        record_terminal(
+            &session_key,
+            progress.clone(),
+            Some("已取消登录".to_string()),
+            false,
+        );
         state.pending_logins.lock().await.remove(&session_key);
-        return Ok(LoginStep::Pending { progress });
+        return Ok(LoginStep::Failed {
+            message: "已取消登录".to_string(),
+            progress,
+        });
+    }
+
+    if pending
+        .cancelled
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("登录已取消".to_string());
+    }
+    // 2FA action cap: resend/submit spam must not hammer Apple.
+    let actions = pending
+        .two_factor_actions
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    if actions > MAX_TWO_FACTOR_ACTIONS {
+        return Err("双重认证尝试太多次，请取消后重新登录".to_string());
     }
 
     // Taking the prompt both clears it and proves a callback is actually waiting,
     // so a double submit can't leave a stale action buffered for the next round.
-    let waiting = pending.prompt.lock().unwrap().take().is_some();
-    if !waiting {
+    let prompt = pending.prompt.lock().unwrap().take();
+    let Some(prompt) = prompt else {
         return Err("无待处理的双重认证请求".to_string());
-    }
+    };
 
-    pending
-        .action_sender
-        .send(action)
-        .map_err(|_| "登录会话已关闭".to_string())?;
+    if pending.action_sender.send(action).is_err() {
+        // Restore the prompt so the state stays truthful.
+        *pending.prompt.lock().unwrap() = Some(prompt);
+        return Err("登录会话已关闭".to_string());
+    }
 
     await_login_step(state, &session_key, &pending).await
 }
@@ -570,7 +818,10 @@ pub async fn latest_login(state: &AppState) -> Option<LatestLogin> {
                     progress: step.progress().clone(),
                     prompt: None,
                     done: matches!(step, LoginStep::Complete { .. }),
-                    error: None,
+                    error: match &step {
+                        LoginStep::Failed { message, .. } => Some(message.clone()),
+                        _ => None,
+                    },
                 }),
                 Err(message) => Some(LatestLogin {
                     progress: login_terminal(&key)

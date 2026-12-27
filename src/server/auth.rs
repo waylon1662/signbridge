@@ -1,23 +1,38 @@
-//! Device-token authentication for the SideBridge client API.
+//! Device-token authentication for the SideBridge client API, plus the
+//! request-channel classification every auth decision rests on.
 //!
-//! Policy (direct + loopback dual mode, agreed 2026-12-27):
-//!   - Public HTTPS (reverse proxy, e.g. sr.example.com via Caddy):
-//!     `X-Device-Token` is REQUIRED. The proxy bypasses the portal login
-//!     (Authelia) for API paths only; the device token is the credential.
-//!   - Management channel (Tailscale Serve 8443 / localhost): token is
-//!     required too; all clients send it (unified request builder).
+//! Channel model (H1 fix): the `Host` header never decides trust — a
+//! public client can forge `Host: localhost`. Trust comes from the
+//! TCP peer address, classified once in the gate middleware
+//! (`normalize_channel`):
+//!   - Peer is a trusted proxy (default: loopback; extend with
+//!     `SIGNBRIDGE_TRUSTED_PROXIES` CIDRs): its X-Forwarded-* /
+//!     Remote-* headers may be believed. The channel is "management"
+//!     only when the forwarded client IP is in a management CIDR
+//!     (loopback / tailnet by default, `SIGNBRIDGE_MANAGEMENT_CIDRS`)
+//!     — that is Tailscale Serve. A public reverse proxy forwards a
+//!     public client IP, so the channel is "public" and the portal
+//!     login (admin password or proxy Remote-* identity) is required.
+//!   - Peer is itself a management address (direct tailnet/loopback
+//!     connection, no forwarded headers): "management".
+//!   - Anything else, or forwarded headers from an untrusted peer:
+//!     "public"; all identity/forwarded headers are stripped so a
+//!     forged Remote-User can never reach a handler.
+//! Handlers only ever see the middleware's `x-sb-channel` /
+//! `x-sb-client-ip` stamps (client-supplied copies are stripped).
 //!
-//! Tokens are issued by the onboarding wizard (bound to a UDID), shown
-//! once, and stored only as sha256 hashes. Re-issuing rotates the token
-//! and invalidates the previous one.
+//! Device tokens: issued by the onboarding wizard (bound to a UDID,
+//! shown once, stored hashed, 365-day expiry, revocable; re-issuing
+//! rotates). Required on every channel for the client API.
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Mutex, OnceLock},
 };
 
 use axum::{
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -37,28 +52,46 @@ pub fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> 
 }
 
 /// Mask an email / Apple ID for client-facing payloads: `a***@example.com`.
+/// Very short local parts reveal nothing at all.
 pub fn mask_email(value: &str) -> String {
     match value.split_once('@') {
         Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
-            format!("{}***@{}", &local[..local.char_indices().nth(1).map(|(i, _)| i).unwrap_or(local.len())], domain)
+            if local.chars().count() <= 2 {
+                format!("***@{domain}")
+            } else {
+                let first: String = local.chars().take(1).collect();
+                format!("{first}***@{domain}")
+            }
         }
         _ => mask_tail(value),
     }
 }
 
 /// Redact secrets from text that leaves the server (errors, diagnostics):
-/// emails, bearer/password assignments, and long token-like runs including
-/// punctuation-joined tokens (`abc-def.ghi_jkl...`), which a plain
-/// alphanumeric scan would miss. Short codes (e.g. -29004) survive.
+/// emails, bearer/password assignments, and token-like runs including
+/// punctuation-joined tokens (`abc-def.ghi_jkl...`). Short codes
+/// (e.g. -29004) survive; short secrets after Bearer/Basic or a
+/// key= assignment do not.
 pub fn redact_sensitive(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut prev_was_auth_scheme = false;
     for token in text.split_inclusive(|c: char| c.is_whitespace()) {
         let (word, ws) = match token.strip_suffix(|c: char| c.is_whitespace()) {
             Some(w) => (w, &token[w.len()..]),
             None => (token, ""),
         };
-        out.push_str(&redact_word(word));
+        if prev_was_auth_scheme && word.chars().count() >= 6 {
+            out.push_str("***");
+        } else {
+            out.push_str(&redact_word(word));
+        }
         out.push_str(ws);
+        prev_was_auth_scheme = matches!(
+            word.trim_end_matches(|c: char| !c.is_ascii_alphabetic())
+                .to_ascii_lowercase()
+                .as_str(),
+            "bearer" | "basic"
+        );
     }
     out
 }
@@ -85,7 +118,7 @@ fn redact_word(word: &str) -> String {
     if core.contains('@') && core.split('@').all(|p| !p.is_empty()) {
         return format!("{}{}{}", &word[..start], mask_email(core), &word[end..]);
     }
-    let token_like = core.len() >= 20
+    let token_like = core.len() >= 12
         && core.chars().all(|c| c.is_ascii_alphanumeric() || "._~+/=-".contains(c))
         && core.chars().any(|c| c.is_ascii_digit())
         && core.chars().any(|c| c.is_ascii_alphabetic());
@@ -105,69 +138,297 @@ pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Log-safe identifier: only the last four characters survive.
+/// Log-safe identifier: only the last four characters survive, and
+/// short values (which the tail would reveal whole) reveal nothing.
 pub fn mask_tail(value: &str) -> String {
+    if value.chars().count() <= 8 {
+        return "…".to_string();
+    }
     let tail: String = value.chars().rev().take(4).collect();
     format!("…{}", tail.chars().rev().collect::<String>())
 }
 
-/// First hop of X-Forwarded-For, else "local" (Serve / localhost).
-pub fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local".to_string())
+// ---------------------------------------------------------------------------
+// Channel classification (peer-IP based; Host is never trusted)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
 }
 
-/// True when the request arrived via the public reverse proxy rather than
-/// Tailscale Serve / localhost. Forging X-Forwarded-Host on the management
-/// channel only makes auth stricter, never weaker; the public proxy sets
-/// it itself and clients cannot strip it.
-pub fn is_public_request(headers: &HeaderMap) -> bool {
-    if headers.contains_key("x-forwarded-host") {
-        return true;
+impl Cidr {
+    fn parse(raw: &str) -> Option<Cidr> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let (addr, prefix) = match raw.split_once('/') {
+            Some((a, p)) => (a.parse::<IpAddr>().ok()?, p.parse::<u8>().ok()?),
+            None => {
+                let addr = raw.parse::<IpAddr>().ok()?;
+                let prefix = if addr.is_ipv4() { 32 } else { 128 };
+                (addr, prefix)
+            }
+        };
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return None;
+        }
+        Some(Cidr { addr, prefix })
     }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    // Strip the port (Host: example.com:8443 / [::1]:8443); a bare
-    // IPv6 literal keeps its colons.
-    let host = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        let (a, b) = match (self.addr, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) as u128, u32::from(b) as u128),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b)),
+            // IPv4-mapped IPv6 peer against an IPv4 CIDR.
+            (IpAddr::V4(a), IpAddr::V6(b)) => match b.to_ipv4_mapped() {
+                Some(b4) => (u32::from(a) as u128, u32::from(b4) as u128),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let bits = if self.addr.is_ipv4() { 32 } else { 128 };
+        if self.prefix == 0 {
+            return true;
+        }
+        let shift = bits - self.prefix as u32;
+        (a >> shift) == (b >> shift)
+    }
+}
+
+fn parse_cidr_list(env: &str, defaults: &[&str]) -> Vec<Cidr> {
+    match std::env::var(env) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .split(',')
+            .filter_map(Cidr::parse)
+            .collect(),
+        _ => defaults.iter().filter_map(|d| Cidr::parse(d)).collect(),
+    }
+}
+
+fn trusted_proxies() -> &'static Vec<Cidr> {
+    static LIST: OnceLock<Vec<Cidr>> = OnceLock::new();
+    LIST.get_or_init(|| parse_cidr_list("SIGNBRIDGE_TRUSTED_PROXIES", &["127.0.0.0/8", "::1/128"]))
+}
+
+fn management_cidrs() -> &'static Vec<Cidr> {
+    static LIST: OnceLock<Vec<Cidr>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        parse_cidr_list(
+            "SIGNBRIDGE_MANAGEMENT_CIDRS",
+            &["127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48"],
+        )
+    })
+}
+
+fn in_any(list: &[Cidr], ip: IpAddr) -> bool {
+    list.iter().any(|c| c.contains(ip))
+}
+
+const IDENTITY_HEADERS: &[&str] = &[
+    "remote-user",
+    "remote-email",
+    "remote-name",
+    "remote-groups",
+    "x-forwarded-user",
+    "x-forwarded-email",
+    "x-forwarded-groups",
+    "x-auth-request-user",
+    "x-auth-request-email",
+    "x-auth-request-groups",
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+];
+
+const FORWARDED_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "forwarded",
+];
+
+/// A hostname safe to put in a URL we hand out (manifest/install link).
+pub fn valid_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    // Optional :port, or [v6]:port.
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inside, tail)) => {
+                if !(tail.is_empty()
+                    || (tail.starts_with(':')
+                        && tail[1..].chars().all(|c| c.is_ascii_digit())
+                        && !tail[1..].is_empty()))
+                {
+                    return false;
+                }
+                return inside.parse::<IpAddr>().is_ok();
+            }
+            None => return false,
+        }
     } else if host.matches(':').count() == 1 {
-        host.split(':').next().unwrap_or(host)
+        let (name, port) = host.split_once(':').unwrap();
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        name
     } else {
         host
     };
-    !(host.is_empty()
-        || host == "localhost"
-        || host.starts_with("127.")
-        || host == "::1"
-        || host.ends_with(".ts.net"))
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        && !name.starts_with(['-', '.'])
+        && !name.ends_with(['-', '.'])
+        && !name.contains("..")
 }
 
-/// Portal-login check for wizard steps that act on the stored Apple
-/// account, plus wizard session creation and state. On the public
-/// reverse proxy the login layer (e.g. Authelia via Caddy
-/// forward_auth) injects the identity as Remote-* headers; requests
-/// that bypassed that layer carry none and are rejected. The
-/// management channel (localhost / Tailscale Serve) is already
-/// authenticated by the channel itself.
-/// The proxy must strip client-supplied Remote-*, X-Forwarded-User
-/// and X-Auth-Request-* headers on any path that bypasses its login
-/// layer (code verification, pairing upload, helper state/download,
-/// install link, client API), so only it can set them; a forged
-/// Remote-User from outside must never reach this check.
+/// Classify the request channel from the TCP peer and (only when the
+/// peer is a trusted proxy) its forwarded headers, then stamp the
+/// result into `x-sb-*` headers and strip everything forgeable.
+/// Called once by the gate middleware for every request.
+pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
+    // Capture forwarded values before stripping anything.
+    // Append-style proxies (Caddy) add the real client as the LAST
+    // hop; earlier hops are client-supplied and forgeable. Taking
+    // the first hop would let a public client claim a tailnet IP.
+    // Single-value forwarders (Tailscale Serve) are unaffected.
+    let xff_client = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok());
+    let forwarded_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| valid_host(s));
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "http" || s == "https");
+    let forwarded_present = FORWARDED_HEADERS.iter().any(|h| headers.contains_key(*h))
+        || IDENTITY_HEADERS.iter().any(|h| headers.contains_key(*h));
+
+    let peer_trusted_proxy = peer.map(|ip| in_any(trusted_proxies(), ip)).unwrap_or(false);
+    let peer_management = peer.map(|ip| in_any(management_cidrs(), ip)).unwrap_or(false);
+
+    let (management, client_ip) = if peer_trusted_proxy {
+        match xff_client {
+            // Behind the trusted proxy: the forwarded client decides.
+            // Tailscale Serve forwards a tailnet IP (management);
+            // the public proxy forwards a public IP (public).
+            Some(client) => (in_any(management_cidrs(), client), client),
+            // No forwarded client: a direct local connection, unless
+            // other forwarded headers claim a proxy hop we cannot
+            // attribute — then fail closed to public.
+            None => (
+                !forwarded_present,
+                peer.unwrap_or(IpAddr::from([127, 0, 0, 1])),
+            ),
+        }
+    } else if peer_management && !forwarded_present {
+        (true, peer.unwrap())
+    } else {
+        (false, peer.unwrap_or(IpAddr::from([0, 0, 0, 0])))
+    };
+
+    // Strip forgeable headers. Identity headers survive only from a
+    // trusted proxy on the public channel (Authelia via Caddy).
+    for name in FORWARDED_HEADERS {
+        headers.remove(*name);
+    }
+    if !(peer_trusted_proxy && !management) {
+        for name in IDENTITY_HEADERS {
+            headers.remove(*name);
+        }
+    }
+    for name in [
+        "x-sb-channel",
+        "x-sb-client-ip",
+        "x-sb-forwarded-host",
+        "x-sb-forwarded-proto",
+    ] {
+        headers.remove(name);
+    }
+    if let Ok(v) = (if management { "management" } else { "public" }).parse() {
+        headers.insert("x-sb-channel", v);
+    }
+    if let Ok(v) = client_ip.to_string().parse() {
+        headers.insert("x-sb-client-ip", v);
+    }
+    if peer_trusted_proxy {
+        if let Some(host) = forwarded_host {
+            if let Ok(v) = host.parse() {
+                headers.insert("x-sb-forwarded-host", v);
+            }
+        }
+        if let Some(proto) = forwarded_proto {
+            if let Ok(v) = proto.parse() {
+                headers.insert("x-sb-forwarded-proto", v);
+            }
+        }
+    }
+}
+
+/// True on the management channel (loopback / tailnet peer, or
+/// Tailscale Serve through the trusted local proxy). Absent stamp
+/// (middleware not run) fails closed to public.
+pub fn is_management_channel(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-sb-channel")
+        .and_then(|v| v.to_str().ok())
+        == Some("management")
+}
+
+pub fn is_public_request(headers: &HeaderMap) -> bool {
+    !is_management_channel(headers)
+}
+
+/// Rate-limit identity: the middleware-stamped client IP (forwarded
+/// headers are only believed from a trusted proxy, so this cannot be
+/// forged to dodge or poison another client's bucket).
+pub fn client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-sb-client-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// True when the request arrived over HTTPS (trusted-proxy proto, or
+/// a .ts.net / public forwarded host). Drives the cookie Secure flag.
+pub fn is_https_request(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers.get("x-sb-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        return proto == "https";
+    }
+    if let Some(host) = headers.get("x-sb-forwarded-host").and_then(|v| v.to_str().ok()) {
+        let name = host.split(':').next().unwrap_or(host);
+        return !(name == "localhost" || name.starts_with("127."));
+    }
+    false
+}
+
+/// Portal-login check: the management channel is authenticated by
+/// the channel itself (peer-IP based, see module docs); on the
+/// public channel the built-in admin login or a trusted-proxy
+/// identity header (Authelia Remote-*, stripped unless injected by
+/// the trusted proxy) is required.
 pub fn portal_logged_in(headers: &HeaderMap) -> bool {
-    if !is_public_request(headers) {
+    if is_management_channel(headers) {
         return true;
     }
-    // Built-in single-password login (cookie / Basic / header), for
-    // public access without a reverse-proxy login layer.
     if crate::server::admin::admin_logged_in(headers) {
         return true;
     }
@@ -201,62 +462,10 @@ pub fn require_portal_login(headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
-/// Serial queue for Apple-portal operations: one at a time across the
-/// API, wizard, scheduler and portal pages, so concurrent requests do
-/// not collide with each other or with Apple's rate limits.
-pub fn portal_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// How long a portal operation may wait in the serial queue before it
-/// gives up with 503 `portal_busy` instead of hanging (e.g. past the
-/// ~27s Shortcut window). This bounds queueing only: once the lock is
-/// acquired, the operation itself has no time limit here, however
-/// long Apple takes to answer.
-pub const PORTAL_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-
-pub const PORTAL_BUSY_CODE: &str = "portal_busy";
-pub const PORTAL_BUSY_MESSAGE: &str =
-    "服务器正忙：其他签名/刷新任务排队中，请稍后重试";
-
-/// Queue wait exceeded `PORTAL_QUEUE_WAIT`; the operation never
-/// started, so retrying later is always safe.
-#[derive(Debug)]
-pub struct PortalBusy;
-
-impl std::fmt::Display for PortalBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{PORTAL_BUSY_CODE}: {PORTAL_BUSY_MESSAGE}")
-    }
-}
-
-impl std::error::Error for PortalBusy {}
-
-/// Acquire the portal serial queue, waiting at most
-/// `PORTAL_QUEUE_WAIT`. Holding the returned guard is unbounded.
-pub async fn acquire_portal_lock(
-) -> Result<tokio::sync::MutexGuard<'static, ()>, PortalBusy> {
-    tokio::time::timeout(PORTAL_QUEUE_WAIT, portal_lock().lock())
-        .await
-        .map_err(|_| PortalBusy)
-}
-
-/// 503 response for a queue-wait timeout.
-pub fn portal_busy_response() -> Response {
-    api_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        PORTAL_BUSY_CODE,
-        PORTAL_BUSY_MESSAGE,
-    )
-}
-
-/// Strict admin check with NO management-channel bypass and NO trust in
-/// client-forgeable identity headers (Remote-*, X-Forwarded-User,
-/// X-Auth-Request-*): only the built-in admin login (cookie/Basic/
-/// header) counts. For sensitive routes (backup export) reachable via
-/// localhost/TS or a proxy bypass path, where a forged Remote-User
-/// must never pass.
+/// Strict admin check with NO management-channel bypass and NO trust
+/// in proxy identity headers: only the built-in admin login
+/// (cookie/Basic/header) counts. For sensitive routes (backup
+/// export/import) where a forged Remote-User must never pass.
 pub fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
     if crate::server::admin::admin_logged_in(headers) {
         Ok(())
@@ -269,6 +478,164 @@ pub fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SSRF guards for operator-supplied URLs / device addresses
+// ---------------------------------------------------------------------------
+
+const METADATA_IPS: &[&str] = &["169.254.169.254", "100.100.100.200", "fd00:ec2::254"];
+
+/// Validate an anisette server URL: http(s) only, no credentials or
+/// fragment, https unless loopback, never a cloud-metadata address.
+pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| "Anisette 地址须以 https:// 开头".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err("Anisette 地址只能是 http/https".into());
+    }
+    if rest.contains('#') || rest.contains(char::is_whitespace) {
+        return Err("Anisette 地址格式不对".into());
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err("Anisette 地址不能带账号密码".into());
+    }
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|r| r.split(']').next())
+        .unwrap_or_else(|| authority.split(':').next().unwrap_or_default())
+        .to_ascii_lowercase();
+    if host.is_empty() || host == "metadata.google.internal" || METADATA_IPS.contains(&host.as_str()) {
+        return Err("Anisette 地址不合法".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let bad = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local(),
+        };
+        if bad {
+            return Err("Anisette 地址不能是链路本地/组播地址".into());
+        }
+    } else if !valid_host(authority) {
+        return Err("Anisette 地址主机名不合法".into());
+    }
+    let loopback = host == "localhost"
+        || host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+    if scheme == "http" && !loopback {
+        return Err("Anisette 地址须用 https（本机地址可用 http）".into());
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+/// Validate a device address the server will TCP-connect to: a
+/// literal IP (no DNS names to rebind), never metadata/link-local/
+/// multicast/unspecified. LAN and tailnet addresses are the point.
+pub fn validate_device_ip(raw: &str) -> Result<IpAddr, String> {
+    let ip: IpAddr = raw
+        .trim()
+        .parse()
+        .map_err(|_| "设备 IP 格式不对（须是 IP 地址）".to_string())?;
+    if METADATA_IPS.iter().any(|m| m.parse::<IpAddr>().ok() == Some(ip)) {
+        return Err("设备 IP 不合法".into());
+    }
+    let bad = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_multicast() || v4.is_link_local() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local(),
+    };
+    if bad {
+        return Err("设备 IP 不合法".into());
+    }
+    Ok(ip)
+}
+
+// ---------------------------------------------------------------------------
+// Portal serial queue
+// ---------------------------------------------------------------------------
+
+/// Serial queue for Apple-portal operations: one at a time across the
+/// API, wizard, scheduler and portal pages, so concurrent requests do
+/// not collide with each other or with Apple's rate limits.
+pub fn portal_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// How long a portal operation may wait in the serial queue before it
+/// gives up with 503 `portal_busy` instead of hanging (e.g. past the
+/// ~27s Shortcut window).
+pub const PORTAL_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Maximum operations allowed to queue; beyond this, new work is
+/// rejected immediately with portal_busy instead of piling up.
+pub const PORTAL_QUEUE_MAX_WAITERS: usize = 8;
+
+pub const PORTAL_BUSY_CODE: &str = "portal_busy";
+pub const PORTAL_BUSY_MESSAGE: &str =
+    "服务器正忙：其他签名/刷新任务排队中，请稍后重试";
+
+/// Queue wait exceeded the budget (or the queue is full); the
+/// operation never started, so retrying later is always safe.
+#[derive(Debug)]
+pub struct PortalBusy;
+
+impl std::fmt::Display for PortalBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{PORTAL_BUSY_CODE}: {PORTAL_BUSY_MESSAGE}")
+    }
+}
+
+impl std::error::Error for PortalBusy {}
+
+fn portal_waiters() -> &'static std::sync::atomic::AtomicUsize {
+    static WAITERS: OnceLock<std::sync::atomic::AtomicUsize> = OnceLock::new();
+    WAITERS.get_or_init(|| std::sync::atomic::AtomicUsize::new(0))
+}
+
+/// Acquire the portal serial queue, waiting at most
+/// `PORTAL_QUEUE_WAIT` and only while fewer than
+/// `PORTAL_QUEUE_MAX_WAITERS` operations are already queued.
+pub async fn acquire_portal_lock(
+) -> Result<tokio::sync::MutexGuard<'static, ()>, PortalBusy> {
+    acquire_portal_lock_timeout(PORTAL_QUEUE_WAIT).await
+}
+
+pub async fn acquire_portal_lock_timeout(
+    wait: std::time::Duration,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, PortalBusy> {
+    use std::sync::atomic::Ordering;
+    // Fast path: free lock, no queue accounting.
+    if let Ok(guard) = portal_lock().try_lock() {
+        return Ok(guard);
+    }
+    let waiters = portal_waiters();
+    if waiters.fetch_add(1, Ordering::SeqCst) >= PORTAL_QUEUE_MAX_WAITERS {
+        waiters.fetch_sub(1, Ordering::SeqCst);
+        return Err(PortalBusy);
+    }
+    let result = tokio::time::timeout(wait, portal_lock().lock()).await;
+    waiters.fetch_sub(1, Ordering::SeqCst);
+    result.map_err(|_| PortalBusy)
+}
+
+/// 503 response for a queue-wait timeout.
+pub fn portal_busy_response() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        PORTAL_BUSY_CODE,
+        PORTAL_BUSY_MESSAGE,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Device tokens
+// ---------------------------------------------------------------------------
+
+pub const DEVICE_TOKEN_TTL_SECS: i64 = 365 * 24 * 3600;
+
 /// Issue (or rotate) the device token for a UDID. Plaintext is returned
 /// exactly once; only its hash is stored.
 pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, String> {
@@ -276,14 +643,16 @@ pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, 
     rand::thread_rng().fill_bytes(&mut raw);
     let token = hex::encode(raw);
     sqlx::query(
-        "INSERT INTO device_tokens (udid, token_hash, created_at, last_used_at, revoked_at) \
-         VALUES (?, ?, ?, NULL, NULL) \
+        "INSERT INTO device_tokens (udid, token_hash, created_at, last_used_at, revoked_at, expires_at) \
+         VALUES (?, ?, ?, NULL, NULL, ?) \
          ON CONFLICT(udid) DO UPDATE SET token_hash = excluded.token_hash, \
-         created_at = excluded.created_at, last_used_at = NULL, revoked_at = NULL",
+         created_at = excluded.created_at, last_used_at = NULL, revoked_at = NULL, \
+         expires_at = excluded.expires_at",
     )
     .bind(udid)
     .bind(hash_hex(&token))
     .bind(now())
+    .bind(now() + DEVICE_TOKEN_TTL_SECS)
     .execute(&state.db)
     .await
     .map_err(|e| e.to_string())?;
@@ -293,28 +662,37 @@ pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, 
 
 pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String> {
     let udid: Option<String> = sqlx::query_scalar(
-        "SELECT udid FROM device_tokens WHERE token_hash = ? AND revoked_at IS NULL",
+        "SELECT udid FROM device_tokens WHERE token_hash = ? AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?)",
     )
     .bind(hash_hex(token.trim()))
+    .bind(now())
     .fetch_optional(&state.db)
     .await
     .ok()
     .flatten();
     if let Some(udid) = &udid {
-        let _ = sqlx::query("UPDATE device_tokens SET last_used_at = ? WHERE udid = ?")
-            .bind(now())
-            .bind(udid)
-            .execute(&state.db)
-            .await;
+        // Throttled last-used stamp: polling must not write per call.
+        let _ = sqlx::query(
+            "UPDATE device_tokens SET last_used_at = ? WHERE udid = ? \
+             AND (last_used_at IS NULL OR last_used_at < ?)",
+        )
+        .bind(now())
+        .bind(udid)
+        .bind(now() - 60)
+        .execute(&state.db)
+        .await;
     }
     udid
 }
 
 pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
     let found: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM device_tokens WHERE udid = ? AND revoked_at IS NULL",
+        "SELECT 1 FROM device_tokens WHERE udid = ? AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?)",
     )
     .bind(udid)
+    .bind(now())
     .fetch_optional(&state.db)
     .await
     .ok()
@@ -322,8 +700,21 @@ pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
     found.is_some()
 }
 
-/// Gate for client API routes. Returns the token's UDID when a valid token
-/// was presented, `None` for the management channel without a token.
+/// Revoke a device's token (self-service or helper-driven). Returns
+/// true when a live token was revoked.
+pub async fn revoke_device_token(state: &AppState, udid: &str) -> Result<bool, String> {
+    let result = sqlx::query(
+        "UPDATE device_tokens SET revoked_at = ? WHERE udid = ? AND revoked_at IS NULL",
+    )
+    .bind(now())
+    .bind(udid)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Gate for client API routes. Returns the token's UDID.
 pub async fn require_device_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -339,7 +730,7 @@ pub async fn require_device_auth(
             None => Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "device_token_invalid",
-                "设备令牌不对或已被更换，请在向导页重新生成并填进 SideBridge",
+                "设备令牌不对、已过期或已被更换，请在向导页重新生成并填进 SideBridge",
             )),
         },
         // Device token is required on every channel, management included.
@@ -352,8 +743,9 @@ pub async fn require_device_auth(
 }
 
 // ---------------------------------------------------------------------------
-// Pairing-code / session-creation rate limiting (in-memory; the code is
-// only 6 digits, so guessing must be throttled per source IP).
+// Rate limiting (in-memory). Credential guessing is throttled on
+// failures only — a successful login must not burn the budget —
+// keyed by the unforgeable client IP or by session/token identity.
 // ---------------------------------------------------------------------------
 
 fn attempts() -> &'static Mutex<HashMap<String, Vec<i64>>> {
@@ -361,15 +753,35 @@ fn attempts() -> &'static Mutex<HashMap<String, Vec<i64>>> {
     ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Record an attempt under `key`; false when the budget is exhausted.
-pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
-    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
-    let cutoff = now() - window_secs;
+const RATE_LIMIT_MAX_KEYS: usize = 8192;
+
+fn prune_attempts(map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
     map.retain(|_, v| {
         v.retain(|t| *t > cutoff);
         !v.is_empty()
     });
+    // Bound memory under key-spraying: drop the stalest buckets.
+    if map.len() > RATE_LIMIT_MAX_KEYS {
+        let mut keys: Vec<(i64, String)> = map
+            .iter()
+            .map(|(k, v)| (*v.iter().max().unwrap_or(&0), k.clone()))
+            .collect();
+        keys.sort();
+        for (_, k) in keys.into_iter().take(map.len() - RATE_LIMIT_MAX_KEYS) {
+            map.remove(&k);
+        }
+    }
+}
+
+/// Record an attempt under `key`; false when the budget is exhausted.
+/// For quotas where every call counts (session creation, Apple-login
+/// starts). Credential checks use the failure-only trio below.
+pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
+    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
+    prune_attempts(&mut map, now() - window_secs.max(3600));
+    let cutoff = now() - window_secs;
     let entry = map.entry(key.to_string()).or_default();
+    entry.retain(|t| *t > cutoff);
     if entry.len() >= max {
         return false;
     }
@@ -377,21 +789,121 @@ pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
     true
 }
 
+/// Failure-only limiting: peek before verifying a credential…
+pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
+    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
+    prune_attempts(&mut map, now() - window_secs.max(3600));
+    let cutoff = now() - window_secs;
+    match map.get_mut(key) {
+        Some(entry) => {
+            entry.retain(|t| *t > cutoff);
+            entry.len() < max
+        }
+        None => true,
+    }
+}
+
+/// …record only when verification actually failed…
+pub fn rate_limit_record_failure(key: &str) {
+    let mut map = attempts().lock().unwrap_or_else(|p| p.into_inner());
+    prune_attempts(&mut map, now() - 3600);
+    map.entry(key.to_string()).or_default().push(now());
+}
+
+/// …and clear the bucket on success.
+pub fn rate_limit_clear(key: &str) {
+    attempts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn host_with_port_not_public_for_local() {
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(header::HOST, "localhost:8443".parse().unwrap());
-        assert!(!is_public_request(&h));
-        h.insert(header::HOST, "[::1]:8443".parse().unwrap());
-        assert!(!is_public_request(&h));
-        h.insert(header::HOST, "sr.example.com:8443".parse().unwrap());
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn host_forgery_does_not_grant_management() {
+        // Public peer claiming Host: localhost.
+        let mut h = headers(&[("host", "localhost")]);
+        normalize_channel(&mut h, Some("203.0.113.9".parse().unwrap()));
         assert!(is_public_request(&h));
-        h.insert(header::HOST, "box.tail1234.ts.net:8443".parse().unwrap());
-        assert!(!is_public_request(&h));
+        assert_eq!(client_ip(&h), "203.0.113.9");
+        // Public proxy forwarding a public client, Host forged local.
+        let mut h = headers(&[
+            ("host", "localhost"),
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-forwarded-host", "localhost"),
+            ("remote-user", "attacker"),
+        ]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_public_request(&h));
+        // Remote-* from the trusted proxy survives (Authelia), but the
+        // channel is public so portal login still applies.
+        assert!(h.contains_key("remote-user"));
+    }
+
+    #[test]
+    fn serve_and_direct_tailnet_are_management() {
+        // Tailscale Serve via loopback proxy, tailnet client.
+        let mut h = headers(&[
+            ("host", "box.tail1234.ts.net:8443"),
+            ("x-forwarded-for", "100.101.102.103"),
+            ("x-forwarded-host", "box.tail1234.ts.net:8443"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_management_channel(&h));
+        assert_eq!(client_ip(&h), "100.101.102.103");
+        assert!(is_https_request(&h));
+        // Direct tailnet peer, no forwarded headers.
+        let mut h = headers(&[("host", "100.101.102.103:3000")]);
+        normalize_channel(&mut h, Some("100.101.102.103".parse().unwrap()));
+        assert!(is_management_channel(&h));
+        // Direct loopback.
+        let mut h = headers(&[("host", "localhost:3000")]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_management_channel(&h));
+    }
+
+    #[test]
+    fn forged_xff_first_hop_does_not_grant_management() {
+        // Client pre-seeds a tailnet IP; the trusted append-style
+        // proxy appends the real public client as the last hop.
+        let mut h = headers(&[
+            ("host", "sr.example.com"),
+            ("x-forwarded-for", "100.101.102.103, 203.0.113.9"),
+            ("x-forwarded-host", "sr.example.com"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_public_request(&h));
+        assert_eq!(client_ip(&h), "203.0.113.9");
+    }
+
+    #[test]
+    fn forged_identity_from_untrusted_peer_is_stripped() {
+        let mut h = headers(&[
+            ("host", "sr.example.com"),
+            ("remote-user", "admin"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-sb-channel", "management"),
+        ]);
+        normalize_channel(&mut h, Some("203.0.113.9".parse().unwrap()));
+        assert!(is_public_request(&h));
+        assert!(!h.contains_key("remote-user"));
+        assert_eq!(client_ip(&h), "203.0.113.9");
     }
 
     #[test]
@@ -402,5 +914,23 @@ mod tests {
         assert!(!out.contains("xyz-0123"), "{out}");
         assert!(out.contains("-29004"), "{out}");
         assert_eq!(mask_email("user@example.com"), "u***@example.com");
+        assert_eq!(mask_email("ab@example.com"), "***@example.com");
+        assert_eq!(mask_tail("abc"), "…");
+        assert_eq!(mask_tail("0123456789abcdef"), "…cdef");
+        // Short bearer secret is redacted too.
+        assert!(!redact_sensitive("Bearer abc123").contains("abc123"));
+    }
+
+    #[test]
+    fn ssrf_guards() {
+        assert!(validate_anisette_url("https://ani.example.com").is_ok());
+        assert!(validate_anisette_url("http://ani.example.com").is_err());
+        assert!(validate_anisette_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_anisette_url("https://169.254.169.254/latest").is_err());
+        assert!(validate_anisette_url("https://user:pass@ani.example.com").is_err());
+        assert!(validate_device_ip("192.168.1.50").is_ok());
+        assert!(validate_device_ip("100.101.1.2").is_ok());
+        assert!(validate_device_ip("169.254.169.254").is_err());
+        assert!(validate_device_ip("evil.example.com").is_err());
     }
 }

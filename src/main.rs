@@ -24,8 +24,22 @@ async fn main() {
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
-    // Load config.
-    let config = Config::load();
+    // Load config. Parse/validation failure is fatal: never run on
+    // silently-defaulted config or a zero secret key.
+    let config = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("SignBridge 配置错误：{e}");
+            std::process::exit(2);
+        }
+    };
+    let key = match config.secret_key_bytes() {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("SignBridge 密钥错误：{e}");
+            std::process::exit(2);
+        }
+    };
 
     // Init logging.
     let log_level = config.server.log_level.clone();
@@ -41,7 +55,11 @@ async fn main() {
     // Built-in portal admin password: first start generates a long
     // random one, stores only its hash in the data volume, and
     // prints it to the log exactly once.
-    jas::server::admin::init(&config);
+    jas::server::admin::init(&config, key);
+
+    // Apply a staged backup import before opening the database
+    // (backs up current data first; see backup_export).
+    jas::server::backup_export::apply_pending_import(&config);
 
     // Create DB pool and run migrations.
     let pool = create_pool(&config).await.expect("Database init failed");
@@ -54,16 +72,20 @@ async fn main() {
     .await
     .ok()
     .flatten()
+    .and_then(|url| {
+        jas::server::auth::validate_anisette_url(&url)
+            .map_err(|e| tracing::warn!("Stored anisette URL rejected ({e}); using default"))
+            .ok()
+    })
     .unwrap_or_else(|| "https://ani.stikstore.app".to_string());
     info!("Anisette server: {anisette_url}");
-
-    // Derive encryption key.
-    let key = config.secret_key_bytes();
 
     // Job queue channel.
     let (job_tx, job_rx) = mpsc::channel::<jas::server::state::JobRequest>(256);
 
     let app_state = AppState::new(pool, config.clone(), key, job_tx, anisette_url);
+    // Restart leftovers: orphan sign/session dirs + cache cap.
+    jas::server::api::cleanup_orphan_dirs(&app_state);
 
     // Spawn the refresh scheduler.
     {
@@ -85,16 +107,12 @@ async fn main() {
 
     // Build Leptos + Axum router.
     let conf = get_configuration(None).unwrap();
-    let addr = match config.server.bind.parse() {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::warn!(
-                "Invalid server.bind {:?} in jas.toml ({e}); falling back to Leptos site_addr",
-                config.server.bind
-            );
-            conf.leptos_options.site_addr
-        }
-    };
+    // bind was validated at config load.
+    let addr: std::net::SocketAddr = config
+        .server
+        .bind
+        .parse()
+        .unwrap_or(conf.leptos_options.site_addr);
     let leptos_options = conf.leptos_options;
     let routes = generate_route_list(App);
 
@@ -128,7 +146,14 @@ async fn main() {
 
         info!("Listening on http://{addr}");
         let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-        axum::serve(listener, app.into_make_service()).await.unwrap();
+        // ConnectInfo peer address drives channel classification
+        // (management vs public); Host headers are never trusted.
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     }
 }
 

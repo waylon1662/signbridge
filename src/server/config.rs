@@ -83,50 +83,99 @@ impl Default for DiscoveryConfig {
 }
 
 impl Config {
-    pub fn load() -> Self {
+    /// Load and validate. Any parse or validation failure is fatal:
+    /// silently falling back to defaults once meant a typo'd config
+    /// ran with a zero secret key and default paths.
+    pub fn load() -> Result<Self, String> {
         let path = std::env::var("JAS_CONFIG").unwrap_or_else(|_| "jas.toml".into());
         let path = PathBuf::from(&path);
 
-        if !path.exists() {
+        let cfg = if !path.exists() {
             tracing::warn!("Config file not found at {path:?}, using defaults");
-            return Self::default();
-        }
-
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match toml::from_str(&content) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    tracing::error!("Failed to parse config: {e}");
-                    Self::default()
-                }
-            },
-            Err(e) => {
-                tracing::error!("Failed to read config: {e}");
-                Self::default()
-            }
-        }
+            Self::default()
+        } else {
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("读取配置文件 {path:?} 失败：{e}"))?;
+            toml::from_str(&content)
+                .map_err(|e| format!("解析配置文件 {path:?} 失败：{e}"))?
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
-    pub fn secret_key_bytes(&self) -> [u8; 32] {
-        let key_str = if let Ok(env_key) = std::env::var("JAS_SECRET_KEY") {
-            env_key
-        } else {
-            self.security.secret_key.clone()
-        };
-
-        if key_str.is_empty() {
-            tracing::warn!("No secret key configured, using an insecure default. Set JAS_SECRET_KEY in production.");
-            return [0u8; 32];
+    pub fn validate(&self) -> Result<(), String> {
+        self.server
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| format!("server.bind {:?} 不是合法监听地址：{e}", self.server.bind))?;
+        if tracing_subscriber::EnvFilter::try_new(&self.server.log_level).is_err() {
+            return Err(format!("server.log_level {:?} 不合法", self.server.log_level));
         }
+        if self.storage.database_path.trim().is_empty() {
+            return Err("storage.database_path 不能为空".into());
+        }
+        if self.storage.ipa_dir.trim().is_empty() {
+            return Err("storage.ipa_dir 不能为空".into());
+        }
+        if !(1..=720).contains(&self.scheduler.interval_hours) {
+            return Err("scheduler.interval_hours 须在 1..=720".into());
+        }
+        if !(0..=30).contains(&self.scheduler.refresh_window_days) {
+            return Err("scheduler.refresh_window_days 须在 0..=30".into());
+        }
+        if !(1..=32).contains(&self.scheduler.worker_threads) {
+            return Err("scheduler.worker_threads 须在 1..=32".into());
+        }
+        Ok(())
+    }
 
-        let bytes = hex::decode(&key_str).unwrap_or_else(|e| {
-            tracing::error!("Failed to decode secret key hex: {e}");
-            vec![0u8; 32]
-        });
-
+    /// The 32-byte server secret. Missing, malformed, short, or
+    /// all-zero keys are fatal (no insecure default): every stored
+    /// pairing/session/token derivation depends on it.
+    pub fn secret_key_bytes(&self) -> Result<[u8; 32], String> {
+        let key_str = match std::env::var("JAS_SECRET_KEY") {
+            Ok(env_key) if !env_key.trim().is_empty() => env_key,
+            _ => self.security.secret_key.clone(),
+        };
+        let key_str = key_str.trim();
+        if key_str.is_empty() {
+            return Err(
+                "未设置 JAS_SECRET_KEY（或 jas.toml 的 security.secret_key）：                 请用 `openssl rand -hex 32` 生成后填入 .env 再启动"
+                    .into(),
+            );
+        }
+        let bytes = hex::decode(key_str)
+            .map_err(|e| format!("JAS_SECRET_KEY 不是合法 hex：{e}"))?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "JAS_SECRET_KEY 须是 32 字节（64 位 hex，`openssl rand -hex 32`），现在是 {} 字节",
+                bytes.len()
+            ));
+        }
+        if bytes.iter().all(|b| *b == 0) {
+            return Err("JAS_SECRET_KEY 不能是全零".into());
+        }
         let mut out = [0u8; 32];
-        let len = bytes.len().min(32);
-        out[..len].copy_from_slice(&bytes[..len]);
-        out
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_key_rejects_zero_and_short() {
+        let mut cfg = Config::default();
+        cfg.security.secret_key = "00".repeat(32);
+        // Env may override in CI; only assert when env is unset/empty.
+        if std::env::var("JAS_SECRET_KEY").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            assert!(cfg.secret_key_bytes().is_err());
+            cfg.security.secret_key = "abcd".into();
+            assert!(cfg.secret_key_bytes().is_err());
+            cfg.security.secret_key = "11".repeat(32);
+            assert!(cfg.secret_key_bytes().is_ok());
+        }
     }
 }

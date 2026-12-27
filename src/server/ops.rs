@@ -21,18 +21,11 @@ pub fn backup_remind_days() -> i64 {
     BACKUP_REMIND_DAYS_DEFAULT
 }
 
-async fn ensure_ops_table(pool: &SqlitePool) {
-    let _ = sqlx::query(
-        "CREATE TABLE IF NOT EXISTS ops_state (\
-         key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
-    )
-    .execute(pool)
-    .await;
-}
-
-pub async fn ops_set(pool: &SqlitePool, key: &str, value: &str) {
-    ensure_ops_table(pool).await;
-    let _ = sqlx::query(
+/// Write an ops value. The table comes from migrations (006/007);
+/// no DDL at runtime. Errors are returned, never swallowed —
+/// user-facing callers surface them, background recorders log them.
+pub async fn ops_set(pool: &SqlitePool, key: &str, value: &str) -> Result<(), String> {
+    sqlx::query(
         "INSERT INTO ops_state (key, value, updated_at) VALUES (?, ?, ?) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     )
@@ -40,11 +33,18 @@ pub async fn ops_set(pool: &SqlitePool, key: &str, value: &str) {
     .bind(value)
     .bind(now())
     .execute(pool)
-    .await;
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+async fn ops_set_logged(pool: &SqlitePool, key: &str, value: &str) {
+    if let Err(e) = ops_set(pool, key, value).await {
+        tracing::warn!("ops_set {key} failed: {e}");
+    }
 }
 
 pub async fn ops_get(pool: &SqlitePool, key: &str) -> Option<String> {
-    ensure_ops_table(pool).await;
     sqlx::query_scalar("SELECT value FROM ops_state WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)
@@ -53,8 +53,22 @@ pub async fn ops_get(pool: &SqlitePool, key: &str) -> Option<String> {
         .flatten()
 }
 
-pub async fn record_backup_export(pool: &SqlitePool) {
-    ops_set(pool, "last_backup_export_at", &now().to_string()).await;
+/// Monotonic timestamp write: a stale ack/export report can never
+/// move the reminder clock backwards.
+async fn ops_set_timestamp_monotonic(
+    pool: &SqlitePool,
+    key: &str,
+    at: i64,
+) -> Result<(), String> {
+    let existing: Option<i64> = ops_get(pool, key)
+        .await
+        .and_then(|v| v.trim().parse().ok());
+    let value = existing.map(|e| e.max(at)).unwrap_or(at);
+    ops_set(pool, key, &value.to_string()).await
+}
+
+pub async fn record_backup_export(pool: &SqlitePool) -> Result<(), String> {
+    ops_set_timestamp_monotonic(pool, "last_backup_export_at", now()).await
 }
 
 /// "我已备份" acknowledgement from a client: counts like an export for
@@ -74,13 +88,18 @@ pub fn backup_ack_time(body: &[u8]) -> Option<i64> {
         .filter(|t| *t > 0)
 }
 
-pub async fn record_backup_ack_at(pool: &SqlitePool, at: Option<i64>) {
-    let t = at.filter(|t| *t > 0 && *t <= now()).unwrap_or_else(now);
-    ops_set(pool, "last_backup_ack_at", &t.to_string()).await;
+pub async fn record_backup_ack_at(
+    pool: &SqlitePool,
+    at: Option<i64>,
+) -> Result<(), String> {
+    // Future timestamps (clock skew / forgery) clamp to now; the
+    // stored value only ever moves forward.
+    let t = at.filter(|t| *t > 0).map(|t| t.min(now())).unwrap_or_else(now);
+    ops_set_timestamp_monotonic(pool, "last_backup_ack_at", t).await
 }
 
-pub async fn record_backup_ack(pool: &SqlitePool) {
-    record_backup_ack_at(pool, None).await;
+pub async fn record_backup_ack(pool: &SqlitePool) -> Result<(), String> {
+    record_backup_ack_at(pool, None).await
 }
 
 /// 传输模式（小助手下发、手机读 /status 生效）：全局一份存
@@ -97,15 +116,47 @@ pub fn normalize_transport(raw: &str) -> Option<&'static str> {
     }
 }
 
-pub async fn transport_mode(pool: &SqlitePool) -> Option<String> {
+fn transport_key(udid: Option<&str>) -> String {
+    match udid {
+        Some(udid) if !udid.trim().is_empty() => {
+            format!("transport_mode:{}", udid.trim().to_uppercase())
+        }
+        _ => "transport_mode".to_string(),
+    }
+}
+
+/// Per-device transport mode, falling back to the global default
+/// the helper set without a device. None = never set (client keeps
+/// its local setting).
+pub async fn transport_mode_for(pool: &SqlitePool, udid: Option<&str>) -> Option<String> {
+    if let Some(udid) = udid {
+        if let Some(mode) = ops_get(pool, &transport_key(Some(udid)))
+            .await
+            .and_then(|v| normalize_transport(&v))
+        {
+            return Some(mode.to_string());
+        }
+    }
     ops_get(pool, "transport_mode")
         .await
         .and_then(|v| normalize_transport(&v))
         .map(|m| m.to_string())
 }
 
-pub async fn set_transport_mode(pool: &SqlitePool, mode: &str) {
-    ops_set(pool, "transport_mode", mode).await;
+pub async fn transport_mode(pool: &SqlitePool) -> Option<String> {
+    transport_mode_for(pool, None).await
+}
+
+pub async fn set_transport_mode_for(
+    pool: &SqlitePool,
+    udid: Option<&str>,
+    mode: &str,
+) -> Result<(), String> {
+    ops_set(pool, &transport_key(udid), mode).await
+}
+
+pub async fn set_transport_mode(pool: &SqlitePool, mode: &str) -> Result<(), String> {
+    set_transport_mode_for(pool, None, mode).await
 }
 
 /// Client-side refresh (/refresh-profiles) failures create no job row,
@@ -122,8 +173,11 @@ pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
         "error": crate::server::auth::redact_sensitive(message),
         "finishedAt": now(),
     }));
-    items.truncate(5);
-    ops_set(pool, "client_refresh_failures", &Value::Array(items).to_string()).await;
+    items.retain(|i| {
+        i.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0) > now() - 7 * 86400
+    });
+    items.truncate(20);
+    ops_set_logged(pool, "client_refresh_failures", &Value::Array(items).to_string()).await;
 }
 
 /// 保存最近一次 AppID 用量快照（门户忙/查不到时 /status 用它提醒）。
@@ -131,7 +185,7 @@ pub async fn record_app_id_usage(pool: &SqlitePool, used: i64, max: Option<i64>,
     let v = json!({
         "used": used, "max": max, "available": available, "checkedAt": now(),
     });
-    ops_set(pool, "app_id_usage", &v.to_string()).await;
+    ops_set_logged(pool, "app_id_usage", &v.to_string()).await;
 }
 
 pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option<i64>, checked_at: Option<i64>) -> Value {
@@ -157,14 +211,18 @@ pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option
     };
     // Client contract: used/max/freeLimit/warning/message always
     // present with concrete types (no nulls to fail decoding).
+    let stale = checked_at
+        .map(|t| now() - t > 7 * 86400)
+        .unwrap_or(true);
     json!({
         "used": used_eff.unwrap_or(0),
         "max": max_eff,
         "available": avail_eff.unwrap_or(max_eff),
         "freeLimit": APP_ID_FREE_LIMIT,
         "windowDays": APP_ID_WINDOW_DAYS,
-        "warning": warning,
-        "message": message.unwrap_or_default(),
+        "warning": warning && !stale,
+        "stale": stale,
+        "message": if stale { String::new() } else { message.unwrap_or_default() },
         "checkedAt": checked_at.unwrap_or(0),
     })
 }
@@ -183,8 +241,11 @@ async fn app_id_snapshot(pool: &SqlitePool) -> Option<Value> {
 pub fn version_info() -> Value {
     let git_sha = std::env::var("SIGNBRIDGE_GIT_SHA")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| option_env!("SIGNBRIDGE_GIT_SHA").unwrap_or("unknown").to_string());
+        .filter(|s| !s.trim().is_empty() && s != "unknown")
+        .or_else(|| option_env!("SIGNBRIDGE_GIT_SHA").map(str::to_string))
+        .filter(|s| !s.trim().is_empty() && s != "unknown")
+        .or_else(|| option_env!("GIT_COMMIT_SHA").map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
     json!({
         "name": "SignBridge",
         "version": env!("CARGO_PKG_VERSION"),
@@ -203,7 +264,11 @@ async fn backup_value(pool: &SqlitePool) -> Value {
     let acked: Option<i64> = ops_get(pool, "last_backup_ack_at")
         .await
         .and_then(|v| v.trim().parse().ok());
-    let last = [exported, acked].into_iter().flatten().max();
+    let last = [exported, acked]
+        .into_iter()
+        .flatten()
+        .map(|t| t.min(now()))
+        .max();
     let remind_days = backup_remind_days();
     let due = match last {
         None => true,
@@ -231,7 +296,14 @@ async fn backup_value(pool: &SqlitePool) -> Value {
 }
 
 async fn refresh_failures(pool: &SqlitePool) -> Value {
-    // attempts 列由 006 迁移加入；旧库未迁移时查询失败降级为 0。
+    let job_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'refresh' AND status = 'failed' \
+         AND finished_at > ?",
+    )
+    .bind(now() - 7 * 86400)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
     let rows = sqlx::query(
         "SELECT j.id, j.error, j.finished_at, a.display_name AS app_name, d.name AS device_name \
          FROM jobs j JOIN apps a ON a.id = j.app_id JOIN devices d ON d.id = a.device_id \
@@ -256,10 +328,12 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
         })
         .collect();
     // Client refresh failures (no job row) recorded via ops_state.
+    let mut client_count = 0i64;
     if let Some(raw) = ops_get(pool, "client_refresh_failures").await {
         if let Ok(Value::Array(client_items)) = serde_json::from_str::<Value>(&raw) {
             for item in client_items {
                 if item.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0) > now() - 7 * 86400 {
+                    client_count += 1;
                     items.push(item);
                 }
             }
@@ -267,7 +341,8 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
     }
     items.sort_by_key(|i| std::cmp::Reverse(i.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0)));
     items.truncate(5);
-    let count = items.len();
+    // True 7-day total, not the truncated recent list length.
+    let count = job_count + client_count;
     json!({
         "failedLast7Days": count,
         "warning": count > 0,
@@ -312,10 +387,16 @@ mod tests {
 
     #[test]
     fn app_id_warning_threshold() {
-        assert_eq!(app_id_usage_value(Some(7), Some(10), Some(3), None)["warning"], json!(false));
-        assert_eq!(app_id_usage_value(Some(8), Some(10), Some(2), None)["warning"], json!(true));
-        assert_eq!(app_id_usage_value(Some(10), Some(10), Some(0), None)["warning"], json!(true));
+        let fresh = Some(now());
+        assert_eq!(app_id_usage_value(Some(7), Some(10), Some(3), fresh)["warning"], json!(false));
+        assert_eq!(app_id_usage_value(Some(8), Some(10), Some(2), fresh)["warning"], json!(true));
+        assert_eq!(app_id_usage_value(Some(10), Some(10), Some(0), fresh)["warning"], json!(true));
         assert_eq!(app_id_usage_value(None, None, None, None)["warning"], json!(false));
+        // Stale / timestamp-less snapshots never warn.
+        let stale = app_id_usage_value(Some(10), Some(10), Some(0), Some(now() - 8 * 86400));
+        assert_eq!(stale["warning"], json!(false));
+        assert_eq!(stale["stale"], json!(true));
+        assert_eq!(app_id_usage_value(Some(10), Some(10), Some(0), None)["warning"], json!(false));
     }
 
     #[test]

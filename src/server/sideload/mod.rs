@@ -47,6 +47,8 @@ async fn open_cdtunnel(
     let mut rpf = RpPairingFile::from_bytes(pairing_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid pairing file: {e:?}"))?;
 
+    crate::server::auth::validate_device_ip(device_ip)
+        .map_err(|e| anyhow::anyhow!(e))?;
     info!("Connecting to RPPairing at {}:49152", mask_tail(device_ip));
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -215,6 +217,7 @@ pub async fn fetch_device_identity(
 /// TCP-level reachability check on port 49152 against a single address.
 /// Returns round-trip ms.
 async fn tcp_ping_one(ip: &str) -> anyhow::Result<u64> {
+    crate::server::auth::validate_device_ip(ip).map_err(|e| anyhow::anyhow!(e))?;
     let start = std::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -275,6 +278,21 @@ pub fn validate_lockdown_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
 /// Storage prefix used to scope anisette state (and other sideload storage)
 /// to a single Apple ID. Stable across runs so the persisted anisette identity
 /// matches the one the cached SPD/GsIdmsToken was minted against.
+/// Unified team selection everywhere (API, wizard, scheduler,
+/// portal): the account's stored team when it still exists, else
+/// the first team. Never a bare `teams.next()` at call sites.
+pub fn pick_team(
+    teams: Vec<isideload::dev::teams::DeveloperTeam>,
+    preferred_id: Option<&str>,
+) -> Option<isideload::dev::teams::DeveloperTeam> {
+    if let Some(id) = preferred_id {
+        if let Some(team) = teams.iter().find(|t| t.team_id == id) {
+            return Some(team.clone());
+        }
+    }
+    teams.into_iter().next()
+}
+
 pub fn account_storage_prefix(apple_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -379,8 +397,9 @@ pub fn mask_login_identity(attempt: u32, id: &LoginIdentity) -> crate::app::Logi
 pub async fn load_saved_login_identity(
     pool: &SqlitePool,
     apple_id: &str,
+    crypto: &Crypto,
 ) -> Option<LoginIdentity> {
-    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
         .await
         .ok()?;
     let raw = storage.retrieve(CLIENT_IDENTITY_KEY).ok()??;
@@ -391,8 +410,9 @@ pub async fn save_login_identity(
     pool: &SqlitePool,
     apple_id: &str,
     identity: &LoginIdentity,
+    crypto: &Crypto,
 ) -> anyhow::Result<()> {
-    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
     let raw = serde_json::to_string(identity)?;
@@ -409,9 +429,11 @@ pub async fn build_anisette_provider(
     pool: &SqlitePool,
     apple_id: &str,
     anisette_url: &str,
+    crypto: &Crypto,
 ) -> anyhow::Result<RemoteV3AnisetteProvider> {
-    let saved = load_saved_login_identity(pool, apple_id).await;
-    build_anisette_provider_with_identity(pool, apple_id, anisette_url, saved.as_ref()).await
+    let saved = load_saved_login_identity(pool, apple_id, crypto).await;
+    build_anisette_provider_with_identity(pool, apple_id, anisette_url, saved.as_ref(), crypto)
+        .await
 }
 
 pub async fn build_anisette_provider_with_identity(
@@ -419,9 +441,10 @@ pub async fn build_anisette_provider_with_identity(
     apple_id: &str,
     anisette_url: &str,
     identity: Option<&LoginIdentity>,
+    crypto: &Crypto,
 ) -> anyhow::Result<RemoteV3AnisetteProvider> {
     let prefix = account_storage_prefix(apple_id);
-    let storage = DbStorage::load(pool.clone(), &prefix)
+    let storage = DbStorage::load(pool.clone(), &prefix, crypto)
         .await
         .map_err(|e| anyhow::anyhow!("Anisette storage load failed: {e}"))?;
 
@@ -441,8 +464,12 @@ pub async fn build_anisette_provider_with_identity(
 /// Discard the persisted anisette identity for `apple_id` so the next login
 /// provisions a fresh one. Apple permanently rejects most newly provisioned
 /// identities with GrandSlam -29004, so login retries with a new identity.
-pub async fn reset_anisette_identity(pool: &SqlitePool, apple_id: &str) -> anyhow::Result<()> {
-    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+pub async fn reset_anisette_identity(
+    pool: &SqlitePool,
+    apple_id: &str,
+    crypto: &Crypto,
+) -> anyhow::Result<()> {
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
     storage
@@ -462,7 +489,7 @@ pub async fn restore_account(
         .decrypt(encrypted_spd)
         .map_err(|_| anyhow::anyhow!("Failed to decrypt account session"))?;
 
-    let provider = build_anisette_provider(pool, apple_id, anisette_url).await?;
+    let provider = build_anisette_provider(pool, apple_id, anisette_url, crypto).await?;
 
     let anisette_generator = isideload::anisette::AnisetteDataGenerator::new(std::sync::Arc::new(
         tokio::sync::RwLock::new(provider),
@@ -504,8 +531,9 @@ async fn cache_xcode_token(
     apple_id: &str,
     token: &AppToken,
     adsid: &str,
+    crypto: &Crypto,
 ) -> anyhow::Result<()> {
-    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
     let cached = CachedXcodeToken {
@@ -531,6 +559,7 @@ pub fn adsid_from_spd(spd: &plist::Dictionary) -> anyhow::Result<String> {
 pub async fn cache_xcode_token_from_account(
     pool: &SqlitePool,
     account: &mut AppleAccount,
+    crypto: &Crypto,
 ) -> anyhow::Result<AppToken> {
     let token = account
         .get_app_token("xcode.auth")
@@ -542,8 +571,45 @@ pub async fn cache_xcode_token_from_account(
         .map(adsid_from_spd)
         .transpose()?
         .ok_or_else(|| anyhow::anyhow!("SPD not loaded on account"))?;
-    cache_xcode_token(pool, &account.email, &token, &adsid).await?;
+    cache_xcode_token(pool, &account.email, &token, &adsid, crypto).await?;
     Ok(token)
+}
+
+fn is_auth_error(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("401")
+        || m.contains("unauthorized")
+        || m.contains("authentication")
+        || m.contains("session expired")
+        || m.contains("invalid token")
+        || m.contains("-29004")
+}
+
+fn validated_xcode_tokens(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn xcode_token_recently_validated(token: &str) -> bool {
+    let key = crate::server::auth::hash_hex(token);
+    validated_xcode_tokens()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .map(|at| crate::server::auth::now() - at < 300)
+        .unwrap_or(false)
+}
+
+fn mark_xcode_token_validated(token: &str) {
+    let key = crate::server::auth::hash_hex(token);
+    let mut cache = validated_xcode_tokens()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.retain(|_, at| crate::server::auth::now() - *at < 300);
+    cache.insert(key, crate::server::auth::now());
 }
 
 pub async fn get_dev_session(
@@ -553,11 +619,11 @@ pub async fn get_dev_session(
     crypto: &Crypto,
     anisette_url: &str,
 ) -> anyhow::Result<DeveloperSession> {
-    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
 
-    let provider = build_anisette_provider(pool, apple_id, anisette_url).await?;
+    let provider = build_anisette_provider(pool, apple_id, anisette_url, crypto).await?;
     let anisette_generator =
         AnisetteDataGenerator::new(std::sync::Arc::new(tokio::sync::RwLock::new(provider)));
 
@@ -574,18 +640,49 @@ pub async fn get_dev_session(
                         .map_err(|e| anyhow::anyhow!("GrandSlam init failed: {e}"))?,
                 );
                 let adsid = cached.adsid.clone();
+                let cached_token_value = cached.token.clone();
                 let token = AppToken {
                     token: cached.token,
                     duration: cached.duration,
                     expiry: cached.expiry,
                 };
-                info!("Using cached xcode.auth token for {}", mask_tail(apple_id));
-                return Ok(DeveloperSession::new(
-                    token,
-                    adsid,
-                    grandslam,
-                    anisette_generator,
-                ));
+                let mut session =
+                    DeveloperSession::new(token, adsid, grandslam, anisette_generator);
+                // A cached token can be revoked/expired server-side
+                // before its stated expiry; validate it (at most
+                // once per 5 minutes per token) and re-mint via the
+                // SPD on an auth failure instead of handing callers
+                // a dead session. Transient network errors keep the
+                // cached session.
+                if xcode_token_recently_validated(&cached_token_value) {
+                    return Ok(session);
+                }
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    session.list_teams(),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        mark_xcode_token_validated(&cached_token_value);
+                        info!("Using cached xcode.auth token for {}", mask_tail(apple_id));
+                        return Ok(session);
+                    }
+                    Ok(Err(e)) if is_auth_error(&e.to_string()) => {
+                        tracing::warn!(
+                            "Cached xcode.auth token rejected ({e}); re-minting via SPD"
+                        );
+                        let _ = storage.delete(XCODE_TOKEN_KEY);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("Cached xcode token probe failed transiently: {e}");
+                        return Ok(session);
+                    }
+                    Err(_) => {
+                        tracing::warn!("Cached xcode token probe timed out; keeping session");
+                        return Ok(session);
+                    }
+                }
             }
             Ok(_) => info!("Cached xcode.auth token expired, re-minting via SPD"),
             Err(e) => tracing::warn!("Cached xcode token unparseable, re-minting: {e}"),
@@ -594,7 +691,7 @@ pub async fn get_dev_session(
 
     // if failure, remint xcode token
     let mut account = restore_account(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
-    let token = match cache_xcode_token_from_account(pool, &mut account).await {
+    let token = match cache_xcode_token_from_account(pool, &mut account, crypto).await {
         Ok(t) => t,
         Err(e) => return Err(e),
     };
@@ -635,6 +732,10 @@ fn add_to_zip(
 
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        // Never follow symlinks out of the signed app bundle.
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            continue;
+        }
         let path = entry.path();
         let name = path.file_name().unwrap().to_string_lossy();
         let zip_path = format!("{}/{}", prefix, name);
@@ -746,12 +847,13 @@ pub async fn install_ipa(
     ipa_path: &str,
     anisette_url: &str,
     confirm_cert_risk: bool,
+    preferred_team_id: Option<&str>,
     progress_cb: impl Fn(u64, &'static str) + Send + 'static,
 ) -> anyhow::Result<String> {
     // One portal operation at a time (signing included). Queue wait
     // is capped (portal_busy, retry later); the install itself is not.
     let _portal_guard = acquire_portal_lock().await?;
-    let db_storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
+    let db_storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
 
@@ -776,10 +878,13 @@ pub async fn install_ipa(
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
 
-    let team = sideloader
-        .get_team()
+    let teams = sideloader
+        .get_dev_session()
+        .list_teams()
         .await
-        .map_err(|e| anyhow::anyhow!("get_team failed: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
+    let team = pick_team(teams, preferred_team_id)
+        .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
     sideloader
         .get_dev_session()
         .ensure_device_registered(&team, device_name, device_udid, None)
@@ -909,6 +1014,7 @@ pub async fn refresh_provisioning_profile(
     encrypted_pairing: &[u8],
     bundle_id: &str,
     anisette_url: &str,
+    preferred_team_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let _portal_guard = acquire_portal_lock().await?;
     let mut dev_session = get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
@@ -917,9 +1023,7 @@ pub async fn refresh_provisioning_profile(
         .list_teams()
         .await
         .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
-    let team = teams
-        .into_iter()
-        .next()
+    let team = pick_team(teams, preferred_team_id)
         .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
 
     let app_ids = dev_session

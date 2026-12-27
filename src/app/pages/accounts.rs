@@ -318,6 +318,13 @@ fn AddAccountForm(#[prop(into)] on_success: Callback<()>) -> impl IntoView {
                         prompt.set(None);
                         step = poll_login(key.clone()).await;
                     }
+                    Ok(LoginStep::Failed { message, progress }) => {
+                        login_progress.set(Some(progress));
+                        error_msg.set(Some(message));
+                        session_key.set(None);
+                        prompt.set(None);
+                        break;
+                    }
                     Err(e) => {
                         error_msg.set(Some(e.to_string()));
                         session_key.set(None);

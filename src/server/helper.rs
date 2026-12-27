@@ -63,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/status", get(status))
         .route("/helper/api/backup/ack", post(backup_ack))
         .route("/helper/api/settings/transport", post(set_transport))
+        .route("/helper/api/device-token/revoke", post(revoke_device_token))
         .route("/helper/api/onboard/sessions", post(onboard_session))
         .route("/helper/api/apple-login", post(apple_login_begin))
         .route("/helper/api/apple-login/2fa", post(apple_login_2fa))
@@ -170,8 +171,8 @@ async fn login(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("helper-login:{ip}"), 10, 600) {
+    let bucket = format!("helper-login:{}", auth::client_ip(&headers));
+    if !auth::rate_limit_check(&bucket, 10, 600) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -182,16 +183,18 @@ async fn login(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if req.password.trim().is_empty() {
+    if req.password.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "请输入管理员密码");
     }
     if !admin::verify_password(&req.password) {
+        auth::rate_limit_record_failure(&bucket);
         return api_error(
             StatusCode::UNAUTHORIZED,
             "admin_password_wrong",
             "管理员密码不对",
         );
     }
+    auth::rate_limit_clear(&bucket);
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
     let token = hex::encode(raw);
@@ -323,6 +326,13 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
 /// instead of failing the whole status (and never stalls status
 /// polling behind a signing job for the full queue wait).
 async fn cert_summary(state: &AppState) -> (Value, Value, Option<String>) {
+    if let Some(cached) = onboard::cert_status_cached() {
+        return (
+            cached.get("certCount").cloned().unwrap_or(Value::Null),
+            cached.get("certLimit").cloned().unwrap_or(Value::Null),
+            None,
+        );
+    }
     // Probe only: the guard drops at the semicolon, before the query.
     let portal_busy = auth::portal_lock().try_lock().is_err();
     if portal_busy {
@@ -351,12 +361,12 @@ async fn cert_summary(state: &AppState) -> (Value, Value, Option<String>) {
 // ---------------------------------------------------------------------------
 
 async fn onboard_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_helper_admin(&state, &headers).await {
-        return resp;
-    }
-    // Same budget as wizard-page session creation.
-    let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("session:{ip}"), 30, 3600) {
+    let token_id = match require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    // Quota per helper token (session identity), not per IP.
+    if !auth::rate_limit_ok(&format!("session:helper:{token_id}"), 30, 3600) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -403,7 +413,9 @@ fn step_fields(step: &LoginStep) -> (bool, bool, Value) {
     match step {
         LoginStep::Complete { .. } => (true, false, Value::Null),
         LoginStep::TwoFactor { prompt, .. } => (false, true, prompt_json(prompt)),
-        LoginStep::Pending { .. } => (false, false, Value::Null),
+        LoginStep::Pending { .. } | LoginStep::Failed { .. } => {
+            (false, false, Value::Null)
+        }
     }
 }
 
@@ -433,7 +445,9 @@ async fn backup_ack(
     if let Err(resp) = require_helper_admin(&state, &headers).await {
         return resp;
     }
-    ops::record_backup_ack_at(&state.db, ops::backup_ack_time(&body)).await;
+    if let Err(e) = ops::record_backup_ack_at(&state.db, ops::backup_ack_time(&body)).await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
+    }
     let notices = ops::notices(&state, None).await;
     Json(json!({
         "ok": true,
@@ -444,12 +458,46 @@ async fn backup_ack(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TransportRequest {
     #[serde(default)]
     transport: Option<String>,
     // 兼容字段名 transportMode / transport_mode，主字段是 transport。
     #[serde(default, alias = "transportMode")]
     transport_mode: Option<String>,
+    // Optional target device; absent = global default for all.
+    #[serde(default)]
+    udid: Option<String>,
+    #[serde(default)]
+    device_udid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RevokeTokenRequest {
+    udid: String,
+}
+
+/// Revoke a device's token from the helper (lost/replaced phone).
+async fn revoke_device_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let req: RevokeTokenRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let udid = req.udid.trim().to_uppercase();
+    if udid.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 udid");
+    }
+    match auth::revoke_device_token(&state, &udid).await {
+        Ok(revoked) => Json(json!({ "ok": true, "revoked": revoked })).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+    }
 }
 
 /// 传输模式下发：全局存 ops_state，手机端读 /status 的 transport
@@ -474,20 +522,30 @@ async fn set_transport(
             "传输模式不对，只能是 auto、direct 或 loopback",
         );
     };
-    ops::set_transport_mode(&state.db, mode).await;
+    let udid = req.udid.or(req.device_udid);
+    if let Err(e) = ops::set_transport_mode_for(&state.db, udid.as_deref(), mode).await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
+    }
     info!("Transport mode set to {mode} via helper");
-    Json(json!({ "ok": true, "transport": mode })).into_response()
+    Json(json!({ "ok": true, "transport": mode, "udid": udid })).into_response()
 }
 
 fn step_response(step: &LoginStep) -> Response {
     let (done, needs_2fa, prompt) = step_fields(step);
     let progress = progress_json(step.progress());
+    let (finished, error) = match step {
+        LoginStep::Complete { .. } => (true, Value::Null),
+        LoginStep::Failed { message, .. } => {
+            (true, json!(auth::redact_sensitive(message)))
+        }
+        _ => (false, Value::Null),
+    };
     Json(json!({
         "done": done,
-        "finished": done,
+        "finished": finished,
         "needs2fa": needs_2fa,
         "prompt": prompt,
-        "error": Value::Null,
+        "error": error,
         "message": step.progress().message,
         "loginProgress": progress,
     }))
@@ -528,11 +586,11 @@ async fn apple_login_begin(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = require_helper_admin(&state, &headers).await {
-        return resp;
-    }
-    let ip = auth::client_ip(&headers);
-    if !auth::rate_limit_ok(&format!("apple-login:{ip}"), 10, 600) {
+    let token_id = match require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if !auth::rate_limit_ok(&format!("apple-login:helper:{token_id}"), 10, 600) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -565,10 +623,9 @@ async fn apple_login_begin(
             }))
             .into_response()
         }
-        Err(message) => {
-            let terminal = apple_login::latest_terminal();
-            step_error_with(message, terminal.as_ref().map(|t| &t.progress))
-        }
+        // Pre-spawn failure (no loginKey exists): never attach a
+        // previous login's terminal progress to this error.
+        Err(message) => step_error(message),
     }
 }
 
@@ -624,9 +681,7 @@ async fn apple_login_2fa(
             return api_error(StatusCode::BAD_REQUEST, "bad_request", "action 不支持")
         }
     };
-    let aborting = action == TwoFactorAction::Abort;
     match apple_login::submit_two_factor(&state, req.login_key, action).await {
-        Ok(_) if aborting => step_error("已取消登录".to_string()),
         Ok(step) => step_response(&step),
         Err(message) => step_error(message),
     }

@@ -8,7 +8,13 @@ services:
     image: ghcr.io/waylon1662/jas-fork:${JAS_IMAGE_TAG:?set JAS_IMAGE_TAG to a commit sha tag}
     network_mode: host
     environment:
+      # Required, exactly 64 hex chars; missing/invalid/all-zero refuses to start.
       JAS_SECRET_KEY: ${JAS_SECRET_KEY:?generate one with `openssl rand -hex 32`}
+      # Optional: CIDRs of a non-local reverse proxy whose forwarded
+      # headers may be believed (default: loopback only).
+      # SIGNBRIDGE_TRUSTED_PROXIES: "172.17.0.0/16"
+      # Optional: management-channel CIDRs (default loopback + tailnet).
+      # SIGNBRIDGE_MANAGEMENT_CIDRS: "127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48"
       JAS_REQUIRE_DEVICE_TOKEN: "1"
     volumes:
       # First start generates the portal admin password, prints it to
