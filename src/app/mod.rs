@@ -8,6 +8,57 @@ use leptos_router::{
     path, StaticSegment,
 };
 
+
+/// 门户语言选择：只中文和英文，localStorage sb-lang 记住选择（与向导共用）。
+/// 中文为原文；选英文时按字典替换界面文案，动态内容靠 MutationObserver 跟上。
+const PORTAL_I18N_JS: &str = r#"
+(function () {
+  var dict = {
+    "JAS 签名门户": "JAS Signing Portal",
+    "概览": "Overview", "设备": "Devices", "账号": "Accounts",
+    "队列": "Queue", "设置": "Settings", "页面未找到。": "Page not found.",
+    "自动续签，省心省力": "Auto-refresh, worry-free",
+    "续签": "Refresh", "打包中": "Packaging", "上传中": "Uploading",
+    "安装中": "Installing", "续签中": "Refreshing",
+    "无状态": "No status", "未找到设备": "Device not found", "加载中…": "Loading…",
+    "错误：": "Error: ", "已过期": "Expired", "操作": "Actions", "安装": "Install",
+    "名称": "Name", "剩余有效期": "Time left", "取消": "Cancel", "保存": "Save",
+    "应用": "Apps", "删除": "Delete", "全部续签": "Refresh all", "安装 IPA": "Install IPA",
+    "尚未注册设备。": "No devices registered yet.", "无需续签。": "No refresh needed.",
+    "排队中…": "Queued…", "排队中": "Queued", "设备加载中…": "Loading devices…",
+    "文件已加载。": "File loaded.", "续签错误：": "Refresh error: ",
+    "天": "d", "小时": "h", "分钟": "m", "秒": "s"
+  };
+  var lang = localStorage.getItem("sb-lang") || ((navigator.language || "").indexOf("zh") === 0 ? "zh" : "en");
+  function translate() {
+    if (lang !== "en") return;
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    var texts = [];
+    while (walker.nextNode()) texts.push(walker.currentNode);
+    texts.forEach(function (t) {
+      var v = t.nodeValue;
+      Object.keys(dict).forEach(function (zh) { v = v.split(zh).join(dict[zh]); });
+      if (v !== t.nodeValue) t.nodeValue = v;
+    });
+    document.documentElement.lang = "en";
+  }
+  function bind() {
+    var btn = document.getElementById("btn-lang");
+    if (btn) {
+      btn.textContent = lang === "en" ? "中文" : "English";
+      btn.onclick = function () {
+        localStorage.setItem("sb-lang", lang === "en" ? "zh" : "en");
+        location.reload();
+      };
+    }
+    translate();
+    new MutationObserver(translate).observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind);
+  else bind();
+})();
+"#;
+
 pub fn shell(options: LeptosOptions) -> impl IntoView {
     view! {
         <!DOCTYPE html>
@@ -21,6 +72,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
             </head>
             <body>
                 <App />
+                <script inner_html=PORTAL_I18N_JS></script>
             </body>
         </html>
     }
@@ -52,6 +104,7 @@ pub fn App() -> impl IntoView {
                 <A href="/settings" attr:class="nav-link">
                     "设置"
                 </A>
+                <button id="btn-lang" class="nav-link" type="button">"English"</button>
             </nav>
             <main class="main-content">
                 <Routes fallback=|| view! { <p class="error">"页面未找到。"</p> }>
