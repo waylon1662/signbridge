@@ -13,7 +13,11 @@ jobs:
         include:
           - os: ubuntu-latest
           - os: ubuntu-24.04-arm
-          - os: macos-26
+          # macos-26 (arm64) removed 2026-12-27: GitHub-hosted arm64 macOS
+          # runners starve in queue and the job is cancelled after ~15m
+          # without ever getting a runner (every Build run that day), which
+          # fails the whole workflow. macos-15 arm64 has the same reports.
+          # Re-add once arm64 macOS runners are reliably assigned again.
           - os: macos-26-intel
           - os: windows-latest
 
