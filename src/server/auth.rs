@@ -902,28 +902,54 @@ pub async fn device_token_issued(state: &AppState, udid: &str) -> Result<bool, S
     .map_err(|e| e.to_string())
 }
 
-pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, String> {
+pub async fn issue_device_token(
+    state: &AppState,
+    udid: &str,
+    confirm_rotate: bool,
+) -> Result<Option<String>, String> {
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
     let token = hex::encode(raw);
-    sqlx::query(
+    let issued_at = now();
+    let expires_at = issued_at + DEVICE_TOKEN_TTL_SECS;
+
+    // The no-confirm path is a single atomic SQLite UPSERT. If another
+    // process issued a live token after the caller's status check, the
+    // conflict WHERE clause leaves that token untouched and reports no row.
+    let sql = if confirm_rotate {
         "INSERT INTO device_tokens (udid, token_hash, created_at, last_used_at, revoked_at, expires_at) \
          VALUES (?, ?, ?, NULL, NULL, ?) \
          ON CONFLICT(udid) DO UPDATE SET token_hash = excluded.token_hash, \
          created_at = excluded.created_at, last_used_at = NULL, revoked_at = NULL, \
-         expires_at = excluded.expires_at",
-    )
-    .bind(udid)
-    .bind(hash_hex(&token))
-    .bind(now())
-    .bind(now() + DEVICE_TOKEN_TTL_SECS)
-    .execute(&state.db)
-    .await
-    .map_err(|e| e.to_string())?;
-    info!("Device token issued for UDID {}", mask_tail(udid));
-    Ok(token)
-}
+         expires_at = excluded.expires_at"
+    } else {
+        "INSERT INTO device_tokens (udid, token_hash, created_at, last_used_at, revoked_at, expires_at) \
+         VALUES (?, ?, ?, NULL, NULL, ?) \
+         ON CONFLICT(udid) DO UPDATE SET token_hash = excluded.token_hash, \
+         created_at = excluded.created_at, last_used_at = NULL, revoked_at = NULL, \
+         expires_at = excluded.expires_at \
+         WHERE device_tokens.revoked_at IS NOT NULL \
+            OR (device_tokens.expires_at IS NOT NULL AND device_tokens.expires_at <= ?)"
+    };
+    let mut query = sqlx::query(sql)
+        .bind(udid)
+        .bind(hash_hex(&token))
+        .bind(issued_at)
+        .bind(expires_at);
+    if !confirm_rotate {
+        query = query.bind(issued_at);
+    }
+    let result = query
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
 
+    info!("Device token issued for UDID {}", mask_tail(udid));
+    Ok(Some(token))
+}
 pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String> {
     let udid: Option<String> = sqlx::query_scalar(
         "SELECT udid FROM device_tokens WHERE token_hash = ? AND revoked_at IS NULL \
