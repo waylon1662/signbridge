@@ -98,7 +98,10 @@ fn not_logged_in() -> Response {
 /// Map a portal / sideload error message onto the agreed error codes.
 fn map_portal_error(message: &str) -> (StatusCode, &'static str) {
     let m = message.to_lowercase();
-    if m.contains("portal_busy") {
+    if auth::is_portal_external_timeout(message) {
+        // Deadline expiry (SB-SRV-03): remote state unknown.
+        (StatusCode::GATEWAY_TIMEOUT, auth::PORTAL_EXTERNAL_TIMEOUT_CODE)
+    } else if m.contains("portal_busy") {
         (StatusCode::SERVICE_UNAVAILABLE, "portal_busy")
     } else if m.contains("rate") && (m.contains("limit") || m.contains("429"))
         || m.contains("too many requests")
@@ -134,6 +137,11 @@ fn map_portal_error(message: &str) -> (StatusCode, &'static str) {
 /// identically on retry and must surface immediately.
 pub(crate) fn is_transient_portal_error(message: &str) -> bool {
     let m = message.to_lowercase();
+    if auth::is_portal_external_timeout(message) {
+        // Never auto-retry a deadline expiry: Apple may already
+        // have accepted the request (SB-SRV-03).
+        return false;
+    }
     if m.contains("unauthorized")
         || m.contains("authentication")
         || m.contains("-29004")
@@ -257,8 +265,7 @@ pub(crate) async fn fetch_team(
     session: &mut DeveloperSession,
     row: &AccountRow,
 ) -> Result<DeveloperTeam, Response> {
-    let teams = session
-        .list_teams()
+    let teams = auth::with_portal_timeout("获取开发者团队", auth::PORTAL_EXTERNAL_TIMEOUT, session.list_teams())
         .await
         .map_err(|e| portal_error("list teams", e))?;
     pick_team_checked(teams, row.team_id.as_deref()).ok_or_else(|| {
@@ -270,12 +277,12 @@ pub(crate) async fn fetch_team(
     })
 }
 
-/// Portal-lock acquire shielded from caller cancellation: the
-/// waiter counter in auth.rs is decremented after the wait, so a
-/// handler future dropped mid-wait (client disconnect, sign-job
-/// timeout) would leak the count and eventually wedge the queue.
-/// The spawned task always runs the wait to completion; if the
-/// caller is gone the guard drops with the task result.
+/// Portal-lock acquire shielded from caller cancellation. The
+/// waiter counter itself is RAII-guarded in auth.rs (SB-SRV-01),
+/// so cancellation can no longer leak it; the spawn is retained
+/// so a caller dropped mid-wait still cannot leave a half-taken
+/// guard behind — the spawned task runs the wait to completion
+/// and the guard drops with its result if the caller is gone.
 async fn acquire_portal_lock()
 -> Result<tokio::sync::MutexGuard<'static, ()>, auth::PortalBusy> {
     match tokio::spawn(auth::acquire_portal_lock()).await {
@@ -967,7 +974,7 @@ async fn fetch_enabled_capabilities(
             "teamId": team.team_id,
             "urlEncodedQueryParams": query,
         });
-        match session.v1_get(&endpoint, Some(body)).await {
+        match auth::with_portal_timeout("读取 App ID capability", auth::PORTAL_EXTERNAL_TIMEOUT, session.v1_get(&endpoint, Some(body))).await {
             Ok(response) => {
                 if let Some(enabled) =
                     parse_enabled_capabilities(&response, &app_id.identifier, known)
@@ -1004,9 +1011,12 @@ async fn apply_entitlement_capabilities(
     }
     if caps_cache.is_none() {
         *caps_cache = Some(
-            session
-                .v1_list_capabilities(team)
-                .await
+            auth::with_portal_timeout(
+                "获取 capability 列表",
+                auth::PORTAL_EXTERNAL_TIMEOUT,
+                session.v1_list_capabilities(team),
+            )
+            .await
                 .map(|resp| {
                     resp.data
                         .into_iter()
@@ -1072,7 +1082,13 @@ async fn apply_entitlement_capabilities(
                         item.bundle_identifier, enable
                     );
                 } else {
-                    match session.v1_update_app_id(team, app_id, merged.clone()).await {
+                    match auth::with_portal_timeout(
+                        "启用 App ID capability",
+                        auth::PORTAL_EXTERNAL_TIMEOUT,
+                        session.v1_update_app_id(team, app_id, merged.clone()),
+                    )
+                    .await
+                    {
                         Ok(_) => info!(
                             "API refresh-profiles: {} enabled capabilities {:?} (merged set {:?})",
                             item.bundle_identifier, enable, merged
@@ -1744,6 +1760,13 @@ async fn refresh_profiles(
         Ok(guard) => guard,
         Err(_) => return auth::portal_busy_response(),
     };
+    // SB-SRV-03 total bound for the whole refresh segment: each
+    // Apple call below has its own deadline, and this caps their
+    // sum (up to 20 items) so the portal lock is never held by one
+    // refresh past 10 minutes. Checked before each item/retry;
+    // expiry goes through the normal rollback path.
+    let refresh_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
     // Re-check the cache under the portal lock: concurrent
     // duplicates all missed above and queued here; the leader has
     // since stored fresh profiles, so followers must not each
@@ -1817,7 +1840,13 @@ async fn refresh_profiles(
     let mut team_max_quantity: Option<u64> = None;
     let mut list_err = None;
     for attempt in 1..=3u32 {
-        match session.list_app_ids(&team, DeveloperDeviceType::Ios).await {
+        match auth::with_portal_timeout(
+            "列出 App ID",
+            auth::PORTAL_EXTERNAL_TIMEOUT,
+            session.list_app_ids(&team, DeveloperDeviceType::Ios),
+        )
+        .await
+        {
             Ok(resp) => {
                 ops::record_app_id_usage(
                     &state.db,
@@ -1834,7 +1863,10 @@ async fn refresh_profiles(
             Err(e) => {
                 let retryable = is_transient_portal_error(&e.to_string());
                 list_err = Some(e);
-                if attempt < 3 && retryable {
+                if attempt < 3
+                    && retryable
+                    && tokio::time::Instant::now() < refresh_deadline
+                {
                     // Backoff while holding the portal lock (2-4s):
                     // dropping it let a concurrent revoke/register
                     // invalidate this session/team mid-refresh, and
@@ -1874,6 +1906,13 @@ async fn refresh_profiles(
         for (index, item) in req.items.iter().enumerate() {
             if profiles[index].is_some() {
                 continue;
+            }
+            if tokio::time::Instant::now() >= refresh_deadline {
+                break 'items Err(api_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    auth::PORTAL_EXTERNAL_TIMEOUT_CODE,
+                    "刷新 profile 总时长超过 10 分钟，已放弃并释放门户锁；已创建的 App ID 将回滚，远端状态请核对后再重试",
+                ));
             }
         let mut app_id = match existing
             .iter()
@@ -1915,9 +1954,17 @@ async fn refresh_profiles(
                 } else {
                     item.name.as_str()
                 };
-                match session
-                    .add_app_id(&team, name, &item.bundle_identifier, DeveloperDeviceType::Ios)
-                    .await
+                match auth::with_portal_timeout(
+                    "创建 App ID",
+                    auth::PORTAL_EXTERNAL_TIMEOUT,
+                    session.add_app_id(
+                        &team,
+                        name,
+                        &item.bundle_identifier,
+                        DeveloperDeviceType::Ios,
+                    ),
+                )
+                .await
                 {
                     Ok(created) => {
                         auth::rate_limit_record(&quota_key);
@@ -1955,7 +2002,13 @@ async fn refresh_profiles(
                 .get("APG3427HIY")
                 .and_then(|v| v.as_boolean())
                 .unwrap_or(false);
-            if let Err(e) = app_id.ensure_group_feature(&mut session, &team).await {
+            if let Err(e) = auth::with_portal_timeout(
+                "启用 App Groups 功能",
+                auth::PORTAL_EXTERNAL_TIMEOUT,
+                app_id.ensure_group_feature(&mut session, &team),
+            )
+            .await
+            {
                 break 'items Err(
                     refresh_failure(&state, "enable app group feature", e).await,
                 );
@@ -1972,9 +2025,12 @@ async fn refresh_profiles(
                 // List once so groups created by this request are
                 // known for rollback accounting.
                 if known_groups.is_none() {
-                    match session
-                        .list_app_groups(&team, DeveloperDeviceType::Ios)
-                        .await
+                    match auth::with_portal_timeout(
+                        "列出 App Groups",
+                        auth::PORTAL_EXTERNAL_TIMEOUT,
+                        session.list_app_groups(&team, DeveloperDeviceType::Ios),
+                    )
+                    .await
                     {
                         Ok(groups) => {
                             known_groups = Some(
@@ -1988,9 +2044,17 @@ async fn refresh_profiles(
                         }
                     }
                 }
-                let group = match session
-                    .ensure_app_group(&team, group_name, group_id, DeveloperDeviceType::Ios)
-                    .await
+                let group = match auth::with_portal_timeout(
+                    "创建/确认 App Group",
+                    auth::PORTAL_EXTERNAL_TIMEOUT,
+                    session.ensure_app_group(
+                        &team,
+                        group_name,
+                        group_id,
+                        DeveloperDeviceType::Ios,
+                    ),
+                )
+                .await
                 {
                     Ok(g) => {
                         if let Some(known) = known_groups.as_mut() {
@@ -2011,9 +2075,17 @@ async fn refresh_profiles(
                         )
                     }
                 };
-                if let Err(e) = session
-                    .assign_app_group(&team, &group, &app_id, DeveloperDeviceType::Ios)
-                    .await
+                if let Err(e) = auth::with_portal_timeout(
+                    "分配 App Group",
+                    auth::PORTAL_EXTERNAL_TIMEOUT,
+                    session.assign_app_group(
+                        &team,
+                        &group,
+                        &app_id,
+                        DeveloperDeviceType::Ios,
+                    ),
+                )
+                .await
                 {
                     break 'items Err(
                         refresh_failure(
@@ -2053,9 +2125,16 @@ async fn refresh_profiles(
         let mut profile = None;
         let mut profile_err = None;
         for attempt in 1..=3u32 {
-            match session
-                .download_team_provisioning_profile(&team, &app_id, DeveloperDeviceType::Ios)
-                .await
+            match auth::with_portal_timeout(
+                "下载 provisioning profile",
+                auth::PORTAL_EXTERNAL_TIMEOUT,
+                session.download_team_provisioning_profile(
+                    &team,
+                    &app_id,
+                    DeveloperDeviceType::Ios,
+                ),
+            )
+            .await
             {
                 Ok(p) => {
                     profile = Some(p);
@@ -2065,7 +2144,10 @@ async fn refresh_profiles(
                 Err(e) => {
                     let retryable = is_transient_portal_error(&e.to_string());
                     profile_err = Some(e);
-                    if attempt < 3 && retryable {
+                    if attempt < 3
+                        && retryable
+                        && tokio::time::Instant::now() < refresh_deadline
+                    {
                         // Hold the lock across the short backoff
                         // (see list_app_ids retry above).
                         tokio::time::sleep(std::time::Duration::from_secs(
@@ -2143,9 +2225,12 @@ async fn refresh_profiles(
                 "APG3427HIY".to_string(),
                 plist::Value::Boolean(false),
             );
-            if let Err(e) = session
-                .update_app_id(&team, app_id, features, DeveloperDeviceType::Ios)
-                .await
+            if let Err(e) = auth::with_portal_timeout(
+                "回滚 App Groups 功能",
+                auth::PORTAL_EXTERNAL_TIMEOUT,
+                session.update_app_id(&team, app_id, features, DeveloperDeviceType::Ios),
+            )
+            .await
             {
                 warn!(
                     "API refresh-profiles: rollback app-group feature for {} failed: {}",
@@ -2167,9 +2252,12 @@ async fn refresh_profiles(
         // Roll back AppIDs created by this request so a half-failed
         // refresh does not leave orphan AppIDs behind.
         for (app_id_id, bundle) in created_app_ids {
-            match session
-                .delete_app_id(&team, &app_id_id, DeveloperDeviceType::Ios)
-                .await
+            match auth::with_portal_timeout(
+                "回滚删除 App ID",
+                auth::PORTAL_EXTERNAL_TIMEOUT,
+                session.delete_app_id(&team, &app_id_id, DeveloperDeviceType::Ios),
+            )
+            .await
             {
                 Ok(()) => info!("API refresh-profiles: rolled back AppID {bundle}"),
                 Err(e) => warn!(
@@ -3498,7 +3586,7 @@ async fn cert_full_without_own_cert(state: &AppState) -> Result<bool, Response> 
         Some(team_type) if team_type.to_lowercase().contains("free") => {}
         _ => return Ok(false),
     }
-    Ok(match session.list_ios_certs(&team).await {
+    Ok(match auth::with_portal_timeout("列出证书", auth::PORTAL_EXTERNAL_TIMEOUT, session.list_ios_certs(&team)).await {
         Ok(certs) => {
             certs.len() >= FREE_TEAM_CERT_LIMIT
                 && !certs
@@ -3741,7 +3829,15 @@ pub(crate) async fn sign_ipa_guarded(
                     break;
                 }
             }
-            InflightState::Failed(_) => {
+            InflightState::Failed(msg) => {
+                if auth::is_portal_external_timeout(&msg) {
+                    // Leader timed out mid-sign (SB-SRV-03): Apple
+                    // may already have revoked/created a
+                    // certificate. A follower must not blindly
+                    // re-sign the same package; surface the timeout
+                    // for a human/state check instead.
+                    return Err(msg);
+                }
                 if cancelled() {
                     return Err("sign_cancelled".to_string());
                 }
@@ -3788,8 +3884,7 @@ pub(crate) async fn sign_ipa_guarded(
     .await
     .map_err(|e| format!("developer session: {e}"))?;
 
-    let teams = dev_session
-        .list_teams()
+    let teams = auth::with_portal_timeout("获取开发者团队", auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_teams())
         .await
         .map_err(|e| format!("list teams: {e}"))?;
     if row.team_id.is_some()
@@ -3825,16 +3920,24 @@ pub(crate) async fn sign_ipa_guarded(
 
     // NOTE: no device registration here (the request carries no UDID);
     // the profile covers devices already registered on the team.
-    let (signed_app_path, _special) = sideloader
-        .sign_app(
+    // SB-SRV-03: sign_app chains Apple calls (possibly certificate
+    // revocation/creation) with local signing; bound the composite
+    // segment explicitly instead of relying only on the caller's
+    // 20-minute job timeout. On expiry the marker error stops
+    // follower promotion/auto-retry (remote state unknown).
+    let (signed_app_path, _special) = auth::with_portal_timeout(
+        "签名（Apple 门户操作）",
+        auth::PORTAL_EXTERNAL_TIMEOUT_LONG,
+        sideloader.sign_app(
             ipa_path.clone(),
             team,
             None::<fn(f32) -> std::future::Ready<()>>,
             None,
             None,
-        )
-        .await
-        .map_err(|e| format!("sign_app: {e}"))?;
+        ),
+    )
+    .await
+    .map_err(|e| format!("sign_app: {e}"))?;
 
     if cancelled() {
         return Err("sign_cancelled".to_string());
