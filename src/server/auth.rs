@@ -889,7 +889,7 @@ pub const DEVICE_TOKEN_TTL_SECS: i64 = 365 * 24 * 3600;
 
 /// Issue (or rotate) the device token for a UDID. Plaintext is returned
 /// exactly once; only its hash is stored.
-pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
+pub async fn device_token_issued(state: &AppState, udid: &str) -> Result<bool, String> {
     sqlx::query_scalar::<_, i64>(
         "SELECT 1 FROM device_tokens WHERE udid = ? AND revoked_at IS NULL \
          AND (expires_at IS NULL OR expires_at > ?)",
@@ -898,9 +898,8 @@ pub async fn device_token_issued(state: &AppState, udid: &str) -> bool {
     .bind(now())
     .fetch_optional(&state.db)
     .await
-    .ok()
-    .flatten()
-    .is_some()
+    .map(|row| row.is_some())
+    .map_err(|e| e.to_string())
 }
 
 pub async fn issue_device_token(state: &AppState, udid: &str) -> Result<String, String> {
