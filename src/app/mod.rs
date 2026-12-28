@@ -736,20 +736,22 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let teams = dev_session
-        .list_teams()
+    let teams = crate::server::auth::with_portal_timeout("获取开发者团队", crate::server::auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_teams())
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        .map_err(ServerFnError::new)?;
     let team = crate::server::sideload::pick_team(teams, row.team_id.as_deref())
         .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
-    let resp = dev_session
-        .list_app_ids(
+    let resp = crate::server::auth::with_portal_timeout(
+        "列出 App ID",
+        crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+        dev_session.list_app_ids(
             &team,
             isideload::dev::device_type::DeveloperDeviceType::Ios,
-        )
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        ),
+    )
+    .await
+    .map_err(ServerFnError::new)?;
 
     let max_quantity = resp.max_quantity;
     let available_quantity = resp.available_quantity;
@@ -1474,15 +1476,30 @@ pub async fn reimport_pairing(
             .bind(&device_id)
             .execute(&mut *tx)
             .await?;
+        // Manual admin re-import verifies ownership live above, so
+        // the stored pairing is trusted/verified (SB-X-01: this
+        // path is retained alongside Helper recovery).
         sqlx::query(
-            "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
-             VALUES (?, 'rppairing', ?, ?) \
+            "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at, verified) \
+             VALUES (?, 'rppairing', ?, ?, 1) \
              ON CONFLICT(udid, pairing_type) DO UPDATE SET \
-             pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+             pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at, \
+             verified = 1",
         )
         .bind(&device.udid)
         .bind(&enc_pairing)
         .bind(crate::server::auth::now())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO pairing_audit_events \
+             (id, created_at, event, udid, pairing_type, actor_kind, actor_id, session_id, detail) \
+             VALUES (?, ?, 'pairing_admin_reimport', ?, 'rppairing', 'portal_admin', NULL, NULL, \
+                     'manual re-import with live ownership verification')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(crate::server::auth::now())
+        .bind(&device.udid)
         .execute(&mut *tx)
         .await?;
         // mDNS address kept: replacing the pairing does not
@@ -1559,35 +1576,64 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
             .await
             .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let teams = dev_session
-        .list_teams()
+    let teams = crate::server::auth::with_portal_timeout("获取开发者团队", crate::server::auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_teams())
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        .map_err(ServerFnError::new)?;
 
     let team = crate::server::sideload::pick_team(teams, row.team_id.as_deref())
         .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
 
-    let certs = dev_session
-        .list_ios_certs(&team)
+    let certs = crate::server::auth::with_portal_timeout("列出证书", crate::server::auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_ios_certs(&team))
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
+        .map_err(ServerFnError::new)?;
 
     let total = certs.len();
     let mut revoked = 0usize;
     let mut failures: Vec<String> = Vec::new();
 
-    for cert in certs {
+    // SB-SRV-03: each revocation is deadline-bounded, and the
+    // whole loop has a total cap. A deadline expiry stops the
+    // loop: that certificate may already be revoked remotely, so
+    // it is reported as unknown-state (never auto-retried) and
+    // the remaining certificates are left for a fresh, informed
+    // run after re-listing.
+    let revoke_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
+    let mut certs = certs.into_iter().peekable();
+    while let Some(cert) = certs.next() {
+        if tokio::time::Instant::now() >= revoke_deadline {
+            failures.push(format!(
+                "吊销总时长超过 10 分钟，已停止；还有 {} 张未处理，请刷新证书列表核对后再操作",
+                certs.count() + 1
+            ));
+            break;
+        }
         match cert.serial_number {
             Some(serial) => {
-                if let Err(e) = dev_session
-                    .revoke_development_cert(&team, &serial, None)
-                    .await
+                match crate::server::auth::with_portal_timeout(
+                    "吊销证书",
+                    crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                    dev_session.revoke_development_cert(&team, &serial, None),
+                )
+                .await
                 {
-                    let masked = crate::server::auth::mask_tail(&serial);
-                    tracing::warn!("吊销证书 {masked} 失败：{e}");
-                    failures.push(format!("证书 {masked}: {e}"));
-                } else {
-                    revoked += 1;
+                    Ok(()) => revoked += 1,
+                    Err(e) => {
+                        let masked = crate::server::auth::mask_tail(&serial);
+                        tracing::warn!("吊销证书 {masked} 失败：{e}");
+                        let timed_out =
+                            crate::server::auth::is_portal_external_timeout(&e);
+                        failures.push(format!("证书 {masked}: {e}"));
+                        if timed_out {
+                            let remaining = certs.count();
+                            if remaining > 0 {
+                                failures.push(format!(
+                                    "已停止继续吊销：还有 {remaining} 张未处理，请刷新证书列表核对远端状态后再操作"
+                                ));
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             None => failures.push("一张证书没有序列号，无法吊销".to_string()),
