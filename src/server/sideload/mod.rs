@@ -516,6 +516,12 @@ fn lockdown_bad_keys(dict: &plist::Dictionary) -> Vec<&'static str> {
     if dict.get("UDID").is_some() && !non_empty_string(dict, "UDID") {
         bad.push("UDID");
     }
+    // The lowercase spelling is checked too (SB-HIST-01): a pair
+    // record whose `udid` names another device must not slip past
+    // just because consumers differ on which key they read.
+    if dict.get("udid").is_some() && !non_empty_string(dict, "udid") {
+        bad.push("udid");
+    }
     bad
 }
 
@@ -557,19 +563,25 @@ fn check_embedded_udid_in_dict(
     dict: &plist::Dictionary,
     expected_udid: &str,
 ) -> anyhow::Result<()> {
-    let Some(value) = dict.get("UDID") else {
-        return Ok(());
-    };
-    let Some(embedded) = value.as_string().filter(|s| !s.trim().is_empty()) else {
-        return Err(anyhow::anyhow!(
-            "Invalid pairing file: UDID key is present but not a non-empty string"
-        ));
-    };
-    if !udids_match(embedded, expected_udid) {
-        return Err(anyhow::anyhow!(
-            "Pairing file UDID does not match the declared device UDID; \
-             refusing to store another device's pairing file"
-        ));
+    // Both spellings are cross-checked when present (SB-HIST-01):
+    // Helper already rejects a mismatched lowercase `udid`, and a
+    // consumer reading that key must not receive a file this
+    // server waved through on the uppercase key alone.
+    for key in ["UDID", "udid"] {
+        let Some(value) = dict.get(key) else {
+            continue;
+        };
+        let Some(embedded) = value.as_string().filter(|s| !s.trim().is_empty()) else {
+            return Err(anyhow::anyhow!(
+                "Invalid pairing file: {key} key is present but not a non-empty string"
+            ));
+        };
+        if !udids_match(embedded, expected_udid) {
+            return Err(anyhow::anyhow!(
+                "Pairing file UDID does not match the declared device UDID; \
+                 refusing to store another device's pairing file"
+            ));
+        }
     }
     Ok(())
 }
@@ -1009,7 +1021,34 @@ pub async fn delete_cached_xcode_token(
     Ok(())
 }
 
+/// Developer-session construction under a hard total deadline
+/// (SB-SRV-03). Every caller holds the portal lock, and the inner
+/// path chains Anisette client-info, GrandSlam init, a cached-token
+/// probe and possibly an xcode-token re-mint — all through
+/// isideload clients with no internal timeout. Without this bound
+/// one silent Apple/Anisette peer held the serial portal queue
+/// indefinitely. On expiry the error carries the
+/// `portal_external_timeout` marker: the re-mint may already have
+/// been accepted remotely, so callers must not blindly retry.
 pub async fn get_dev_session(
+    pool: &SqlitePool,
+    apple_id: &str,
+    encrypted_spd: &[u8],
+    crypto: &Crypto,
+    anisette_url: &str,
+) -> anyhow::Result<DeveloperSession> {
+    crate::server::auth::with_portal_timeout(
+        "构建开发者会话（Anisette/GrandSlam）",
+        // Several chained round-trips, but far below the sign
+        // stage bound: session construction is seconds normally.
+        std::time::Duration::from_secs(180),
+        get_dev_session_inner(pool, apple_id, encrypted_spd, crypto, anisette_url),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+async fn get_dev_session_inner(
     pool: &SqlitePool,
     apple_id: &str,
     encrypted_spd: &[u8],
@@ -1413,6 +1452,12 @@ pub async fn install_ipa(
 
     // Portal segment only: session, team, device registration,
     // signing. The lock is dropped before zipping/upload/install.
+    // SB-SRV-03: the whole segment (incl. every Apple call inside
+    // sign_app, which has no dependency-level timeout) is bounded
+    // by this 20-minute stage deadline; on expiry the future is
+    // dropped and the guard released. A timed-out sign may already
+    // have revoked/created a certificate remotely — the scheduler
+    // must surface the failure, not immediately re-sign blindly.
     let signed_path = {
         let _portal_guard = acquire_portal_lock().await?;
         stage(20 * 60, "sign app", async {
@@ -1605,6 +1650,7 @@ pub async fn refresh_provisioning_profile(
     preferred_team_id: Option<&str>,
 ) -> anyhow::Result<()> {
     // Portal segment under the lock; device segment after dropping it.
+    // SB-SRV-03: explicit 5-minute total for the Apple segment.
     let profile = {
         let _portal_guard = acquire_portal_lock().await?;
         stage(5 * 60, "download provisioning profile", async {
