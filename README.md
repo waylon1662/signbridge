@@ -56,6 +56,15 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
 - 部署：默认只绑 `127.0.0.1:3000`（不要直接绑公网，公网入口只走反代）；
   `compose.yaml` 拉 GHCR 镜像，在 `.env` 里把 `JAS_IMAGE_TAG` 设为要部署的
   commit sha 标签，并强制设备令牌。`idevice` 精确锁定 `=0.1.68`。
+- 单实例（强制）：同一数据目录只允许一个 SignBridge 进程。启动最早期
+  （管理员密码生成、备份导入、数据库迁移/恢复之前）先对数据目录的
+  `signbridge.lock` 取操作系统文件锁并持有到进程退出；第二个进程指向
+  同一数据目录会直接拒绝启动且不做任何启动副作用。锁由操作系统在进程
+  退出/崩溃时自动释放，残留的锁文件本身无害，不要在运行中删除它。
+  升级用 recreate（先停旧容器再起新容器），不要新旧并行、不要
+  `docker compose --scale`、不要手工再跑一份二进制共用 `./data`。
+  数据目录须放本地磁盘（NFS 等网络文件系统的文件锁不可靠）；
+  `storage.ipa_dir` 应与数据库同属一个数据目录。
 - 反代与通道：通道按对端 IP 分类，不信 Host 头。非本机反代用
   `SIGNBRIDGE_TRUSTED_PROXIES` 声明（逗号分隔 CIDR），管理网段用
   `SIGNBRIDGE_MANAGEMENT_CIDRS` 覆盖（默认 loopback + tailnet）；
