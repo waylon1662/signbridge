@@ -3061,6 +3061,7 @@ async fn sign(
                 let mut file = match tokio::fs::File::create(&path).await {
                     Ok(f) => f,
                     Err(e) => {
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
                         return api_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "internal",
