@@ -500,7 +500,11 @@ const LOGIN_IDENTITIES: &[(&str, &str, &str, &str)] = &[
     ("iMac20,1", "25.7.0;24G84", "3826.600.41", "24.6.0"),
 ];
 
-pub const LOGIN_MAX_ATTEMPTS: u32 = 10;
+/// Identity offers per login. Apple refuses most new anisette
+/// identities (-29004) permanently, each fresh one a new chance;
+/// BariStore/iLoaderX offer up to 20. Attempts are spaced by the
+/// slow backoff in apple_login, never fired back-to-back.
+pub const LOGIN_MAX_ATTEMPTS: u32 = 20;
 const CLIENT_IDENTITY_KEY: &str = "client_identity_v1";
 
 fn identity_from_tuple(t: &(&str, &str, &str, &str)) -> LoginIdentity {

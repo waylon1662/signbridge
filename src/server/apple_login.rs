@@ -101,6 +101,67 @@ const TWO_FACTOR_WAIT_SECS: u64 = 180;
 const MAX_TWO_FACTOR_ACTIONS: usize = 10;
 
 pub const LOGIN_RETRY_MESSAGE: &str = "服务器正在自动重试，请稍等，不要反复点登录";
+
+/// How a failed login attempt is handled. Pure classification so
+/// the whole login chain can be simulated in tests without Apple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginFailure {
+    /// -29004: Apple refuses this anisette identity for good;
+    /// discard it and offer a fresh one after a slow backoff.
+    IdentityRefused,
+    /// -45061: identity not provisioned for this server; reset
+    /// once and retry.
+    IdentityNotProvisioned,
+    /// -20970/-20101/-22406: credentials. Stop at once — more
+    /// attempts with the same password risk a lock. (-20970 also
+    /// fires when the SRP exchange names no app; isideload now
+    /// sends the app-name headers, so a remaining -20970 means
+    /// Apple does not know the account.)
+    Credentials,
+    /// 429 / locked account: stop at once.
+    RateLimited,
+    /// Anything else: fail immediately.
+    Other,
+}
+
+pub fn classify_login_failure(msg: &str) -> LoginFailure {
+    if msg.contains("-29004") {
+        LoginFailure::IdentityRefused
+    } else if msg.contains("-45061") {
+        LoginFailure::IdentityNotProvisioned
+    } else if msg.contains("-20970") || msg.contains("-20101") || msg.contains("-22406") {
+        LoginFailure::Credentials
+    } else if msg.contains("429") || msg.contains("-20209") {
+        LoginFailure::RateLimited
+    } else {
+        LoginFailure::Other
+    }
+}
+
+/// Slow retry spacing between identity offers: 4s growing to a
+/// 20s cap. Fast retries trip Apple's sign-in limiting; each
+/// offer itself takes a few seconds, so a full 20-identity run
+/// stays bounded (~5 minutes worst case) and cancellable between
+/// attempts.
+pub fn login_retry_backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((4 + attempt as u64).min(20))
+}
+
+pub fn login_should_retry(
+    failure: LoginFailure,
+    attempt: u32,
+    max_attempts: u32,
+    reset_45061_done: bool,
+) -> bool {
+    attempt < max_attempts
+        && match failure {
+            LoginFailure::IdentityRefused => true,
+            LoginFailure::IdentityNotProvisioned => !reset_45061_done,
+            LoginFailure::Credentials
+            | LoginFailure::RateLimited
+            | LoginFailure::Other => false,
+        }
+}
 use crate::server::state::AppState;
 
 /// Begin an Apple ID login. Returns (session_key, first step).
@@ -487,10 +548,15 @@ pub async fn begin_login(
                         }
                         Err(e) => {
                             let msg = format!("{e}");
-                            let is_29004 = msg.contains("-29004");
-                            let is_45061 = msg.contains("-45061");
-                            let retry = attempt < sideload::LOGIN_MAX_ATTEMPTS
-                                && (is_29004 || (is_45061 && !reset_45061_done));
+                            let failure = classify_login_failure(&msg);
+                            let is_45061 =
+                                failure == LoginFailure::IdentityNotProvisioned;
+                            let retry = login_should_retry(
+                                failure,
+                                attempt,
+                                sideload::LOGIN_MAX_ATTEMPTS,
+                                reset_45061_done,
+                            );
                             if !retry {
                                 let identities = pending_clone
                                     .progress
@@ -534,10 +600,22 @@ pub async fn begin_login(
                             // 有限间隔退避，避免连打 Apple 限流；
                             // 退避期间释放 portal 锁。
                             drop(guard_slot.lock().unwrap().take());
-                            let backoff = std::time::Duration::from_secs(
-                                (2 * attempt as u64).min(15),
-                            );
-                            tokio::time::sleep(backoff).await;
+                            // Slow spacing, cancellable in 500ms
+                            // slices so cancel lands promptly.
+                            let backoff = login_retry_backoff(attempt);
+                            let deadline = std::time::Instant::now() + backoff;
+                            while std::time::Instant::now() < deadline {
+                                if pending_clone
+                                    .cancelled
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    return Err("已取消登录".to_string());
+                                }
+                                tokio::time::sleep(
+                                    std::time::Duration::from_millis(500),
+                                )
+                                .await;
+                            }
                             if pending_clone
                                 .cancelled
                                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -1036,4 +1114,119 @@ pub async fn latest_login(state: &AppState) -> Option<LatestLogin> {
         done: t.done,
         error: t.error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Simulated login chain: a scripted sequence of Apple answers
+    /// driven through the same classify/retry/backoff policy the
+    /// real loop uses. No network, no Apple.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        LoggedIn { attempts: u32 },
+        Failed { attempts: u32, failure: LoginFailure },
+        Cancelled { attempts: u32 },
+    }
+
+    fn simulate(answers: &[&str], cancel_after: Option<u32>) -> (Outcome, Vec<u64>) {
+        let mut backoffs = Vec::new();
+        let mut reset_done = false;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            if cancel_after == Some(attempt) {
+                return (Outcome::Cancelled { attempts: attempt }, backoffs);
+            }
+            let answer = answers.get((attempt - 1) as usize).copied().unwrap_or("ok");
+            if answer == "ok" {
+                return (Outcome::LoggedIn { attempts: attempt }, backoffs);
+            }
+            // 2FA is not a failure: the callback answers the code
+            // and the same attempt continues to success.
+            if answer == "2fa" {
+                return (Outcome::LoggedIn { attempts: attempt }, backoffs);
+            }
+            let failure = classify_login_failure(answer);
+            if !login_should_retry(failure, attempt, 20, reset_done) {
+                return (Outcome::Failed { attempts: attempt, failure }, backoffs);
+            }
+            if failure == LoginFailure::IdentityNotProvisioned {
+                reset_done = true;
+            }
+            backoffs.push(login_retry_backoff(attempt).as_secs());
+        }
+    }
+
+    #[test]
+    fn success_first_try() {
+        let (o, b) = simulate(&["ok"], None);
+        assert_eq!(o, Outcome::LoggedIn { attempts: 1 });
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn mismatch_identities_then_success_slowly() {
+        let (o, b) = simulate(
+            &["-29004 Possible environment mismatch", "-29004", "-29004", "ok"],
+            None,
+        );
+        assert_eq!(o, Outcome::LoggedIn { attempts: 4 });
+        assert_eq!(b, vec![5, 6, 7]); // slow, growing spacing
+    }
+
+    #[test]
+    fn mismatch_exhausts_twenty_identities() {
+        let answers = vec!["-29004"; 30];
+        let (o, b) = simulate(&answers, None);
+        assert_eq!(
+            o,
+            Outcome::Failed { attempts: 20, failure: LoginFailure::IdentityRefused }
+        );
+        assert_eq!(b.len(), 19);
+        assert!(b.iter().all(|s| (5..=20).contains(s)));
+    }
+
+    #[test]
+    fn unknown_account_20970_stops_at_once() {
+        let (o, b) = simulate(&["-20970 Your account information was entered incorrectly"], None);
+        assert_eq!(
+            o,
+            Outcome::Failed { attempts: 1, failure: LoginFailure::Credentials }
+        );
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn wrong_password_and_lock_stop_at_once() {
+        for msg in ["-20101", "-22406", "-20209 locked", "HTTP 429"] {
+            let (o, _) = simulate(&[msg, "ok"], None);
+            assert!(matches!(o, Outcome::Failed { attempts: 1, .. }), "{msg}");
+        }
+    }
+
+    #[test]
+    fn not_provisioned_resets_once_only() {
+        let (o, _) = simulate(&["-45061", "ok"], None);
+        assert_eq!(o, Outcome::LoggedIn { attempts: 2 });
+        let (o, _) = simulate(&["-45061", "-45061", "ok"], None);
+        assert_eq!(
+            o,
+            Outcome::Failed { attempts: 2, failure: LoginFailure::IdentityNotProvisioned }
+        );
+    }
+
+    #[test]
+    fn two_factor_continues_same_attempt() {
+        let (o, b) = simulate(&["-29004", "2fa"], None);
+        assert_eq!(o, Outcome::LoggedIn { attempts: 2 });
+        assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn cancel_between_attempts() {
+        let (o, _) = simulate(&["-29004", "-29004", "ok"], Some(3));
+        assert_eq!(o, Outcome::Cancelled { attempts: 3 });
+    }
 }
