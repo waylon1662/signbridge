@@ -431,30 +431,56 @@ pub async fn begin_login(
                         prog.identities
                             .push(sideload::mask_login_identity(attempt, &identity));
                     }
-                    let provider = sideload::build_anisette_provider_with_identity(
-                        &state_clone.db,
-                        &apple_id_clone,
-                        &anisette_url,
-                        Some(&identity),
-                        &state_clone.crypto,
+                    // SB-SRV-03: every network segment under the
+                    // portal lock has a total deadline (isideload
+                    // clients have none). A deadline expiry returns
+                    // immediately — never fed into the identity-retry
+                    // loop, because the remote side may already have
+                    // accepted the request.
+                    let provider = match crate::server::auth::with_portal_timeout(
+                        "Anisette 初始化",
+                        crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                        sideload::build_anisette_provider_with_identity(
+                            &state_clone.db,
+                            &apple_id_clone,
+                            &anisette_url,
+                            Some(&identity),
+                            &state_clone.crypto,
+                        ),
                     )
                     .await
-                    .map_err(|e| format!("Anisette 初始化失败：{e}"))?;
+                    {
+                        Ok(provider) => provider,
+                        Err(e) => {
+                            drop(guard_slot.lock().unwrap().take());
+                            return Err(format!("Anisette 初始化失败：{e}"));
+                        }
+                    };
 
                     let anisette_generator =
                         isideload::anisette::AnisetteDataGenerator::new(Arc::new(
                             tokio::sync::RwLock::new(provider),
                         ));
 
-                    let mut account = AppleAccount::new(
-                        &apple_id_clone,
-                        anisette_generator,
-                        false,
-                        None,
-                        None,
+                    let mut account = match crate::server::auth::with_portal_timeout(
+                        "Apple 账号初始化（Anisette/GrandSlam）",
+                        crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                        AppleAccount::new(
+                            &apple_id_clone,
+                            anisette_generator,
+                            false,
+                            None,
+                            None,
+                        ),
                     )
                     .await
-                    .map_err(|e| format!("账号初始化失败：{e}"))?;
+                    {
+                        Ok(account) => account,
+                        Err(e) => {
+                            drop(guard_slot.lock().unwrap().take());
+                            return Err(format!("账号初始化失败：{e}"));
+                        }
+                    };
 
                     // The callback is re-entered for every 2FA round trip (wrong code, a
                     // resend, switching methods), so the receiver lives behind a mutex to
@@ -462,11 +488,31 @@ pub async fn begin_login(
                     let action_rx_cb = action_rx.clone();
                     let pending_cb = pending_clone.clone();
                     let guard_cb = guard_slot.clone();
-                    let login_result = account
+                    // Pause-aware network deadline for this login
+                    // attempt (SB-SRV-03): `account.login` chains
+                    // several Apple/Anisette round-trips and the 2FA
+                    // callback in between. The deadline bounds only
+                    // time actually spent talking to Apple while
+                    // holding the portal lock: the callback clears
+                    // it while waiting for the user (lock released,
+                    // separately bounded by TWO_FACTOR_WAIT_SECS)
+                    // and re-arms a fresh segment after re-acquiring
+                    // the lock, so a slow typist is never killed by
+                    // the network deadline and a silent peer never
+                    // holds the lock past one segment.
+                    let network_deadline: std::sync::Arc<
+                        std::sync::Mutex<Option<std::time::Instant>>,
+                    > = std::sync::Arc::new(std::sync::Mutex::new(Some(
+                        std::time::Instant::now()
+                            + crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                    )));
+                    let deadline_cb = network_deadline.clone();
+                    let login_fut = account
                         .login(&password_clone, move |params: TwoFactorCallbackParams| {
                             let action_rx = action_rx_cb.clone();
                             let pending_clone = pending_cb.clone();
                             let guard_slot = guard_cb.clone();
+                            let network_deadline = deadline_cb.clone();
                             async move {
                                 // Publish what Apple wants so the UI can render the right options.
                                 *pending_clone.prompt.lock().unwrap() =
@@ -474,6 +520,8 @@ pub async fn begin_login(
 
                                 // Release the portal lock while waiting
                                 // for the user; other portal work runs.
+                                // Pause the network deadline with it.
+                                *network_deadline.lock().unwrap() = None;
                                 drop(guard_slot.lock().unwrap().take());
                                 // Block until the UI answers (bounded).
                                 // This runs on the dedicated login
@@ -510,6 +558,13 @@ pub async fn begin_login(
                                     {
                                         Ok(guard) => {
                                             *guard_slot.lock().unwrap() = Some(guard);
+                                            // Fresh network segment for
+                                            // the post-2FA round-trips.
+                                            *network_deadline.lock().unwrap() =
+                                                Some(
+                                                    std::time::Instant::now()
+                                                        + crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                                                );
                                         }
                                         Err(_) => {
                                             return Ok(
@@ -538,8 +593,49 @@ pub async fn begin_login(
                                     }
                                 })
                             }
-                        })
-                        .await;
+                        });
+                    tokio::pin!(login_fut);
+                    let login_result = loop {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            &mut login_fut,
+                        )
+                        .await
+                        {
+                            Ok(result) => break result,
+                            Err(_) => {
+                                if pending_clone
+                                    .cancelled
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    drop(guard_slot.lock().unwrap().take());
+                                    return Err("已取消登录".to_string());
+                                }
+                                let expired = network_deadline
+                                    .lock()
+                                    .unwrap()
+                                    .map(|deadline| {
+                                        std::time::Instant::now() >= deadline
+                                    })
+                                    .unwrap_or(false);
+                                if expired {
+                                    // Drop the login future (end of
+                                    // this scope) and the portal
+                                    // guard now; do not retry with a
+                                    // fresh identity — Apple may
+                                    // already have accepted this
+                                    // attempt.
+                                    drop(guard_slot.lock().unwrap().take());
+                                    return Err(format!(
+                                        "{}: Apple 登录网络段超过 {} 秒未返回，已放弃并释放门户锁；远端可能已经受理，请稍后手动重试，不要反复点登录",
+                                        crate::server::auth::PORTAL_EXTERNAL_TIMEOUT_CODE,
+                                        crate::server::auth::PORTAL_EXTERNAL_TIMEOUT
+                                            .as_secs()
+                                    ));
+                                }
+                            }
+                        }
+                    };
 
                     match login_result {
                         Ok(()) => {
@@ -688,9 +784,17 @@ pub async fn begin_login(
                     return Err("已取消登录".to_string());
                 }
                 let xcode_token =
-                    sideload::cache_xcode_token_from_account(&state_clone.db, &mut account, &state_clone.crypto)
-                        .await
-                        .map_err(|e| format!("缓存 xcode 令牌失败：{e}"))?;
+                    crate::server::auth::with_portal_timeout(
+                        "铸造 xcode 令牌",
+                        crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                        sideload::cache_xcode_token_from_account(
+                            &state_clone.db,
+                            &mut account,
+                            &state_clone.crypto,
+                        ),
+                    )
+                    .await
+                    .map_err(|e| format!("缓存 xcode 令牌失败：{e}"))?;
                 if pending_clone
                     .cancelled
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -718,10 +822,13 @@ pub async fn begin_login(
                     account.anisette_generator.clone(),
                 );
 
-                let teams = dev_session
-                    .list_teams()
-                    .await
-                    .map_err(|e| format!("获取团队失败：{e}"))?;
+                let teams = crate::server::auth::with_portal_timeout(
+                    "获取开发者团队",
+                    crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
+                    dev_session.list_teams(),
+                )
+                .await
+                .map_err(|e| format!("获取团队失败：{e}"))?;
                 // Re-login keeps the previously stored team when it
                 // still exists (unified selection, see sideload::pick_team).
                 let preferred_team: Option<String> = sqlx::query_scalar(
