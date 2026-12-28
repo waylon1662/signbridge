@@ -36,7 +36,9 @@
 //! with the new password). Scope is this API plus the
 //! wizard steps the helper drives (state / register-team /
 //! device-token / cert-status / sign-sb, still with X-Onboard-Token;
-//! pairing upload keeps its session-token/code credential). It cannot
+//! pairing upload keeps its session-token/code credential and now
+//! also recognises this token as the administrator credential for
+//! known-device recovery / pending-registration confirmation). It cannot
 //! change the admin password, delete devices/accounts, or reach the
 //! portal pages and Leptos server functions — the admin gate only
 //! lets the header through on the paths listed in `admin::is_exempt`,
