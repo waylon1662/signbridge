@@ -1,5 +1,12 @@
 services:
   jas:
+    # SINGLE INSTANCE ONLY: never run two containers/processes
+    # against the same ./data directory (no --scale, no parallel
+    # old+new containers during upgrade). The server takes an OS
+    # file lock (data/signbridge.lock) before any startup recovery
+    # and a second instance refuses to start; the lock is released
+    # by the OS when the holder exits or crashes. Keep ./data on a
+    # local disk (advisory file locks are unreliable on NFS).
     # Upgrade: only change JAS_IMAGE_TAG in .env and pull/recreate.
     # Keep ./data (mounted at /var/lib/jas) and .env — never delete
     # the data volume on upgrade; export a backup first.
