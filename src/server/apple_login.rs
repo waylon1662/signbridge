@@ -151,6 +151,17 @@ pub async fn begin_login(
         }
     }
     let mut slot = SlotGuard(true);
+    // Serialize check-success -> bump generation -> drain/insert:
+    // two racing begins must supersede in generation order, or the
+    // lower-generation login can drain/cancel the newer one and
+    // then fail its own generation checks (deleting the newer
+    // login's cached token on the way out).
+    fn begin_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+    let begin_guard = begin_lock().lock().await;
     // An uncollected successful login must not be superseded into
     // oblivion: its account row is only written on collection.
     {
@@ -213,6 +224,7 @@ pub async fn begin_login(
         logins.insert(session_key.clone(), pending.clone());
         old_logins
     };
+    drop(begin_guard);
     // Serialize against the superseded thread for the same Apple ID:
     // give it a bounded window to unwind (its generation is already
     // stale, so any late write is refused even if it outlives this).
@@ -566,6 +578,17 @@ pub async fn begin_login(
                 plist::to_writer_xml(&mut spd_bytes, &spd)
                     .map_err(|e| format!("序列化会话失败：{e}"))?;
 
+                if pending_clone
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || !generation_current(pending_clone.generation)
+                {
+                    // Already superseded before minting: touch
+                    // neither the token cache nor its deletion —
+                    // whatever is cached now belongs to the newer
+                    // login.
+                    return Err("已取消登录".to_string());
+                }
                 let xcode_token =
                     sideload::cache_xcode_token_from_account(&state_clone.db, &mut account, &state_clone.crypto)
                         .await
@@ -773,7 +796,20 @@ async fn finalize_login(
         data.team_name.as_deref(),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // The account just logged in is the one the user means to use:
+    // make it primary (insert_account only flags the first-ever
+    // account, so a second Apple ID would otherwise stay invisible
+    // behind the old primary in status/signing).
+    sqlx::query(
+        "UPDATE apple_accounts SET is_primary = \
+         CASE WHEN apple_id = ? THEN 1 ELSE 0 END",
+    )
+    .bind(data.apple_id.trim().to_lowercase())
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Check on a login that reported [`LoginStep::Pending`].

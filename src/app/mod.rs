@@ -827,7 +827,7 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
         .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
     let installed =
-        sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), &pairing_bytes)
+        sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), &pairing_bytes, &device.udid)
             .await
             .map_err(|e| ServerFnError::new(format!("设备不可达：{e}")))?;
 
@@ -1324,6 +1324,7 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
             device.mdns_ip.as_deref(),
             &pairing_bytes,
             &app.bundle_id,
+            &device.udid,
         )
         .await
         .map_err(|e| ServerFnError::new(format!("卸载失败：{e}")))?;
@@ -1388,6 +1389,16 @@ pub async fn reimport_pairing(
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    // Replacing a device credential is strict-admin only, same as
+    // exporting one: the management channel alone is not enough.
+    let headers = leptos_axum::extract::<axum::http::HeaderMap>()
+        .await
+        .map_err(|_| ServerFnError::new("无法读取请求头"))?;
+    if !crate::server::admin::admin_logged_in(&headers).await {
+        return Err(ServerFnError::new(
+            "重新导入配对文件需要先用管理员密码登录",
+        ));
+    }
 
     let device = db::get_device(&state.db, &device_id)
         .await
@@ -1432,14 +1443,28 @@ pub async fn reimport_pairing(
         &crate::server::crypto::ctx_device_pairing(&device.udid),
         &bytes,
     );
-    db::update_device_pairing(&state.db, &device_id, &encrypted)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
     let enc_pairing = state.crypto.encrypt_with_context(
         &crate::server::crypto::ctx_pairing(&device.udid, "rppairing"),
         &bytes,
     );
-    let _ = sqlx::query(
+    // Both stores in one transaction: devices.pairing_blob and
+    // device_pairings.rppairing must never diverge (a swallowed
+    // second-write error previously left the stale pairing in
+    // device_pairings). The mDNS address is kept: replacing the
+    // pairing does not invalidate the device's address, and
+    // clearing it broke scheduled refresh until rediscovery.
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    sqlx::query("UPDATE devices SET pairing_blob = ? WHERE id = ?")
+        .bind(&encrypted)
+        .bind(&device_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    sqlx::query(
         "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
          VALUES (?, 'rppairing', ?, ?) \
          ON CONFLICT(udid, pairing_type) DO UPDATE SET \
@@ -1448,9 +1473,10 @@ pub async fn reimport_pairing(
     .bind(&device.udid)
     .bind(&enc_pairing)
     .bind(crate::server::auth::now())
-    .execute(&state.db)
-    .await;
-    db::clear_device_mdns(&state.db, &device_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))?;
+    tx.commit()
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     Ok(())

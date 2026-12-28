@@ -64,7 +64,7 @@ async fn main() {
     // Apply a staged backup import before opening the database
     // (backs up current data first; see backup_export).
     jas::server::backup_export::cleanup_stale_snapshots(&config);
-    jas::server::backup_export::apply_pending_import(&config);
+    jas::server::backup_export::apply_pending_import(&config).await;
 
     // Create DB pool and run migrations.
     let pool = create_pool(&config).await.expect("Database init failed");
@@ -102,22 +102,22 @@ async fn main() {
     jas::server::api::cleanup_orphan_dirs(&app_state);
 
     // Spawn the refresh scheduler.
-    {
+    let scheduler_handle = {
         let state = app_state.clone();
-        tokio::spawn(run_scheduler(state));
-    }
+        tokio::spawn(run_scheduler(state))
+    };
 
     // Spawn the job worker pool.
-    {
+    let workers_handle = {
         let state = app_state.clone();
-        tokio::spawn(run_workers(state, job_rx));
-    }
+        tokio::spawn(run_workers(state, job_rx))
+    };
 
     // Spawn the mDNS browser. It self-exits if discovery.mdns_enabled = false.
-    {
+    let mdns_handle = {
         let state = app_state.clone();
-        tokio::spawn(run_mdns(state));
-    }
+        tokio::spawn(run_mdns(state))
+    };
 
     // Build Leptos + Axum router.
     let conf = get_configuration(None).unwrap();
@@ -189,6 +189,35 @@ async fn main() {
         })
         .await
         .unwrap();
+    }
+
+    // HTTP drained; now stop the background tasks instead of
+    // exiting under them. Scheduler/mDNS stop immediately (no
+    // new work); jobs already executing get a bounded grace
+    // period to finish signing/installing rather than being
+    // killed mid-operation. Anything still running after that
+    // is left for orphan recovery on next start, as before.
+    scheduler_handle.abort();
+    mdns_handle.abort();
+    // Stop taking queued jobs; already-spawned job tasks are
+    // detached and keep running through the drain below.
+    workers_handle.abort();
+    let drain_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    while jas::server::scheduler::active_jobs() > 0
+        && tokio::time::Instant::now() < drain_deadline
+    {
+        info!(
+            "Shutdown: waiting for {} running job(s) to finish",
+            jas::server::scheduler::active_jobs()
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    if jas::server::scheduler::active_jobs() > 0 {
+        tracing::warn!(
+            "Shutdown: {} job(s) still running after grace period, exiting",
+            jas::server::scheduler::active_jobs()
+        );
     }
 }
 

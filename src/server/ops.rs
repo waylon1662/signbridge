@@ -186,9 +186,12 @@ pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
         "finishedAt": now(),
     });
     let result: Result<(), String> = async {
-        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *conn)
+        // sqlx transaction object, not manual BEGIN on a pooled
+        // connection: a failed COMMIT or cancelled future must
+        // roll back, never return an in-transaction connection
+        // to the pool.
+        let mut conn = pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
         let inner: Result<(), String> = async {
@@ -220,18 +223,10 @@ pub async fn record_client_refresh_failure(pool: &SqlitePool, message: &str) {
         Ok(())
         }
         .await;
-        // Never return a pooled connection with an open
-        // transaction: roll back on any inner failure.
         match inner {
-            Ok(()) => sqlx::query("COMMIT")
-                .execute(&mut *conn)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Ok(()) => conn.commit().await.map_err(|e| e.to_string()),
+            // Dropping the transaction rolls it back.
+            Err(e) => Err(e),
         }
     }
     .await;

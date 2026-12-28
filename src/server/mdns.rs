@@ -18,7 +18,18 @@ pub async fn run_mdns(state: AppState) {
         info!("mDNS discovery disabled in config");
         return;
     }
+    // Restart on failure: a daemon that failed to start, a browse
+    // error, or a closed event channel must not silently end
+    // discovery for the life of the process. Backoff keeps a
+    // permanently broken interface from spinning.
+    loop {
+        run_mdns_once(&state).await;
+        warn!("mDNS: discovery stopped, restarting in 30s");
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
 
+async fn run_mdns_once(state: &AppState) {
     let daemon = match ServiceDaemon::new() {
         Ok(d) => d,
         Err(e) => {
@@ -47,7 +58,7 @@ pub async fn run_mdns(state: AppState) {
     while let Ok(event) = receiver.recv_async().await {
         match event {
             ServiceEvent::ServiceResolved(info) => {
-                handle_resolved(&state, &info).await;
+                handle_resolved(state, &info).await;
             }
             ServiceEvent::ServiceRemoved(_, fullname) => {
                 // The device stopped announcing: drop its stored
@@ -139,15 +150,14 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
             return;
         }
         if recent.len() >= 512 {
-            // Evict the oldest instead of letting a flood of new
-            // keys bypass dedupe entirely.
-            if let Some(oldest) = recent
-                .iter()
-                .min_by_key(|(_, at)| *at)
-                .map(|(k, _)| k.clone())
-            {
-                recent.remove(&oldest);
-            }
+            // Full: drop this announcement instead of evicting the
+            // oldest entry. Eviction let a flood of junk keys push
+            // out real ones and then replay them past dedupe (each
+            // replay costs a device-list query + authTag checks);
+            // dropping caps processing at 512 announcements per
+            // 30s window and real devices re-announce, so a
+            // legitimate new address is picked up next window.
+            return;
         }
         recent.insert(key, now);
     }
@@ -229,10 +239,17 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
         if !PeerDevice::validate_auth_tag(alt_irk, identifier, auth_tag) {
             continue;
         }
-        fullname_devices()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(info.get_fullname().to_string(), device.id.clone());
+        {
+            // Fullname is announcer-controlled: a replayed valid
+            // authTag under endless fullnames/IPs must not grow
+            // this map without bound. Real devices are a handful.
+            let mut map = fullname_devices()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.len() < 256 || map.contains_key(info.get_fullname()) {
+                map.insert(info.get_fullname().to_string(), device.id.clone());
+            }
+        }
 
         let ip_str = ip.to_string();
         if device.mdns_ip.as_deref() == Some(ip_str.as_str()) {
@@ -252,7 +269,7 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
                 auth::mask_tail(&device.udid),
                 ip_str
             );
-            verify_and_store(state.clone(), device.id.clone(), ip, pairing_bytes);
+            verify_and_store(state.clone(), device.id.clone(), device.udid.clone(), ip, pairing_bytes);
         }
         return;
     }
@@ -310,7 +327,7 @@ fn pick_ip_from(addrs: &[IpAddr]) -> Option<IpAddr> {
 
 /// Handshake-verify a changed mDNS address in the background
 /// (single-flight per device) and persist only on success.
-fn verify_and_store(state: AppState, device_id: String, ip: IpAddr, pairing: Vec<u8>) {
+fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr, pairing: Vec<u8>) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -324,7 +341,7 @@ fn verify_and_store(state: AppState, device_id: String, ip: IpAddr, pairing: Vec
     tokio::spawn(async move {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            sideload::verify_pairing_at(&ip.to_string(), &pairing),
+            sideload::verify_pairing_at(&ip.to_string(), &pairing, &udid),
         )
         .await;
         match result {

@@ -633,23 +633,18 @@ pub async fn mark_app_installed(
     let now = chrono::Utc::now().timestamp();
     // One immediate transaction: the read, merge, job move and delete
     // cannot interleave with another install marking the same rows.
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-    let result = mark_app_installed_tx(&mut conn, app_id, real_bundle_id, now).await;
-    match result {
-        Ok(id) => {
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            Ok(id)
-        }
-        Err(e) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(e)
-        }
-    }
+    // A sqlx transaction object (not manual BEGIN/COMMIT on a pooled
+    // connection): sqlx tracks it, so a failed COMMIT or a cancelled
+    // future rolls back instead of returning a connection with an
+    // open transaction to the pool.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let id = mark_app_installed_tx(&mut tx, app_id, real_bundle_id, now).await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 async fn mark_app_installed_tx(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     app_id: &str,
     real_bundle_id: &str,
     now: i64,
@@ -890,6 +885,14 @@ pub async fn update_job_progress(
 /// Insert a queued job. Returns false when the app already has an
 /// active job (partial unique index), so callers must not enqueue a
 /// worker request for a job row that does not exist.
+///
+/// The INSERT is conditional on the app still existing with a live
+/// account and device, in the same statement: delete_account /
+/// delete_device / delete_app refuse while a job is active under
+/// BEGIN IMMEDIATE, so either this insert lands first (and the
+/// delete is refused) or the delete committed first (account_id
+/// nulled / app cascaded away) and no queued job is resurrected
+/// for a deleted account from a stale scheduler snapshot.
 pub async fn insert_job(
     pool: &SqlitePool,
     id: &str,
@@ -897,11 +900,18 @@ pub async fn insert_job(
     kind: &str,
 ) -> sqlx::Result<bool> {
     let result = sqlx::query(
-        "INSERT INTO jobs (id, app_id, kind, status) VALUES (?, ?, ?, 'queued')          ON CONFLICT(app_id) WHERE status IN ('queued', 'running') DO NOTHING",
+        "INSERT INTO jobs (id, app_id, kind, status) \
+         SELECT ?, ?, ?, 'queued' \
+         WHERE EXISTS (SELECT 1 FROM apps a \
+                       JOIN apple_accounts acc ON acc.id = a.account_id \
+                       JOIN devices d ON d.id = a.device_id \
+                       WHERE a.id = ?) \
+         ON CONFLICT(app_id) WHERE status IN ('queued', 'running') DO NOTHING",
     )
     .bind(id)
     .bind(app_id)
     .bind(kind)
+    .bind(app_id)
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)

@@ -72,6 +72,41 @@ fn create_private_empty(path: &Path) -> std::io::Result<()> {
     opts.open(path).map(|_| ())
 }
 
+/// Open `path` only if it is a regular file and not a symlink,
+/// returning the open handle. Checking symlink_metadata and then
+/// opening by path later is a TOCTOU: the file can be swapped for
+/// a symlink in between and the export would read through it.
+/// Here the opened inode must match the lstat inode, and reads
+/// go through the handle, so a later swap cannot redirect them.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file (symlink refused)",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != link_meta.dev() || meta.ino() != link_meta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed while opening (symlink swap refused)",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 /// Remove snapshot/staging leftovers from a crashed export/import.
 /// Called at startup before the pool opens.
 pub fn cleanup_stale_snapshots(config: &Config) {
@@ -414,7 +449,13 @@ async fn snapshot_db(
             .fetch_one(&pool)
             .await
             .map_err(|e| e.to_string())?;
-        let _ = sqlx::query("VACUUM").execute(&pool).await;
+        // VACUUM rebuilds the file so deleted token rows do not
+        // survive in freelist pages; failure must abort the export
+        // rather than ship a backup still carrying old token pages.
+        sqlx::query("VACUUM")
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("清理令牌残留页失败，备份中止：{e}"))?;
         pool.close().await;
         let bytes = std::fs::read(&snap).map_err(|e| e.to_string())?;
         Ok::<_, String>((bytes, device_count as usize, accounts > 0))
@@ -527,22 +568,25 @@ async fn export_backup(
     ipa_candidates.push(dir.join("ipas").join("sidebridge.ipa"));
     ipa_candidates.push(dir.join("sidebridge.ipa"));
     let ipa_candidate = ipa_candidates.into_iter().find(|p| p.exists());
-    let mut ipa_entry: Option<(String, PathBuf, u64)> = None;
+    // Keep the open handle, not the path: re-opening by path at
+    // read time would let a symlink swapped in after the check
+    // redirect the export (TOCTOU).
+    let mut ipa_entry: Option<(String, std::fs::File, u64)> = None;
     if let Some(path) = ipa_candidate {
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return auth::api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "backup_failed",
-                    "sidebridge.ipa 是软链接，拒绝导出，请放真实文件",
-                );
-            }
-            Ok(meta) => {
-                ipa_entry = Some((
-                    "ipas/sidebridge.ipa".to_string(),
-                    path,
-                    meta.len(),
-                ));
+        let is_symlink = std::fs::symlink_metadata(&path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            return auth::api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "backup_failed",
+                "sidebridge.ipa 是软链接，拒绝导出，请放真实文件",
+            );
+        }
+        match open_regular_file(&path) {
+            Ok(file) => {
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                ipa_entry = Some(("ipas/sidebridge.ipa".to_string(), file, len));
             }
             Err(_) => {}
         }
@@ -595,7 +639,7 @@ async fn export_backup(
     // plaintext buffer instead of being read into its own Vec.
     enum Source {
         Bytes(Vec<u8>),
-        Path(PathBuf, u64),
+        Path(std::fs::File, u64),
     }
     let mut files: Vec<(String, u64, Source)> =
         vec![(db_file_name(&state.config), db_bytes.len() as u64, Source::Bytes(db_bytes))];
@@ -638,14 +682,13 @@ async fn export_backup(
         plain.extend_from_slice(&len.to_le_bytes());
         match source {
             Source::Bytes(bytes) => plain.extend_from_slice(&bytes),
-            Source::Path(path, expected) => {
+            Source::Path(file, expected) => {
                 use std::io::Read;
                 // Cap the read at expected+1: a file growing during
                 // export must not balloon memory before the size
-                // check below rejects it.
-                let copied = std::fs::File::open(&path).and_then(|f| {
-                    f.take(expected + 1).read_to_end(&mut plain)
-                });
+                // check below rejects it. Reads use the handle
+                // opened (and inode-checked) above, never the path.
+                let copied = file.take(expected + 1).read_to_end(&mut plain);
                 match copied {
                     Ok(n) if n as u64 == expected => {}
                     Ok(_) => {
@@ -1293,7 +1336,10 @@ async fn import_backup(
         if let Some(blob_crypto) = &parsed.blob_crypto {
             reencrypt_blobs(&pool, blob_crypto, &state.crypto).await?;
         }
-        let _ = sqlx::query("VACUUM").execute(&pool).await;
+        sqlx::query("VACUUM")
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("清理令牌残留页失败，拒绝导入：{e}"))?;
         pool.close().await;
         Ok::<_, String>(())
     }
@@ -1312,36 +1358,96 @@ async fn import_backup(
     let pending_db = dir.join("import-pending.db");
     let pending_ipa = dir.join("import-pending-sidebridge.ipa");
     let marker = dir.join("import-pending.json");
+    // A previously staged pending import must survive a failed
+    // re-stage: prepare every new file under a temp name first,
+    // park the old pending set aside, and only then swap. Any
+    // failure restores the old set instead of deleting it.
     let stage_pending = || -> std::io::Result<()> {
-        let _ = std::fs::remove_file(&marker);
-        match &ipa_range {
-            Some(range) => {
-                let tmp_ipa =
-                    dir.join(format!(".backup-staged-{}.ipa", uuid::Uuid::new_v4()));
+        let tmp_ipa = dir.join(format!(".backup-staged-{}.ipa", uuid::Uuid::new_v4()));
+        let tmp_marker =
+            dir.join(format!(".backup-staged-{}.json", uuid::Uuid::new_v4()));
+        let prepare = || -> std::io::Result<()> {
+            if let Some(range) = &ipa_range {
                 write_private_file(&tmp_ipa, parsed.file_bytes(range))?;
+            }
+            // Hash the staged files into the marker so startup can
+            // prove they are byte-identical to what was validated
+            // here; anything swapped in between is rejected.
+            let marker_json = serde_json::json!({
+                "version": parsed.version,
+                "hasIpa": ipa_range.is_some(),
+                "stagedAt": auth::now(),
+                "dbSha256": file_sha256_hex(&staged)?,
+                "ipaSha256": if ipa_range.is_some() {
+                    Some(file_sha256_hex(&tmp_ipa)?)
+                } else {
+                    None
+                },
+            })
+            .to_string();
+            write_private_file(&tmp_marker, marker_json.as_bytes())
+        };
+        if let Err(e) = prepare() {
+            let _ = std::fs::remove_file(&tmp_ipa);
+            let _ = std::fs::remove_file(&tmp_marker);
+            return Err(e);
+        }
+        // Park the old pending set (marker first: without it the
+        // old files are never applied mid-swap).
+        let park_id = uuid::Uuid::new_v4();
+        let old_marker = dir.join(format!(".backup-staged-old-{park_id}.json"));
+        let old_db = dir.join(format!(".backup-staged-old-{park_id}.db"));
+        let old_ipa = dir.join(format!(".backup-staged-old-{park_id}.ipa"));
+        let mut parked: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let swap = |parked: &mut Vec<(PathBuf, PathBuf)>| -> std::io::Result<()> {
+            for (live, old) in [
+                (&marker, &old_marker),
+                (&pending_db, &old_db),
+                (&pending_ipa, &old_ipa),
+            ] {
+                if live.exists() {
+                    std::fs::rename(live, old)?;
+                    parked.push((live.clone(), old.clone()));
+                }
+            }
+            // Install the new set, marker last as commit point. A
+            // backup without an IPA leaves no pending IPA, so it
+            // cannot mix with the older staged package.
+            if ipa_range.is_some() {
                 std::fs::rename(&tmp_ipa, &pending_ipa)?;
             }
-            None => {
+            std::fs::rename(&staged, &pending_db)?;
+            std::fs::rename(&tmp_marker, &marker)?;
+            Ok(())
+        };
+        let result = swap(&mut parked);
+        let parked_out = parked;
+        match result {
+            Ok(()) => {
+                for (_, old) in &parked_out {
+                    let _ = std::fs::remove_file(old);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Remove any partially installed new set, then
+                // restore the parked old set untouched.
+                let _ = std::fs::remove_file(&pending_db);
                 let _ = std::fs::remove_file(&pending_ipa);
+                let _ = std::fs::remove_file(&marker);
+                for (live, old) in &parked_out {
+                    let _ = std::fs::rename(old, live);
+                }
+                let _ = std::fs::remove_file(&tmp_ipa);
+                let _ = std::fs::remove_file(&tmp_marker);
+                Err(e)
             }
         }
-        std::fs::rename(&staged, &pending_db)?;
-        let marker_json = serde_json::json!({
-            "version": parsed.version,
-            "hasIpa": ipa_range.is_some(),
-            "stagedAt": auth::now(),
-        })
-        .to_string();
-        let tmp_marker = dir.join(format!(".backup-staged-{}.json", uuid::Uuid::new_v4()));
-        write_private_file(&tmp_marker, marker_json.as_bytes())?;
-        std::fs::rename(&tmp_marker, &marker)?;
-        Ok(())
     };
     if let Err(e) = stage_pending() {
+        // Only the new staged DB is ours to clean; the previous
+        // pending import was restored by stage_pending itself.
         let _ = std::fs::remove_file(&staged);
-        let _ = std::fs::remove_file(&pending_db);
-        let _ = std::fs::remove_file(&pending_ipa);
-        let _ = std::fs::remove_file(&marker);
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -1372,6 +1478,99 @@ async fn import_backup(
     }
 }
 
+fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Re-validate a staged pending DB at startup: the import handler
+/// validated it before staging, but the file sat on disk across a
+/// restart, so integrity, migration identity and the token strip
+/// are all re-checked before it may replace live data.
+async fn verify_pending_db(path: &Path) -> Result<(), String> {
+    let pool = open_snapshot_pool(path).await?;
+    let result = async {
+        let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if integrity.len() != 1 || integrity[0] != "ok" {
+            return Err(format!("integrity_check: {}", integrity.join("; ")));
+        }
+        for table in [
+            "devices",
+            "apple_accounts",
+            "device_pairings",
+            "device_tokens",
+            "onboard_sessions",
+            "sideload_storage",
+        ] {
+            let present: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            if present == 0 {
+                return Err(format!("missing table {table}"));
+            }
+        }
+        let migrations: Vec<(i64, i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
+                .fetch_all(&pool)
+                .await
+                .map_err(|_| "missing migration records".to_string())?;
+        let known = crate::server::db::known_migrations();
+        if migrations.is_empty()
+            || migrations.iter().any(|(version, success, checksum)| {
+                *success != 1
+                    || !known
+                        .iter()
+                        .any(|(v, expected)| v == version && *expected == hex::encode(checksum))
+            })
+        {
+            return Err("migration records do not match this build".to_string());
+        }
+        // Tokens never migrate: a pending DB carrying any was not
+        // produced by the validated staging path.
+        for (label, stmt) in [
+            ("device_tokens", "SELECT COUNT(*) FROM device_tokens"),
+            (
+                "helper_admin_tokens",
+                "SELECT COUNT(*) FROM helper_admin_tokens",
+            ),
+            ("onboard_sessions", "SELECT COUNT(*) FROM onboard_sessions"),
+            (
+                "xcode tokens",
+                "SELECT COUNT(*) FROM sideload_storage WHERE key LIKE '%xcode_auth_token%'",
+            ),
+        ] {
+            let count: i64 = sqlx::query_scalar(stmt)
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            if count != 0 {
+                return Err(format!("{label} present in pending import"));
+            }
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
 /// Apply a staged import at startup, before the DB pool opens:
 /// back up current data into pre-import-<ts>/, then swap. The
 /// marker file (import-pending.json) is the commit point written
@@ -1380,7 +1579,7 @@ async fn import_backup(
 /// previous data is restored from the pre-import backup, the
 /// pending files are renamed aside, and the outcome is recorded in
 /// import-result.json.
-pub fn apply_pending_import(config: &Config) {
+pub async fn apply_pending_import(config: &Config) {
     let dir = data_dir(config);
     let pending_db = dir.join("import-pending.db");
     let pending_ipa = dir.join("import-pending-sidebridge.ipa");
@@ -1406,9 +1605,11 @@ pub fn apply_pending_import(config: &Config) {
     let ts = auth::now();
     // The marker is the commit point: without a valid one the
     // staged files are an interrupted upload, never applied.
-    let has_ipa = std::fs::read_to_string(&marker)
+    let marker_json = std::fs::read_to_string(&marker)
         .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let has_ipa = marker_json
+        .as_ref()
         .and_then(|v| v.get("hasIpa").and_then(|h| h.as_bool()));
     let Some(has_ipa) = has_ipa else {
         tracing::error!("Backup import pending without valid marker; discarding");
@@ -1422,6 +1623,46 @@ pub fn apply_pending_import(config: &Config) {
         prune_import_artifacts(&dir);
         return;
     };
+    // Re-verify before anything live is touched: staged-file
+    // hashes from the marker (when present) plus a full DB
+    // re-validation. A pending import that fails is discarded,
+    // never applied on the strength of the earlier check alone.
+    let verify = async {
+        if let Some(expected) = marker_json
+            .as_ref()
+            .and_then(|v| v.get("dbSha256").and_then(|h| h.as_str()))
+        {
+            let actual = file_sha256_hex(&pending_db).map_err(|e| e.to_string())?;
+            if actual != expected {
+                return Err("pending DB hash mismatch".to_string());
+            }
+        }
+        if has_ipa {
+            if let Some(expected) = marker_json
+                .as_ref()
+                .and_then(|v| v.get("ipaSha256").and_then(|h| h.as_str()))
+            {
+                let actual = file_sha256_hex(&pending_ipa).map_err(|e| e.to_string())?;
+                if actual != expected {
+                    return Err("pending IPA hash mismatch".to_string());
+                }
+            }
+        }
+        verify_pending_db(&pending_db).await
+    }
+    .await;
+    if let Err(e) = verify {
+        tracing::error!("Backup import pending re-verification failed: {e}; discarding");
+        let _ = std::fs::rename(
+            &pending_db,
+            dir.join(format!("import-failed-{ts}.db")),
+        );
+        let _ = std::fs::remove_file(&pending_ipa);
+        let _ = std::fs::remove_file(&marker);
+        record("failed", &format!("re-verify: {e}"));
+        prune_import_artifacts(&dir);
+        return;
+    }
     let db_path = PathBuf::from(&config.storage.database_path);
     let ipa_path = std::env::var("JAS_SIDEBRIDGE_IPA")
         .ok()
@@ -1515,13 +1756,27 @@ pub fn apply_pending_import(config: &Config) {
     // Phase 2: swap. Only failures from here roll back, and the
     // backup is known complete.
     let apply = || -> std::io::Result<()> {
-        std::fs::rename(&pending_db, &db_path)?;
+        // Move the old WAL/SHM aside BEFORE the DB swap: deleting
+        // them after the rename leaves a crash window where the
+        // old WAL (with revoked tokens) replays onto the imported
+        // DB and resurrects them. The prepare phase already copied
+        // them into backup_dir; these renames are the live removal.
         for suffix in ["-wal", "-shm"] {
+            let live = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+            if live.exists() {
+                std::fs::rename(
+                    &live,
+                    backup_dir.join(format!("{}{suffix}.pre-swap", db_file_name(config))),
+                )?;
+            }
+            // A sidecar next to the pending DB is never part of a
+            // validated import; drop it so it cannot replay either.
             let _ = std::fs::remove_file(PathBuf::from(format!(
                 "{}{suffix}",
-                db_path.to_string_lossy()
+                pending_db.to_string_lossy()
             )));
         }
+        std::fs::rename(&pending_db, &db_path)?;
         if has_ipa {
             std::fs::rename(&staged_ipa, &ipa_path)?;
         }

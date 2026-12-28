@@ -59,9 +59,49 @@ async fn open_cdtunnel(
     stage(45, "CDTunnel setup", open_cdtunnel_inner(device_ip, pairing_bytes)).await
 }
 
-/// Handshake-only verification (mDNS changed-address check).
-pub async fn verify_pairing_at(device_ip: &str, pairing_bytes: &[u8]) -> Result<(), String> {
-    open_cdtunnel(device_ip, pairing_bytes)
+/// Open a tunnel and prove the device at the other end is the
+/// expected one: pairing handshake alone only proves the file
+/// matches *some* device at that IP, so a stale/wrong IP could
+/// silently operate on another device. Every operation on a
+/// known device goes through here.
+async fn open_cdtunnel_verified(
+    device_ip: &str,
+    pairing_bytes: &[u8],
+    expected_udid: &str,
+) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
+    let (mut handle, mut handshake) = open_cdtunnel(device_ip, pairing_bytes).await?;
+    let actual = stage(15, "verify device UDID", async {
+        let mut lockdown = handshake
+            .connect::<LockdownClient>(&mut handle)
+            .await
+            .map_err(|e| anyhow::anyhow!("Lockdown connect via RSD failed: {e:?}"))?;
+        lockdown
+            .get_value(Some("UniqueDeviceID"), None::<&str>)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to read UDID from lockdown: {e:?}"))?
+            .as_string()
+            .map(|v| v.to_string())
+            .ok_or_else(|| anyhow::anyhow!("UniqueDeviceID is not a string"))
+    })
+    .await?;
+    if actual.trim().to_uppercase() != expected_udid.trim().to_uppercase() {
+        return Err(anyhow::anyhow!(
+            "device at {} is {}…, not the expected {}…; refusing to operate on the wrong device",
+            mask_tail(device_ip),
+            mask_tail(&actual),
+            mask_tail(expected_udid)
+        ));
+    }
+    Ok((handle, handshake))
+}
+
+/// Handshake + identity verification (mDNS changed-address check).
+pub async fn verify_pairing_at(
+    device_ip: &str,
+    pairing_bytes: &[u8],
+    expected_udid: &str,
+) -> Result<(), String> {
+    open_cdtunnel_verified(device_ip, pairing_bytes, expected_udid)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -175,8 +215,9 @@ async fn open_cdtunnel_preferring_mdns(
     manual_ip: &str,
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
+    expected_udid: &str,
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
-    match open_cdtunnel(manual_ip, pairing_bytes).await {
+    match open_cdtunnel_verified(manual_ip, pairing_bytes, expected_udid).await {
         Ok(out) => Ok(out),
         Err(manual_err) => {
             if let Some(ip) = mdns_ip.filter(|ip| *ip != manual_ip) {
@@ -185,7 +226,7 @@ async fn open_cdtunnel_preferring_mdns(
                     mask_tail(manual_ip),
                     mask_tail(ip)
                 );
-                return open_cdtunnel(ip, pairing_bytes).await.map_err(|mdns_err| {
+                return open_cdtunnel_verified(ip, pairing_bytes, expected_udid).await.map_err(|mdns_err| {
                     anyhow::anyhow!("{manual_err} (mDNS fallback also failed: {mdns_err})")
                 });
             }
@@ -198,11 +239,12 @@ pub async fn list_installed_bundle_ids(
     device_ip: &str,
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
+    expected_udid: &str,
 ) -> anyhow::Result<std::collections::HashSet<String>> {
     stage(
         90,
         "list installed apps",
-        list_installed_bundle_ids_inner(device_ip, mdns_ip, pairing_bytes),
+        list_installed_bundle_ids_inner(device_ip, mdns_ip, pairing_bytes, expected_udid),
     )
     .await
 }
@@ -211,9 +253,10 @@ async fn list_installed_bundle_ids_inner(
     device_ip: &str,
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
+    expected_udid: &str,
 ) -> anyhow::Result<std::collections::HashSet<String>> {
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
 
     let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
@@ -242,11 +285,12 @@ pub async fn uninstall_app(
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
     bundle_id: &str,
+    expected_udid: &str,
 ) -> anyhow::Result<()> {
     stage(
         120,
         "uninstall app",
-        uninstall_app_inner(device_ip, mdns_ip, pairing_bytes, bundle_id),
+        uninstall_app_inner(device_ip, mdns_ip, pairing_bytes, bundle_id, expected_udid),
     )
     .await
 }
@@ -256,9 +300,10 @@ async fn uninstall_app_inner(
     mdns_ip: Option<&str>,
     pairing_bytes: &[u8],
     bundle_id: &str,
+    expected_udid: &str,
 ) -> anyhow::Result<()> {
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
 
     let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
@@ -1172,7 +1217,7 @@ pub async fn install_ipa(
         )
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes, device_udid).await?;
 
     // Portal segment only: session, team, device registration,
     // signing. The lock is dropped before zipping/upload/install.
@@ -1415,7 +1460,7 @@ pub async fn refresh_provisioning_profile(
 
     stage(5 * 60, "install provisioning profile", async {
         let (mut handle, mut handshake) =
-            open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
+            open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes, device_udid).await?;
         info!("Connecting Misagent");
         let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake)
             .await

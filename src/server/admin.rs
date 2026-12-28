@@ -4,11 +4,13 @@
 //!   password, store only its salted iterated hash in the data
 //!   volume, and print the plaintext to the log exactly once with a
 //!   "save it now, then clear the log" prompt. There is no
-//!   default/weak password. The log line is the only plaintext copy
-//!   and log rotation is not a cleanup guarantee: after saving,
-//!   clear/truncate the container log, or change the password —
-//!   changing it immediately invalidates the logged initial
-//!   password, so the old log line can no longer log in.
+//!   default/weak password (192-bit random), but the log line is
+//!   the only plaintext copy and log rotation is not a cleanup
+//!   guarantee, so a freshly generated initial password is
+//!   flagged must-change: portal/wizard/helper login stay blocked
+//!   (device APIs keep working) until it is changed at
+//!   `/admin/password`, which invalidates the logged plaintext.
+//!   Existing hash files without the flag are unaffected.
 //! - Change it at `/admin/password` (current password required);
 //!   only the new hash is stored, never plaintext. Changing it
 //!   invalidates existing login cookies and the initial password
@@ -121,9 +123,24 @@ fn make_hash_line(password: &str) -> String {
     format!("v2${HASH_ITERATIONS}${salt_hex}${}", hex::encode(dk))
 }
 
+fn make_initial_hash_line(password: &str) -> String {
+    format!("{}$must-change", make_hash_line(password))
+}
+
+/// True while a freshly generated initial password is still in
+/// force. Only generation sets the flag; changing the password
+/// writes a plain line and clears it.
+pub fn password_must_change() -> bool {
+    read_hash_line()
+        .map(|line| line.ends_with("$must-change"))
+        .unwrap_or(false)
+}
+
 fn valid_hash_line(line: &str) -> bool {
     let parts: Vec<&str> = line.split('$').collect();
-    if parts.len() != 4 || !matches!(parts[0], "v1" | "v2") {
+    if !(parts.len() == 4 || (parts.len() == 5 && parts[4] == "must-change"))
+        || !matches!(parts[0], "v1" | "v2")
+    {
         return false;
     }
     // Bound the work a tampered hash file can make verify do, and
@@ -201,7 +218,7 @@ fn ensure_password() {
         );
     }
     let password = generate_password();
-    match write_hash_line(&make_hash_line(&password)) {
+    match write_hash_line(&make_initial_hash_line(&password)) {
         Ok(()) => {
             // Printed exactly once, SR-style. Only the hash is stored.
             // One line carries the plaintext (not two): fewer copies
@@ -210,10 +227,11 @@ fn ensure_password() {
             info!("SignBridge 门户管理员密码（首次生成，只显示这一次，请立刻保存）:");
             info!("  {password}");
             info!("Portal admin password (generated once, save it now).");
-            info!("保存后请清理容器日志，日志里这行明文不要长期留存；");
-            info!("或登录后打开 /admin/password 改密——改密后日志里的初始密码立即失效。");
-            info!("Clear the container log after saving, or change the password");
-            info!("at /admin/password: the logged initial password then stops working.");
+            info!("首次登录必须改密：打开门户登录后会跳到 /admin/password，");
+            info!("改密前门户/向导/小助手登录不可用（设备刷新不受影响）；");
+            info!("改密后日志里的初始密码立即失效，仍请清理容器日志。");
+            info!("First login must change this password at /admin/password;");
+            info!("portal/wizard/helper login stay blocked until then.");
             info!(
                 "忘记密码: 删除 {:?} 后重启，会重新生成，数据不动",
                 file_path()
@@ -351,6 +369,14 @@ fn session_epoch() -> u64 {
 }
 
 fn bump_session_epoch() {
+    // Serialize read-modify-write: a logout racing a password
+    // change must not lose one increment (reviving cookies the
+    // other bump meant to revoke).
+    static EPOCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = EPOCH_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let next = session_epoch() + 1;
     // Atomic replace: a crash mid-write must not truncate the
     // epoch back to a parse failure (= 0, reviving old cookies).
@@ -456,12 +482,10 @@ async fn basic_or_header_valid(headers: &HeaderMap) -> bool {
     if !auth::rate_limit_reserve(&bucket, 10, 600) {
         return false;
     }
-    if verify_password_async(&pw).await {
-        auth::rate_limit_clear(&bucket);
-        true
-    } else {
-        false
-    }
+    // No clear on success: the bucket is per shared IP (NAT/proxy),
+    // clearing would reset a co-located attacker's guessing budget.
+    // The verified-password cache keeps legit repeats off the KDF.
+    verify_password_async(&pw).await
 }
 
 /// Built-in-password login via cookie, Basic auth, or header.
@@ -714,7 +738,26 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
         .map(|info| info.0.ip());
     auth::normalize_channel(req.headers_mut(), peer);
     let path = req.uri().path().to_string();
-    if is_exempt(&path, req.headers()) || auth::portal_logged_in(req.headers()).await {
+    let exempt = is_exempt(&path, req.headers());
+    if exempt || auth::portal_logged_in(req.headers()).await {
+        // Fresh initial password still in force: block portal and
+        // wizard use until it is changed, so the plaintext printed
+        // in the first-start log cannot stay valid indefinitely.
+        // Exempt device APIs keep working; the change page itself
+        // (and login/logout, which are exempt) stay reachable.
+        if !exempt && path != "/admin/password" && password_must_change() {
+            if path.starts_with("/onboard/api/")
+                || path.starts_with("/api/")
+                || path.starts_with("/helper/api/")
+            {
+                return auth::api_error(
+                    StatusCode::FORBIDDEN,
+                    "password_change_required",
+                    "首次登录必须先修改管理员密码：打开门户 /admin/password 改密",
+                );
+            }
+            return Redirect::to("/admin/password").into_response();
+        }
         if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
             return auth::api_error(
                 StatusCode::FORBIDDEN,
@@ -812,6 +855,9 @@ fn page(title: &str, body: &str) -> Html<String> {
 
 async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response {
     if auth::portal_logged_in(&headers).await {
+        if password_must_change() {
+            return Redirect::to("/admin/password").into_response();
+        }
         return Redirect::to(&safe_next(q.next)).into_response();
     }
     let error = if q.error.is_some() {
@@ -851,8 +897,13 @@ async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Respon
     if !verify_password_async(&form.password).await {
         return Redirect::to("/login?error=1").into_response();
     }
-    auth::rate_limit_clear(&bucket);
-    let mut resp = Redirect::to(&safe_next(form.next)).into_response();
+    // Shared IP bucket not cleared on success (see basic auth).
+    let target = if password_must_change() {
+        "/admin/password".to_string()
+    } else {
+        safe_next(form.next)
+    };
+    let mut resp = Redirect::to(&target).into_response();
     if let Ok(value) = make_cookie(&headers).parse() {
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -878,6 +929,11 @@ async fn logout(headers: HeaderMap) -> Response {
 }
 
 async fn change_page(Query(q): Query<LoginQuery>) -> Response {
+    let must = if password_must_change() {
+        "<p class=\"err\">这是首次生成的初始密码，必须先改密才能使用门户/向导/小助手。 /          This is the generated initial password; change it before using the portal.</p>"
+    } else {
+        ""
+    };
     let done = if q.error.as_deref() == Some("done") {
         "<p class=\"ok\">密码已修改，旧密码（含首次生成时日志里的初始密码）已失效。\
          仍建议清理含初始密码的旧容器日志。 / Password changed; the old password, \
@@ -909,6 +965,16 @@ async fn change_page(Query(q): Query<LoginQuery>) -> Response {
 }
 
 async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Response {
+    // Serialize the whole verify-current -> write-new -> bump-epoch
+    // sequence: two concurrent changes must not both verify the old
+    // password and silently overwrite each other (first reporting
+    // success for a password that is no longer in force).
+    fn change_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+    let _change_guard = change_lock().lock().await;
     let bucket = format!("admin-change:{}", auth::client_ip(&headers));
     if !password_recently_verified(&form.current)
         && !auth::rate_limit_reserve(&bucket, 10, 600)
@@ -920,8 +986,8 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
     if !verify_password_async(&form.current).await {
         return Redirect::to("/admin/password?error=1").into_response();
     }
-    // Current password proven: the reservation is not a failure.
-    auth::rate_limit_clear(&bucket);
+    // Shared IP bucket not cleared even after proving the current
+    // password (see basic auth).
     if new.chars().count() < MIN_NEW_PASSWORD_LEN
         || new.len() > 1024
         || new != form.confirm.as_str()
@@ -930,14 +996,18 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
         return Redirect::to("/admin/password?error=1").into_response();
     }
     let new_owned = new.to_string();
-    let hash_line = match auth::kdf_blocking(move || make_hash_line(&new_owned)).await {
-        Ok(line) => line,
-        Err(_) => return Redirect::to("/admin/password?error=1").into_response(),
-    };
+    // Current password already proven and changes are serialized
+    // above, so hash on a plain blocking thread instead of queueing
+    // behind the shared unauthenticated-login KDF pool (a login
+    // flood must not be able to starve a password change).
+    let hash_line =
+        match tokio::task::spawn_blocking(move || make_hash_line(&new_owned)).await {
+            Ok(line) => line,
+            Err(_) => return Redirect::to("/admin/password?error=1").into_response(),
+        };
     match write_hash_line(&hash_line) {
         Ok(()) => {
             bump_session_epoch();
-            auth::rate_limit_clear(&bucket);
             info!(
                 "Portal admin password changed; the initial password from the \
                  first-start log is now invalid (clearing that old log is still recommended)"
@@ -993,5 +1063,9 @@ mod tests {
         assert!(!valid_hash_line(&format!("v2$600000$zz${hash}")));
         assert!(!valid_hash_line(&format!("v2$600000${salt}$abcd")));
         assert!(!valid_hash_line("v3$600000$aa$bb"));
+        assert!(valid_hash_line(&format!(
+            "v2$600000${salt}${hash}$must-change"
+        )));
+        assert!(!valid_hash_line(&format!("v2$600000${salt}${hash}$bogus")));
     }
 }

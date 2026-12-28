@@ -196,6 +196,11 @@ async fn login(
             "尝试太多次，请稍后再试",
         );
     }
+    // Bind the token to the password fingerprint in force BEFORE
+    // verification: reading it after would let a password change
+    // racing this login bind the token to the NEW fingerprint,
+    // surviving the very change that should revoke it.
+    let issued_under = admin::password_fingerprint();
     if !admin::verify_password_async(&req.password).await {
         return api_error(
             StatusCode::UNAUTHORIZED,
@@ -203,7 +208,23 @@ async fn login(
             "管理员密码不对",
         );
     }
-    auth::rate_limit_clear(&bucket);
+    if admin::password_fingerprint() != issued_under {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "admin_password_changed",
+            "管理员密码刚被修改，请用新密码重新登录",
+        );
+    }
+    if admin::password_must_change() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "password_change_required",
+            "这是首次生成的初始密码，请先打开门户 /admin/password 改密，再用新密码登录小助手",
+        );
+    }
+    // Shared IP bucket is not cleared on success: behind NAT/a
+    // proxy, one user's correct login must not reset another
+    // attacker's guessing budget from the same address.
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
     let token = hex::encode(raw);
@@ -225,7 +246,7 @@ async fn login(
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(auth::hash_hex(&token))
-    .bind(admin::password_fingerprint())
+    .bind(&issued_under)
     .bind(now)
     .bind(expires_at)
     .execute(&state.db)
@@ -247,12 +268,15 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let _ = sqlx::query("UPDATE helper_admin_tokens SET revoked_at = ? WHERE id = ?")
+    match sqlx::query("UPDATE helper_admin_tokens SET revoked_at = ? WHERE id = ?")
         .bind(auth::now())
         .bind(&id)
         .execute(&state.db)
-        .await;
-    Json(json!({ "ok": true })).into_response()
+        .await
+    {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------

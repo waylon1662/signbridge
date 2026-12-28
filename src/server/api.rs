@@ -237,6 +237,22 @@ pub(crate) fn pick_team(
     sideload::pick_team(teams, preferred_id)
 }
 
+/// Like pick_team, but a stored preferred team that is no longer
+/// on the account is an error, not a silent fall-back to the
+/// first team: refresh/sign must never operate on (or cache
+/// under) a team the account did not select.
+fn pick_team_checked(
+    teams: Vec<DeveloperTeam>,
+    preferred_id: Option<&str>,
+) -> Option<DeveloperTeam> {
+    if let Some(id) = preferred_id {
+        if !teams.iter().any(|t| t.team_id == id) {
+            return None;
+        }
+    }
+    pick_team(teams, preferred_id)
+}
+
 pub(crate) async fn fetch_team(
     session: &mut DeveloperSession,
     row: &AccountRow,
@@ -245,13 +261,27 @@ pub(crate) async fn fetch_team(
         .list_teams()
         .await
         .map_err(|e| portal_error("list teams", e))?;
-    pick_team(teams, row.team_id.as_deref()).ok_or_else(|| {
+    pick_team_checked(teams, row.team_id.as_deref()).ok_or_else(|| {
         api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "account has no developer team",
+            StatusCode::CONFLICT,
+            "team_not_found",
+            "账号保存的团队已不在该 Apple ID 下，请重新登录选择团队",
         )
     })
+}
+
+/// Portal-lock acquire shielded from caller cancellation: the
+/// waiter counter in auth.rs is decremented after the wait, so a
+/// handler future dropped mid-wait (client disconnect, sign-job
+/// timeout) would leak the count and eventually wedge the queue.
+/// The spawned task always runs the wait to completion; if the
+/// caller is gone the guard drops with the task result.
+async fn acquire_portal_lock()
+-> Result<tokio::sync::MutexGuard<'static, ()>, auth::PortalBusy> {
+    match tokio::spawn(auth::acquire_portal_lock()).await {
+        Ok(result) => result,
+        Err(_) => Err(auth::PortalBusy),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -299,9 +329,28 @@ async fn revoke_own_token(State(state): State<AppState>, headers: HeaderMap) -> 
         }
         Err(resp) => return resp,
     };
-    match auth::revoke_device_token(&state, &udid).await {
-        Ok(revoked) => Json(json!({ "ok": true, "revoked": revoked })).into_response(),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
+    // CAS on the presented token itself: verify-then-revoke-by-UDID
+    // would let a token rotated away in between revoke its
+    // replacement. Zero rows = already rotated/revoked.
+    let presented = headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let result = sqlx::query(
+        "UPDATE device_tokens SET revoked_at = ? WHERE udid = ? \
+         AND token_hash = ? AND revoked_at IS NULL",
+    )
+    .bind(auth::now())
+    .bind(&udid)
+    .bind(auth::hash_hex(&presented))
+    .execute(&state.db)
+    .await;
+    match result {
+        Ok(r) => {
+            Json(json!({ "ok": true, "revoked": r.rows_affected() > 0 })).into_response()
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
 }
 
@@ -393,7 +442,7 @@ async fn status_snapshot(
     let enrich = async {
         let mut session = dev_session(state, row, encrypted_spd).await.ok()?;
         let teams = session.list_teams().await.ok()?;
-        let team = pick_team(teams, row.team_id.as_deref())?;
+        let team = pick_team_checked(teams, row.team_id.as_deref())?;
         let app_ids = session
             .list_app_ids(&team, DeveloperDeviceType::Ios)
             .await
@@ -679,12 +728,21 @@ fn classify_entitlement_key(key: &str) -> EntitlementClass {
 /// Pure planning: given (capability id, profile keys) pairs, decide
 /// which capabilities to enable for these entitlement keys and which
 /// keys cannot be satisfied (explicit warnings, never silent).
-/// When app groups are wanted, their capability rides along in the
-/// same update so a replace-style PATCH cannot drop it.
+/// When app groups are wanted (or already enabled on the AppID),
+/// their capability rides along in the same update so a
+/// replace-style PATCH cannot drop it. Whether Apple's internal
+/// v1 PATCH replaces or merges the capability set is not
+/// documented and unverified against a real account, so this
+/// code assumes the worst (replace): the client sends the app's
+/// complete entitlement key list, app-groups is preserved above,
+/// and settings-bearing capabilities enabled here carry
+/// `settings: []` in isideload's payload, which is warned about
+/// explicitly instead of silently assumed safe.
 fn plan_capabilities(
     entitlement_keys: &[String],
     capabilities: &[(String, Vec<String>)],
     wants_groups: bool,
+    team_is_free: bool,
 ) -> (Vec<String>, Vec<String>) {
     let find_cap = |key: &str| {
         capabilities
@@ -702,12 +760,19 @@ fn plan_capabilities(
             None => warnings.push(format!(
                 "entitlement {key} 无对应 capability，未启用，profile 可能不含该权限"
             )),
-            Some(cap) if FREE_BLOCKED_CAPABILITIES.contains(&cap.as_str()) => {
+            Some(cap)
+                if team_is_free && FREE_BLOCKED_CAPABILITIES.contains(&cap.as_str()) =>
+            {
                 warnings.push(format!(
                     "entitlement {key} 对应 capability {cap} 免费团队不支持，未启用，profile 可能不含该权限"
                 ))
             }
             Some(cap) => {
+                if !team_is_free && FREE_BLOCKED_CAPABILITIES.contains(&cap.as_str()) {
+                    warnings.push(format!(
+                        "entitlement {key} 对应 capability {cap} 已启用，但启用请求不带 settings，容器等配置请在开发者门户确认"
+                    ));
+                }
                 if !enable.contains(&cap) {
                     enable.push(cap);
                 }
@@ -734,6 +799,7 @@ async fn apply_entitlement_capabilities(
     app_id: &isideload::dev::app_ids::AppId,
     item: &RefreshItem,
     wants_groups: bool,
+    team_is_free: bool,
     caps_cache: &mut Option<Result<Vec<(String, Vec<String>)>, String>>,
 ) -> Vec<String> {
     let needs: Vec<&String> = item
@@ -782,8 +848,12 @@ async fn apply_entitlement_capabilities(
             return vec![warning];
         }
     };
-    let (enable, mut warnings) =
-        plan_capabilities(&item.entitlement_keys, capabilities, wants_groups);
+    let (enable, mut warnings) = plan_capabilities(
+        &item.entitlement_keys,
+        capabilities,
+        wants_groups,
+        team_is_free,
+    );
     for warning in &warnings {
         warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
     }
@@ -1130,8 +1200,22 @@ pub(crate) fn parse_range(
     len: u64,
 ) -> Option<Result<(u64, u64), ()>> {
     let raw = header_value?.trim().strip_prefix("bytes=")?.trim();
-    if raw.contains(',') || len == 0 {
+    if len == 0 {
         return None;
+    }
+    if raw.contains(',') {
+        // Multi-range is not served; but a first range starting
+        // past byte 0 must not fall back to a full-body 200 that
+        // install-link accounting treats as an uncounted resume.
+        let first_start = raw
+            .split(',')
+            .next()
+            .and_then(|spec| spec.split_once('-'))
+            .and_then(|(start, _)| start.trim().parse::<u64>().ok());
+        return match first_start {
+            Some(start) if start > 0 => Some(Err(())),
+            _ => None,
+        };
     }
     let (start_s, end_s) = raw.split_once('-')?;
     // Trim both sides: "bytes= 1-" must parse as the resume range
@@ -1154,7 +1238,13 @@ pub(crate) fn parse_range(
     let end = if end_s.is_empty() {
         len - 1
     } else {
-        end_s.parse::<u64>().ok()?.min(len - 1)
+        match end_s.parse::<u64>() {
+            Ok(end) => end.min(len - 1),
+            // Malformed end on a resume range: 416, never a
+            // full-body fallback (see multi-range above).
+            Err(_) if start > 0 => return Some(Err(())),
+            Err(_) => return None,
+        }
     };
     if end < start {
         return Some(Err(()));
@@ -1401,10 +1491,54 @@ async fn refresh_profiles(
         return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
     }
 
-    let _portal_guard = match auth::acquire_portal_lock().await {
+    let _portal_guard = match acquire_portal_lock().await {
         Ok(guard) => guard,
         Err(_) => return auth::portal_busy_response(),
     };
+    // Re-check the cache under the portal lock: concurrent
+    // duplicates all missed above and queued here; the leader has
+    // since stored fresh profiles, so followers must not each
+    // re-download from Apple (quota/rate-limit stampede).
+    for (index, item) in req.items.iter().enumerate() {
+        if profiles[index].is_none() {
+            profiles[index] = cached_profile(&profile_cache_key(
+                &row.apple_id,
+                row.team_id.as_deref(),
+                &req.device_type,
+                device_udid.as_deref(),
+                item,
+            ))
+            .map(|(profile_b64, warnings)| {
+                json!({
+                    "bundleIdentifier": item.bundle_identifier,
+                    "profileDataBase64": profile_b64,
+                    "warnings": warnings,
+                })
+            });
+        }
+    }
+    if profiles.iter().all(|p| p.is_some()) {
+        let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
+        let warnings = collect_profile_warnings(&profiles);
+        return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
+    }
+    // Any real portal fetch (even a partial-cache one) counts
+    // against the per-device refresh quota; pure cache hits above
+    // do not.
+    if !auth::rate_limit_ok(
+        &format!(
+            "refresh-profiles:{}",
+            device_udid.as_deref().unwrap_or("management")
+        ),
+        30,
+        3600,
+    ) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "刷新太频繁，稍后再试",
+        );
+    }
     let mut session = match dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => {
@@ -1424,6 +1558,7 @@ async fn refresh_profiles(
     // 瞬时失败点，各重试 3 次、间隔递增；最终失败才返回错误，
     // 失败状态经 /status 的 refreshFailures 与队列页可见。
     let mut existing = Vec::new();
+    let mut team_max_quantity: Option<u64> = None;
     let mut list_err = None;
     for attempt in 1..=3u32 {
         match session.list_app_ids(&team, DeveloperDeviceType::Ios).await {
@@ -1435,6 +1570,7 @@ async fn refresh_profiles(
                     resp.available_quantity,
                 )
                 .await;
+                team_max_quantity = resp.max_quantity.map(|q| q as u64);
                 existing = resp.app_ids;
                 list_err = None;
                 break;
@@ -1457,6 +1593,13 @@ async fn refresh_profiles(
     if let Some(e) = list_err {
         return refresh_failure(&state, "list app ids（已自动重试 3 次）", e).await;
     }
+    // Paid teams may enable the capabilities a free team cannot;
+    // unknown type falls back to the AppID quota shape, and
+    // unknown quota stays conservative (treated as free).
+    let team_is_free = match team.r#type.as_deref() {
+        Some(t) => t.to_lowercase().contains("free"),
+        None => team_max_quantity.map(|q| q <= 10).unwrap_or(true),
+    };
 
     // New AppIDs created by this request, for quota + rollback.
     let mut created_app_ids: Vec<(String, String)> = Vec::new();
@@ -1641,7 +1784,13 @@ async fn refresh_profiles(
             &team,
             &app_id,
             item,
-            wants_groups,
+            wants_groups
+                || app_id
+                    .features
+                    .get("APG3427HIY")
+                    .and_then(|v| v.as_boolean())
+                    .unwrap_or(false),
+            team_is_free,
             &mut caps_cache,
         )
         .await;
@@ -1697,9 +1846,12 @@ async fn refresh_profiles(
             profile.encoded_profile.as_ref().len()
         );
         let profile_b64 = BASE64_STANDARD.encode(profile.encoded_profile.as_ref());
+        // Store under the team actually fetched from, not the
+        // stored preference: a profile must never be served for a
+        // different team than the one that issued it.
         let cache_key = profile_cache_key(
             &row.apple_id,
-            row.team_id.as_deref(),
+            Some(&team.team_id),
             &req.device_type,
             device_udid.as_deref(),
             item,
@@ -1808,7 +1960,9 @@ pub(crate) fn sign_job_cancel_requested(job_id: &str) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .get(job_id)
         .map(|j| j.cancel_requested)
-        .unwrap_or(false)
+        // Missing = purged (device deleted) mid-sign: stop at the
+        // next checkpoint instead of signing for a gone device.
+        .unwrap_or(true)
 }
 
 /// Drop sign jobs for a deleted device (memory, DB rows, dirs).
@@ -1858,11 +2012,24 @@ fn sign_job_db() -> Option<sqlx::SqlitePool> {
     SIGN_JOB_STATE.get().map(|state| state.db.clone())
 }
 
-/// Write-through upsert of the in-memory snapshot. Persistence
-/// failure only warns: the job still runs from memory (pre-010
-/// behaviour) rather than failing the client's sign request.
-async fn persist_sign_job(job_id: &str) {
-    let Some(db) = sign_job_db() else { return };
+/// Serializes snapshot+write (and deletes) for sign-job rows:
+/// without it a slow earlier persist (status=running) can land
+/// after a later one (cancelled/done) and resurrect the job on
+/// restart, and a persist racing a delete can re-insert a purged
+/// row. Snapshot is taken inside the lock, so the last writer
+/// always writes the newest in-memory state.
+fn sign_job_persist_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Write-through upsert of the in-memory snapshot. Returns false
+/// when the row could not be written (or the job is already
+/// gone); creation paths must not answer 202 for a job a restart
+/// would lose. Transition paths only warn, as before.
+async fn persist_sign_job(job_id: &str) -> bool {
+    let Some(db) = sign_job_db() else { return false };
+    let _persist_guard = sign_job_persist_lock().lock().await;
     // Scope the guard: it must not live across the await below or
     // every handler future awaiting this stops being Send.
     let job = {
@@ -1872,7 +2039,7 @@ async fn persist_sign_job(job_id: &str) {
             .get(job_id)
             .cloned()
     };
-    let Some(job) = job else { return };
+    let Some(job) = job else { return false };
     let error = job.error.as_ref().map(|e| e.to_string());
     let result = sqlx::query(
         "INSERT INTO sign_jobs (id, status, error, bundle_id, created_at, \
@@ -1897,16 +2064,23 @@ async fn persist_sign_job(job_id: &str) {
     .bind(&job.cache_key)
     .execute(&db)
     .await;
-    if let Err(e) = result {
-        warn!(
-            "API sign job {} persist failed: {e}",
-            auth::mask_tail(job_id)
-        );
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            warn!(
+                "API sign job {} persist failed: {e}",
+                auth::mask_tail(job_id)
+            );
+            false
+        }
     }
 }
 
 async fn delete_persisted_sign_jobs(ids: &[String]) {
     let Some(db) = sign_job_db() else { return };
+    // Same lock as persist: a delete must not be overtaken by an
+    // in-flight upsert of the same row (see persist lock above).
+    let _persist_guard = sign_job_persist_lock().lock().await;
     for id in ids {
         if let Err(e) = sqlx::query("DELETE FROM sign_jobs WHERE id = ?")
             .bind(id)
@@ -1930,9 +2104,22 @@ async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) {
 pub async fn init_sign_jobs(state: &AppState) {
     let _ = SIGN_JOB_STATE.set(state.clone());
     use sqlx::Row;
+    // Bound the restore: a tampered/imported table must not load
+    // (or resume) unbounded jobs into memory. Keep the newest
+    // 4096 rows; older dirs age out via orphan cleanup.
+    if let Err(e) = sqlx::query(
+        "DELETE FROM sign_jobs WHERE id NOT IN \
+         (SELECT id FROM sign_jobs ORDER BY created_at DESC LIMIT 4096)",
+    )
+    .execute(&state.db)
+    .await
+    {
+        warn!("Sign job restore prune failed: {e}");
+    }
     let rows = match sqlx::query(
         "SELECT id, status, error, bundle_id, created_at, kind, udid, \
-         confirm_cert_risk, cancel_requested, cache_key FROM sign_jobs",
+         confirm_cert_risk, cancel_requested, cache_key FROM sign_jobs \
+         ORDER BY created_at ASC LIMIT 4096",
     )
     .fetch_all(&state.db)
     .await
@@ -1948,6 +2135,10 @@ pub async fn init_sign_jobs(state: &AppState) {
     let mut expired_ids: Vec<String> = Vec::new();
     let mut expired_dirs: Vec<PathBuf> = Vec::new();
     let mut restored = 0usize;
+    // Resume obeys the same admission caps as new jobs (8 total,
+    // 2 per device); excess jobs fail explicitly instead of all
+    // spawning at once after a restart.
+    let mut resume_per_udid: HashMap<String, usize> = HashMap::new();
     for row in rows {
         let id: String = row.get("id");
         // Only ids this server minted (uuid v4) may derive paths.
@@ -1975,7 +2166,14 @@ pub async fn init_sign_jobs(state: &AppState) {
             .and_then(|text| serde_json::from_str(&text).ok());
         let cancel_requested: bool = row.get::<i64, _>("cancel_requested") != 0;
         let confirm_cert_risk: bool = row.get::<i64, _>("confirm_cert_risk") != 0;
-        let cache_key: Option<String> = row.get("cache_key");
+        // Restored keys are untrusted input: only the minted
+        // digest shape may derive paths, and even a well-shaped
+        // key from before UDID-keying must not be reused for a
+        // resumed sign (it could serve another device's package),
+        // so resumed jobs recompute theirs in sign_ipa_guarded.
+        let cache_key: Option<String> = row
+            .get::<Option<String>, _>("cache_key")
+            .filter(|k| valid_sign_cache_key(k));
         let terminal = matches!(status, "done" | "failed" | "cancelled");
         if terminal && now - created_at >= SIGN_JOB_RETENTION_SECS {
             expired_ids.push(id);
@@ -1995,18 +2193,40 @@ pub async fn init_sign_jobs(state: &AppState) {
                 expired_dirs.push(dir.clone());
             }
             "queued" | "running" => {
-                let input = if kind == "sidebridge" {
-                    sidebridge_ipa_path(state)
-                } else {
-                    dir.join("input.ipa")
-                };
-                if input.exists() {
+                // Only the job's own input snapshot may resume:
+                // a SideBridge job must not sign whatever version
+                // the stored IPA has since been replaced with.
+                let input = dir.join("input.ipa");
+                let age = now - created_at;
+                let who = row
+                    .get::<Option<String>, _>("udid")
+                    .unwrap_or_else(|| "management".to_string());
+                if age < -300 || age > 2 * 3600 {
+                    // Stale job: never auto-resume (a persisted
+                    // confirm_cert_risk would revoke a certificate
+                    // long after the user confirmed), ask to
+                    // resubmit with fresh confirmation.
+                    status = "failed";
+                    error = Some(json!({
+                        "code": "job_expired",
+                        "message": "签名任务已过期（服务器重启后超过 2 小时未恢复），请重新提交签名",
+                    }));
+                } else if resume.len() >= 8
+                    || resume_per_udid.get(&who).copied().unwrap_or(0) >= 2
+                {
+                    status = "failed";
+                    error = Some(json!({
+                        "code": "sign_queue_full",
+                        "message": "服务器重启后恢复的签名任务已达上限，请重新提交签名",
+                    }));
+                } else if input.exists() {
                     status = "queued";
+                    *resume_per_udid.entry(who).or_insert(0) += 1;
                     resume.push((
                         id.clone(),
                         input,
                         dir.clone(),
-                        cache_key.clone(),
+                        None,
                         confirm_cert_risk,
                     ));
                 } else {
@@ -2087,8 +2307,17 @@ pub(crate) enum InflightState {
 }
 
 struct InflightEntry {
+    /// Identity of this leader generation: a guard may only
+    /// remove/decrement the entry it belongs to, never a newer
+    /// leader's entry under the same key.
+    id: u64,
     followers: usize,
     tx: tokio::sync::watch::Sender<InflightState>,
+}
+
+fn next_inflight_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
 fn sign_inflight() -> &'static Mutex<HashMap<String, InflightEntry>> {
@@ -2098,6 +2327,7 @@ fn sign_inflight() -> &'static Mutex<HashMap<String, InflightEntry>> {
 
 pub(crate) struct SignInflightGuard {
     key: String,
+    entry_id: u64,
     pub leader: bool,
     rx: tokio::sync::watch::Receiver<InflightState>,
     finished: bool,
@@ -2114,6 +2344,7 @@ pub(crate) fn register_sign_inflight(key: String, confirm_cert_risk: bool) -> Si
             entry.followers += 1;
             SignInflightGuard {
                 key,
+                entry_id: entry.id,
                 leader: false,
                 rx: entry.tx.subscribe(),
                 finished: false,
@@ -2122,9 +2353,18 @@ pub(crate) fn register_sign_inflight(key: String, confirm_cert_risk: bool) -> Si
         }
         None => {
             let (tx, rx) = tokio::sync::watch::channel(InflightState::Running);
-            map.insert(key.clone(), InflightEntry { followers: 0, tx });
+            let entry_id = next_inflight_id();
+            map.insert(
+                key.clone(),
+                InflightEntry {
+                    id: entry_id,
+                    followers: 0,
+                    tx,
+                },
+            );
             SignInflightGuard {
                 key,
+                entry_id,
                 leader: true,
                 rx,
                 finished: false,
@@ -2150,8 +2390,10 @@ impl SignInflightGuard {
             Err(e) => InflightState::Failed(auth::redact_sensitive(e)),
         };
         let mut map = sign_inflight().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = map.remove(&self.key) {
-            let _ = entry.tx.send(state);
+        if map.get(&self.key).map(|e| e.id) == Some(self.entry_id) {
+            if let Some(entry) = map.remove(&self.key) {
+                let _ = entry.tx.send(state);
+            }
         }
     }
 
@@ -2164,6 +2406,7 @@ impl SignInflightGuard {
         match map.get_mut(&self.key) {
             Some(entry) => {
                 entry.followers += 1;
+                self.entry_id = entry.id;
                 self.rx = entry.tx.subscribe();
                 self.leader = false;
                 self.finished = false;
@@ -2171,9 +2414,14 @@ impl SignInflightGuard {
             }
             None => {
                 let (tx, rx) = tokio::sync::watch::channel(InflightState::Running);
+                self.entry_id = next_inflight_id();
                 map.insert(
                     self.key.clone(),
-                    InflightEntry { followers: 0, tx },
+                    InflightEntry {
+                        id: self.entry_id,
+                        followers: 0,
+                        tx,
+                    },
                 );
                 self.rx = rx;
                 self.leader = true;
@@ -2226,7 +2474,9 @@ impl Drop for SignInflightGuard {
     fn drop(&mut self) {
         let mut map = sign_inflight().lock().unwrap_or_else(|p| p.into_inner());
         if self.leader {
-            if !self.finished {
+            if !self.finished
+                && map.get(&self.key).map(|e| e.id) == Some(self.entry_id)
+            {
                 if let Some(entry) = map.remove(&self.key) {
                     let _ = entry
                         .tx
@@ -2234,7 +2484,9 @@ impl Drop for SignInflightGuard {
                 }
             }
         } else if let Some(entry) = map.get_mut(&self.key) {
-            entry.followers = entry.followers.saturating_sub(1);
+            if entry.id == self.entry_id {
+                entry.followers = entry.followers.saturating_sub(1);
+            }
         }
     }
 }
@@ -2419,7 +2671,18 @@ async fn read_field_capped(
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        match field.chunk().await {
+        // Idle timeout: a slow-drip field must not hold the
+        // caller's sign slot indefinitely.
+        let chunk = match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            field.chunk(),
+        )
+        .await
+        {
+            Ok(chunk) => chunk,
+            Err(_) => return Err("field upload timed out".to_string()),
+        };
+        match chunk {
             Ok(Some(chunk)) => {
                 if out.len() + chunk.len() > cap {
                     return Err(format!("field exceeds {cap} bytes"));
@@ -2471,13 +2734,39 @@ async fn sign(
     let mut ipa_path: Option<PathBuf> = None;
     let mut confirm_cert_risk = false;
     let mut field_count = 0usize;
+    // The reserved slot is held for the whole upload: bound both
+    // idle time (per field/chunk below) and total upload time so
+    // slow uploads cannot occupy the queue indefinitely.
+    let upload_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
     loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => {
+        if tokio::time::Instant::now() >= upload_deadline {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_timeout",
+                "上传超时，请重试",
+            );
+        }
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            multipart.next_field(),
+        )
+        .await;
+        let field = match next {
+            Ok(Ok(Some(f))) => f,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
                 return bad_request(format!("multipart error: {e}"));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return api_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "upload_timeout",
+                    "上传超时，请重试",
+                );
             }
         };
         field_count += 1;
@@ -2508,7 +2797,33 @@ async fn sign(
                 use tokio::io::AsyncWriteExt;
                 let mut written: usize = 0;
                 loop {
-                    match field.chunk().await {
+                    if tokio::time::Instant::now() >= upload_deadline {
+                        drop(file);
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                        return api_error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "upload_timeout",
+                            "上传超时，请重试",
+                        );
+                    }
+                    let chunk = match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        field.chunk(),
+                    )
+                    .await
+                    {
+                        Ok(chunk) => chunk,
+                        Err(_) => {
+                            drop(file);
+                            let _ = tokio::fs::remove_dir_all(&dir).await;
+                            return api_error(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "upload_timeout",
+                                "上传超时，请重试",
+                            );
+                        }
+                    };
+                    match chunk {
                         Ok(Some(chunk)) => {
                             written += chunk.len();
                             if written > SIGN_UPLOAD_LIMIT {
@@ -2598,9 +2913,12 @@ async fn sign(
     // concurrent/duplicate request never queues behind the first sign
     // only to hit portal_busy.
     let cache_key =
-        ipa_cache_key(&account_row.apple_id, account_row.team_id.as_deref(), &ipa_path).await;
-    if let Some(key) = &cache_key {
-        if let Some(bundle_id) = sign_cache_hit(&state, key, &dir).await {
+        ipa_cache_key(&account_row.apple_id, account_row.team_id.as_deref(), udid.as_deref(), &ipa_path).await;
+    // No stored team = no stable cache identity (see
+    // sign_ipa_guarded); the key still dedupes in-flight below.
+    if account_row.team_id.is_some() {
+        if let Some(key) = &cache_key {
+            if let Some(bundle_id) = sign_cache_hit(&state, key, &dir).await {
             // Cache hits copy a full package per request and the
             // job dir is retained 24h: they count against the
             // hourly quota or the disk fills with copies.
@@ -2626,12 +2944,24 @@ async fn sign(
                     },
                 );
             }
-            persist_sign_job(&job_id).await;
+            if !persist_sign_job(&job_id).await {
+                sign_jobs()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&job_id);
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "签名任务落库失败，请重试",
+                );
+            }
             return (
                 StatusCode::ACCEPTED,
                 Json(json!({ "jobId": job_id, "status": "done", "cached": true })),
             )
                 .into_response();
+            }
         }
     }
 
@@ -2691,7 +3021,20 @@ async fn sign(
             },
         );
     }
-    persist_sign_job(&job_id).await;
+    if !persist_sign_job(&job_id).await {
+        // No 202 for a job a restart would lose; dropping the
+        // inflight guard notifies followers as a leader failure.
+        sign_jobs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "签名任务落库失败，请重试",
+        );
+    }
     info!("API sign job {} queued", auth::mask_tail(&job_id));
     tokio::spawn(run_sign_job(
         state,
@@ -2709,6 +3052,29 @@ async fn sign(
         .into_response()
 }
 
+/// Atomically apply a worker transition unless cancellation was
+/// requested (or the job was purged): check-then-set in separate
+/// lock acquisitions let a cancel landing in between be
+/// overwritten by running/done. On cancel the job is settled as
+/// cancelled here; returns whether the transition applied.
+fn transition_job_unless_cancelled(
+    job_id: &str,
+    update: impl FnOnce(&mut SignJob),
+) -> bool {
+    let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+    match jobs.get_mut(job_id) {
+        Some(job) if !job.cancel_requested => {
+            update(job);
+            true
+        }
+        Some(job) => {
+            job.status = "cancelled";
+            false
+        }
+        None => false,
+    }
+}
+
 async fn run_sign_job(
     state: AppState,
     job_id: String,
@@ -2717,15 +3083,17 @@ async fn run_sign_job(
     mut inflight: Option<SignInflightGuard>,
     cache_key: Option<String>,
 ) {
-    if sign_job_cancel_requested(&job_id) {
-        set_job_persist(&job_id, |j| j.status = "cancelled").await;
+    if !transition_job_unless_cancelled(&job_id, |j| j.status = "running") {
+        // Cancelled while queued (or purged): never resurrect to
+        // running, never sign.
+        persist_sign_job(&job_id).await;
         if let Some(guard) = inflight.as_mut() {
             guard.finish(&Err("sign_cancelled".to_string()));
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return;
     }
-    set_job_persist(&job_id, |j| j.status = "running").await;
+    persist_sign_job(&job_id).await;
     let job = get_job(&job_id);
     let confirm_cert_risk = job.as_ref().map(|j| j.confirm_cert_risk).unwrap_or(false);
     let rate = job.as_ref().map(|j| {
@@ -2740,6 +3108,7 @@ async fn run_sign_job(
     });
     // Self-resign always really signs; only plain uploads may reuse a
     // cached signed package.
+    let job_udid = job.as_ref().and_then(|j| j.udid.clone());
     let use_cache = job.map(|j| j.kind != "sidebridge").unwrap_or(true);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20 * 60),
@@ -2753,6 +3122,7 @@ async fn run_sign_job(
             Some(&job_id),
             cache_key,
             rate,
+            job_udid.as_deref(),
         ),
     )
     .await
@@ -2762,8 +3132,14 @@ async fn run_sign_job(
     }
     match result {
         Ok(bundle_id) => {
-            if sign_job_cancel_requested(&job_id) {
-                set_job_persist(&job_id, |j| j.status = "cancelled").await;
+            // Atomic done-vs-cancel: a cancel landing after the
+            // sign finished must still win over done/downloadable.
+            let applied = transition_job_unless_cancelled(&job_id, |j| {
+                j.status = "done";
+                j.bundle_id = Some(bundle_id.clone());
+            });
+            persist_sign_job(&job_id).await;
+            if !applied {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
                 return;
             }
@@ -2772,11 +3148,6 @@ async fn run_sign_job(
                 auth::mask_tail(&job_id)
             );
             record_sb_resign(&state, &job_id, &bundle_id).await;
-            set_job_persist(&job_id, |j| {
-                j.status = "done";
-                j.bundle_id = Some(bundle_id);
-            })
-            .await;
         }
         Err(message) if message == "sign_cancelled" => {
             set_job_persist(&job_id, |j| j.status = "cancelled").await;
@@ -2786,11 +3157,14 @@ async fn run_sign_job(
             warn!("API sign job {} failed: {}", auth::mask_tail(&job_id), auth::redact_sensitive(&message));
             let (_, code) = map_portal_error(&message);
             let message = auth::redact_sensitive(&message);
-            set_job_persist(&job_id, |j| {
+            let applied = transition_job_unless_cancelled(&job_id, |j| {
                 j.status = "failed";
                 j.error = Some(json!({ "code": code, "message": message }));
-            })
-            .await;
+            });
+            persist_sign_job(&job_id).await;
+            if !applied {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
         }
     }
 }
@@ -2823,7 +3197,7 @@ async fn cert_full_without_own_cert(state: &AppState) -> Result<bool, Response> 
             }
         }
     }
-    let _portal_guard = auth::acquire_portal_lock()
+    let _portal_guard = acquire_portal_lock()
         .await
         .map_err(|_| auth::portal_busy_response())?;
     let Ok(Some((row, encrypted_spd))) = first_account(state).await else {
@@ -2860,10 +3234,25 @@ fn same_cst_day(a: i64, b: i64) -> bool {
     day(a) == day(b)
 }
 
-/// sha256 of account + team + IPA bytes: 同包同团队多设备只签一次；
-/// 换团队/换包不命中。profile 覆盖团队已注册设备，新设备注册后
-/// clear_portal_caches 会清掉缓存，不会拿旧 profile 糊弄新设备。
-pub(crate) async fn ipa_cache_key(apple_id: &str, team_id: Option<&str>, ipa_path: &PathBuf) -> Option<String> {
+/// A sign-cache key is only ever a sha256 hex digest minted by
+/// ipa_cache_key. Anything else (e.g. a tampered cache_key column
+/// restored from the DB, "../../...") must never be joined onto
+/// the cache directory: the commit-failure path recursively
+/// deletes that directory.
+pub(crate) fn valid_sign_cache_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// sha256 of account + team + target UDID + IPA bytes. The UDID is
+/// part of the key: a package signed for one device must never be
+/// served from cache to another (its profile may not cover that
+/// device, and cross-device reuse leaks signing state).
+pub(crate) async fn ipa_cache_key(
+    apple_id: &str,
+    team_id: Option<&str>,
+    target_udid: Option<&str>,
+    ipa_path: &PathBuf,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(ipa_path).await.ok()?;
@@ -2871,6 +3260,8 @@ pub(crate) async fn ipa_cache_key(apple_id: &str, team_id: Option<&str>, ipa_pat
     hasher.update(apple_id.as_bytes());
     hasher.update([0u8]);
     hasher.update(team_id.unwrap_or("").as_bytes());
+    hasher.update([0u8]);
+    hasher.update(target_udid.unwrap_or("").trim().to_uppercase().as_bytes());
     hasher.update([0u8]);
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -2903,6 +3294,9 @@ async fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<String> {
+    if !valid_sign_cache_key(key) {
+        return None;
+    }
     let generation = sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst);
     let cache_dir = sign_cache_dir(state).join(key);
     let signed_at: i64 = tokio::fs::read_to_string(cache_dir.join("signed_at.txt"))
@@ -2953,6 +3347,7 @@ pub(crate) async fn sign_ipa_guarded(
     job_id: Option<&str>,
     precomputed_cache_key: Option<String>,
     rate: Option<(Option<String>, &'static str)>,
+    target_udid: Option<&str>,
 ) -> Result<String, String> {
     let cancelled = || job_id.map(sign_job_cancel_requested).unwrap_or(false);
     if cancelled() {
@@ -2963,15 +3358,41 @@ pub(crate) async fn sign_ipa_guarded(
         .map_err(|_| "failed to load account".to_string())?
         .ok_or_else(|| "not_logged_in: no Apple ID account stored".to_string())?;
 
-    // Callers that already hashed the package for dedupe pass the
-    // key in; hashing a 512MB IPA twice per sign is waste.
-    let cache_key = match precomputed_cache_key {
-        Some(key) => Some(key),
-        None => ipa_cache_key(&row.apple_id, row.team_id.as_deref(), ipa_path).await,
+    // The precomputed key was minted under the account/team seen
+    // at admission; the executing account may differ (primary
+    // switched while queued), and the key carries no identity to
+    // check against. Recompute under the executing row instead of
+    // serving/committing another account's cached package. With
+    // no stored team there is no stable team identity to key on,
+    // so caching is skipped rather than keyed on an empty team.
+    let _ = precomputed_cache_key;
+    let cache_key = match row.team_id.as_deref() {
+        Some(_) => {
+            ipa_cache_key(&row.apple_id, row.team_id.as_deref(), target_udid, ipa_path).await
+        }
+        None => None,
     };
     if use_cache {
         if let Some(key) = &cache_key {
             if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+                // A follower admitted without recording quota
+                // (only the leader recorded) must record it for
+                // this cache copy, same as the Done path below.
+                let is_follower = inflight
+                    .as_deref()
+                    .map(|g| !g.leader)
+                    .unwrap_or(false);
+                if is_follower {
+                    if let Some((udid, kind)) = &rate {
+                        if record_sign_rate(udid.as_deref(), kind).is_err() {
+                            let _ =
+                                tokio::fs::remove_file(dir.join("signed.ipa")).await;
+                            return Err(
+                                "rate_limited: 签名太频繁，稍后再试".to_string()
+                            );
+                        }
+                    }
+                }
                 return Ok(bundle_id);
             }
         }
@@ -3060,7 +3481,7 @@ pub(crate) async fn sign_ipa_guarded(
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
-    let _portal_guard = auth::acquire_portal_lock()
+    let _portal_guard = acquire_portal_lock()
         .await
         .map_err(|e| e.to_string())?;
     if cancelled() {
@@ -3089,7 +3510,16 @@ pub(crate) async fn sign_ipa_guarded(
         .list_teams()
         .await
         .map_err(|e| format!("list teams: {e}"))?;
-    let team = pick_team(teams, row.team_id.as_deref());
+    if row.team_id.is_some()
+        && !teams.iter().any(|t| Some(&t.team_id) == row.team_id.as_ref())
+    {
+        return Err(
+            "team_not_found: 账号保存的团队已不在该 Apple ID 下，请重新登录选择团队"
+                .to_string(),
+        );
+    }
+    let team = pick_team_checked(teams, row.team_id.as_deref());
+    let actual_team_id = team.as_ref().map(|t| t.team_id.clone());
 
     let db_storage = DbStorage::load(
         state.db.clone(),
@@ -3153,6 +3583,13 @@ pub(crate) async fn sign_ipa_guarded(
         // and drop everything cached under the old certificate set.
         clear_portal_caches(state);
     }
+    // Commit only under the team that actually signed; the key
+    // was minted from the stored preference, so any mismatch
+    // (should not happen after the checked pick) skips caching
+    // instead of poisoning another team's entry.
+    let cache_key = cache_key.filter(|_| {
+        row.team_id.is_some() && row.team_id == actual_team_id
+    });
     if let Some(key) = &cache_key {
         let cache_dir = sign_cache_dir(state).join(key);
         // Commit protocol: signed_at.txt is written last and only
@@ -3477,6 +3914,20 @@ async fn resign_sb(
             format!("create job dir: {e}"),
         );
     }
+    // Snapshot the stored IPA into the job dir: the stored file
+    // may be replaced with another version before this job runs
+    // or resumes after a restart, and the job must sign the
+    // version it was created for, never whatever is current then.
+    let snapshot_path = dir.join("input.ipa");
+    if let Err(e) = tokio::fs::copy(&ipa_path, &snapshot_path).await {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("snapshot SideBridge IPA: {e}"),
+        );
+    }
+    let ipa_path = snapshot_path;
     // Duplicate concurrent self-resigns dedupe via the registry.
     let account_row = match first_account(&state).await {
         Ok(Some((row, _))) => Some(row),
@@ -3484,7 +3935,7 @@ async fn resign_sb(
     };
     let inflight_key = match &account_row {
         Some(row) => {
-            ipa_cache_key(&row.apple_id, row.team_id.as_deref(), &ipa_path)
+            ipa_cache_key(&row.apple_id, row.team_id.as_deref(), udid.as_deref(), &ipa_path)
                 .await
                 .unwrap_or_else(|| format!("job:{job_id}"))
         }
@@ -3516,7 +3967,18 @@ async fn resign_sb(
             },
         );
     }
-    persist_sign_job(&job_id).await;
+    if !persist_sign_job(&job_id).await {
+        sign_jobs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "签名任务落库失败，请重试",
+        );
+    }
     info!(
         "API SideBridge resign job {} queued",
         auth::mask_tail(&job_id)
@@ -3549,6 +4011,9 @@ mod range_tests {
         assert_eq!(parse_range(Some("bytes=0-999"), 100), Some(Ok((0, 99))));
         assert_eq!(parse_range(Some("bytes=100-"), 100), Some(Err(())));
         assert_eq!(parse_range(Some("bytes=0-1,3-4"), 100), None);
+        // Malformed resume ranges must not fall back to full body.
+        assert_eq!(parse_range(Some("bytes=1-2,3-4"), 100), Some(Err(())));
+        assert_eq!(parse_range(Some("bytes=1-abc"), 100), Some(Err(())));
         assert_eq!(parse_range(Some("items=0-9"), 100), None);
         // Whitespace around the dash still parses as a range (a
         // full-body fallback would bypass install accounting).
@@ -3614,6 +4079,7 @@ mod entitlement_tests {
             ]),
             &caps(),
             true,
+            true,
         );
         // Push mapped, app-groups capability rides along.
         assert_eq!(enable, vec!["PUSH_NOTIFICATIONS", "APP_GROUPS"]);
@@ -3621,6 +4087,20 @@ mod entitlement_tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("ICLOUD") && warnings[0].contains("免费团队不支持"));
         assert!(warnings[1].contains("无对应 capability"));
+    }
+
+    #[test]
+    fn plan_paid_team_not_free_blocked() {
+        let (enable, warnings) = plan_capabilities(
+            &keys(&["com.apple.developer.icloud-services"]),
+            &caps(),
+            false,
+            false,
+        );
+        assert_eq!(enable, vec!["ICLOUD"]);
+        // Settings-bearing capability: explicit settings warning.
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("settings"));
     }
 
     #[test]
@@ -3632,6 +4112,7 @@ mod entitlement_tests {
                 "com.apple.security.application-groups",
             ]),
             &caps(),
+            true,
             true,
         );
         assert!(enable.is_empty());

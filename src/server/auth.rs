@@ -762,7 +762,14 @@ pub async fn validate_anisette_url_resolved(raw: &str) -> Result<String, String>
     }
     for ip in &addrs {
         let private = match ip {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+            // is_private() misses CGNAT 100.64.0.0/10 — the
+            // tailnet range — so a hostname resolving there
+            // reached tailnet devices despite the SSRF guard.
+            IpAddr::V4(v4) => {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+            }
             IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
         };
         if private
@@ -1091,6 +1098,17 @@ pub fn rate_limit_record(key: &str) {
     rate_limit_record_failure(key);
 }
 
+static KDF_INFLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct KdfInflightGuard;
+
+impl Drop for KdfInflightGuard {
+    fn drop(&mut self) {
+        KDF_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Bounded KDF execution: at most 2 password derivations run at
 /// once, always on a blocking thread, never on an async worker.
 pub async fn kdf_blocking<T, F>(f: F) -> Result<T, String>
@@ -1100,8 +1118,15 @@ where
 {
     static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let sem = SEM.get_or_init(|| tokio::sync::Semaphore::new(2));
-    // Bounded queue: an unbounded wait would pile up futures
-    // holding password copies behind two running derivations.
+    // Bounded queue, in count as well as time: a timeout alone
+    // still lets unlimited futures (each holding a password copy)
+    // pile up behind two running derivations for 15s. Excess
+    // callers fail closed immediately instead of queueing.
+    if KDF_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 10 {
+        KDF_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return Err("kdf queue full".to_string());
+    }
+    let _inflight = KdfInflightGuard;
     let _permit = tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire())
         .await
         .map_err(|_| "kdf queue timeout".to_string())?
@@ -1129,13 +1154,23 @@ pub fn rate_limit_record_failure(key: &str) {
     }
 }
 
-/// …and clear the bucket on success.
+/// …and refund the reservation on success. Only the caller's
+/// own (most recent) entry is removed, never the whole bucket:
+/// buckets are keyed by client IP, so clearing everything let a
+/// successful login from a shared NAT/tailnet address wipe an
+/// attacker's recorded failures from the same address and reset
+/// their guessing budget. Prior failures stay until they age out.
 pub fn rate_limit_clear(key: &str) {
-    shard_for(key)
+    let mut map = shard_for(key)
         .1
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(key);
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = map.get_mut(key) {
+        entry.pop();
+        if entry.is_empty() {
+            map.remove(key);
+        }
+    }
 }
 
 #[cfg(test)]

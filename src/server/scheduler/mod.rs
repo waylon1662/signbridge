@@ -7,6 +7,32 @@ use crate::server::{
     state::{AppState, JobKind, JobRequest},
 };
 
+/// Jobs currently executing (including retry backoff). The
+/// shutdown path waits for this to drain instead of exiting
+/// mid-sign; queued-but-not-started jobs stay queued in the DB
+/// and are failed as orphans on next start, as before.
+static ACTIVE_JOBS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn active_jobs() -> usize {
+    ACTIVE_JOBS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+struct ActiveJobGuard;
+
+impl ActiveJobGuard {
+    fn new() -> Self {
+        ACTIVE_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub async fn run_scheduler(state: AppState) {
     let interval_secs = state.config.scheduler.interval_hours * 3600;
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -84,6 +110,7 @@ async fn check_and_enqueue(state: &AppState) {
             &device.ip,
             device.mdns_ip.as_deref(),
             &pairing_bytes,
+            &device.udid,
         )
         .await
         {
@@ -196,6 +223,29 @@ async fn check_and_enqueue(state: &AppState) {
             }
         };
 
+        // The snapshot is stale by now (device verification can
+        // take minutes): if refresh was disabled, or the app was
+        // re-pointed at another account/device, do not enqueue.
+        // Deletion itself is also fenced atomically in
+        // db::insert_job; this covers the disable/re-point cases
+        // a conditional insert cannot see.
+        match db::get_app(&state.db, &app.id).await {
+            Ok(Some(current))
+                if current.refresh_enabled
+                    && current.account_id.as_deref() == Some(account_id.as_str())
+                    && current.device_id == app.device_id => {}
+            Ok(_) => {
+                info!(
+                    "Scheduler: app {} changed or refresh disabled during verification, skipping",
+                    app.id
+                );
+                continue;
+            }
+            Err(e) => {
+                error!("Scheduler: failed to re-check app {}: {e}", app.id);
+                continue;
+            }
+        }
         if let Some(existing) = db::active_job_for_app(&state.db, &app.id).await {
             info!("Scheduler: refresh already queued for app {} ({existing}), skipping", app.id);
             continue;
@@ -306,6 +356,7 @@ async fn execute_job(
     mut permit: tokio::sync::OwnedSemaphorePermit,
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
+    let _active_guard = ActiveJobGuard::new();
     let job_id = &req.job_id;
     info!(
         "Running job {job_id} ({:?})",
