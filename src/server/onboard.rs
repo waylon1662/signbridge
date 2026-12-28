@@ -25,7 +25,16 @@
 //! (sign state + package download only, returned by both the
 //! code-verification and pairing-upload responses), and a
 //! download-only install token that is not the session token. The
-//! helper polls GET /onboard/api/state and downloads
+//! Known-device recovery (SB-X-01/SB-HIST-01): a pairing code
+//! alone can never overwrite a known device, and a code-only
+//! first registration lands unverified until an administrator
+//! confirms it. Overwriting a known (or pending) device requires
+//! a verified administrator credential (`X-Helper-Admin-Token`
+//! or portal login) plus explicit recovery confirmation bound to
+//! the session and UDID (`X-Recover-Known-Device: 1` +
+//! `X-Recover-Udid: <UDID>`, or JSON `recoverKnownDevice` /
+//! `recoverUdid`); recovery revokes the old device token and is
+//! audit-logged. The helper polls GET /onboard/api/state and downloads
 //! GET /onboard/api/helper/app.ipa, both with X-Helper-Token;
 //! /onboard/api/helper/state and /onboard/api/helper/download are
 //! kept as aliases of the same handlers.
@@ -73,6 +82,7 @@ pub fn router(state: AppState) -> Router {
             "/device/pairing",
             post(upload_pairing_json).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
+        .route("/onboard/api/pairing/confirm", post(confirm_pairing))
         .route("/onboard/api/state", get(session_state))
         .route("/onboard/api/register-team", post(register_team))
         .route("/onboard/api/device-token", post(issue_token))
@@ -108,11 +118,14 @@ struct Session {
     sign_started_at: Option<i64>,
     helper_token_version: i64,
     install_token_version: i64,
+    pairing_authorization: Option<String>,
+    pairing_authorized_udid: Option<String>,
 }
 
 const SESSION_COLS: &str = "id, step, udid, device_name, bundle_id, \
      error, created_at, pairing_uploaded_at, code_verified_at, code_used_at, \
-     signed_version, sign_started_at, helper_token_version, install_token_version";
+     signed_version, sign_started_at, helper_token_version, install_token_version, \
+     pairing_authorization, pairing_authorized_udid";
 
 fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
     Session {
@@ -130,6 +143,11 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
         sign_started_at: row.try_get("sign_started_at").ok().flatten(),
         helper_token_version: row.try_get("helper_token_version").unwrap_or(1),
         install_token_version: row.try_get("install_token_version").unwrap_or(1),
+        pairing_authorization: row.try_get("pairing_authorization").ok().flatten(),
+        pairing_authorized_udid: row
+            .try_get("pairing_authorized_udid")
+            .ok()
+            .flatten(),
     }
 }
 
@@ -764,9 +782,14 @@ async fn helper_state(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Err(resp) => return resp,
     };
     // Scoped view only: no Apple ID, no install/session tokens.
+    let pairing_verified_value = match &session.udid {
+        Some(udid) => pairing_verified(&state, udid).await,
+        None => false,
+    };
     Json(json!({
         "step": session.step,
         "pairingStatus": pairing_status(&session),
+        "pairingVerified": pairing_verified_value,
         "signed": session.step == "signed",
         "bundleId": session.bundle_id,
         "deviceName": session.device_name,
@@ -812,6 +835,115 @@ struct PairingUploadRequest {
     device_name: Option<String>,
     #[serde(default)]
     code: Option<String>,
+    /// Explicit known-device recovery confirmation (SB-X-01).
+    /// Only honoured together with a verified administrator
+    /// credential and a `recoverUdid` matching the upload UDID.
+    #[serde(default)]
+    recover_known_device: bool,
+    #[serde(default)]
+    recover_udid: Option<String>,
+}
+
+/// Verified administrator identity for pairing uploads.
+#[derive(Clone)]
+enum PairingAdmin {
+    HelperAdmin(String),
+    Portal,
+}
+
+impl PairingAdmin {
+    fn actor(&self) -> (&'static str, Option<&str>) {
+        match self {
+            PairingAdmin::HelperAdmin(id) => ("helper_admin", Some(id.as_str())),
+            PairingAdmin::Portal => ("portal_admin", None),
+        }
+    }
+    fn rate_key(&self) -> String {
+        match self {
+            PairingAdmin::HelperAdmin(id) => format!("helper-admin:{id}"),
+            PairingAdmin::Portal => "portal".to_string(),
+        }
+    }
+}
+
+/// Authorization presented with one pairing upload.
+#[derive(Clone, Default)]
+struct PairingUploadAuth {
+    admin: Option<PairingAdmin>,
+    recover_confirmed: bool,
+    recover_udid: Option<String>,
+}
+
+/// Resolve the administrator credential on a pairing upload.
+/// A presented `X-Helper-Admin-Token` must verify — an invalid
+/// one fails closed instead of silently degrading to code-only.
+/// Without it, a portal login (built-in admin, trusted-proxy
+/// identity, or the management channel, exactly as
+/// `portal_logged_in` defines it) counts; anything else is
+/// code-only and can never overwrite a known device.
+async fn resolve_pairing_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<PairingAdmin>, Response> {
+    if headers.contains_key("x-helper-admin-token") {
+        let id = helper::require_helper_admin(state, headers).await?;
+        return Ok(Some(PairingAdmin::HelperAdmin(id)));
+    }
+    if auth::portal_logged_in(headers).await {
+        return Ok(Some(PairingAdmin::Portal));
+    }
+    Ok(None)
+}
+
+fn recover_confirmation_from_headers(headers: &HeaderMap) -> (bool, Option<String>) {
+    let confirmed = headers
+        .get("x-recover-known-device")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false);
+    let udid = headers
+        .get("x-recover-udid")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (confirmed, udid)
+}
+
+/// True when every stored pairing for `udid` is verified and at
+/// least one exists. Code-only first registrations are stored
+/// unverified (SB-HIST-01) and must be administrator-confirmed
+/// (or replaced by a trusted upload) before token issuance,
+/// team registration or signing.
+async fn pairing_verified(state: &AppState, udid: &str) -> bool {
+    let counts: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM device_pairings WHERE udid = ? AND verified = 1), \
+           (SELECT COUNT(*) FROM device_pairings WHERE udid = ? AND verified = 0)",
+    )
+    .bind(udid)
+    .bind(udid)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    matches!(counts, Some((verified, unverified)) if verified > 0 && unverified == 0)
+}
+
+async fn require_pairing_verified(state: &AppState, udid: &str) -> Result<(), Response> {
+    if pairing_verified(state, udid).await {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::CONFLICT,
+            "pairing_unverified_confirmation_required",
+            "这台设备的配对文件未经管理员确认（仅凭配对码登记）：请管理员核对设备 UDID 尾号后，             在小助手/向导里显式确认，或用小助手管理员登录重新上传双配对，再继续",
+        ))
+    }
 }
 
 /// Resolve the wizard session for a pairing upload from, in order:
@@ -821,7 +953,16 @@ async fn pairing_session(
     state: &AppState,
     headers: &HeaderMap,
     code_hint: Option<&str>,
-) -> Result<(Session, Option<String>), Response> {
+) -> Result<(Session, Option<String>, PairingUploadAuth), Response> {
+    // Administrator credential first: an invalid helper-admin
+    // token fails closed before any pairing-code budget is spent.
+    let admin = resolve_pairing_admin(state, headers).await?;
+    let (recover_confirmed, recover_udid) = recover_confirmation_from_headers(headers);
+    let upload_auth = PairingUploadAuth {
+        admin,
+        recover_confirmed,
+        recover_udid,
+    };
     let ip = auth::client_ip(headers);
     let code = headers
         .get("x-onboard-code")
@@ -901,7 +1042,7 @@ async fn pairing_session(
         // Only the session bucket clears; the shared IP bucket
         // must not be resettable with one's own correct code.
         auth::rate_limit_clear(&session_bucket);
-        return Ok((session, token_udid));
+        return Ok((session, token_udid, upload_auth));
     }
 
     // No session token: the one-time code itself is the credential.
@@ -924,13 +1065,14 @@ async fn pairing_session(
         }
     };
     // IP bucket intentionally not cleared (see code_verify).
-    Ok((session, token_udid))
+    Ok((session, token_udid, upload_auth))
 }
 
 async fn store_pairing(
     state: &AppState,
     session: &Session,
     token_udid: Option<&str>,
+    upload_auth: &PairingUploadAuth,
     udid_raw: &str,
     pairing_type: &str,
     bytes: &[u8],
@@ -956,6 +1098,50 @@ async fn store_pairing(
                 StatusCode::FORBIDDEN,
                 "device_token_udid_mismatch",
                 "设备令牌绑定的不是这台设备",
+            );
+        }
+    }
+    // Recovery confirmation is bound to this UDID and only means
+    // anything with a verified administrator credential; a
+    // pairing code can never confirm its own overwrite.
+    if upload_auth.recover_confirmed {
+        if upload_auth.admin.is_none() {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "pairing_recovery_admin_required",
+                "覆盖已登记设备需要管理员凭据（小助手管理员登录或门户登录），配对码不能覆盖",
+            );
+        }
+        match upload_auth
+            .recover_udid
+            .as_deref()
+            .and_then(normalize_udid)
+        {
+            Some(confirmed) if confirmed == udid => {}
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "pairing_recovery_udid_mismatch",
+                    "恢复确认绑定的 UDID 与本次上传的设备不一致，请核对设备后重新确认",
+                )
+            }
+        }
+        // Recovery attempts are rare and destructive (old token
+        // revoked): budget them per administrator + device.
+        let actor_key = upload_auth
+            .admin
+            .as_ref()
+            .map(|a| a.rate_key())
+            .unwrap_or_default();
+        if !auth::rate_limit_ok(
+            &format!("pairing-recovery:{actor_key}:{udid}"),
+            5,
+            3600,
+        ) {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "pairing_recovery_rate_limited",
+                "已知设备恢复尝试太频繁，1 小时后再试",
             );
         }
     }
@@ -1017,7 +1203,9 @@ async fn store_pairing(
         &crate::server::crypto::ctx_onboard_pairing(&session.id),
         bytes,
     );
-    let tx_result: Result<String, Response> = async {
+    // (step, recovered_known_device, revoked_token_count,
+    //  stored_verified, authorization tier)
+    let tx_result: Result<(String, bool, u64, bool, String), Response> = async {
         // Real sqlx transaction, not manual BEGIN on a pooled
         // connection: if COMMIT/ROLLBACK fails, sqlx does not hand
         // a still-in-transaction connection back to the pool for
@@ -1027,7 +1215,7 @@ async fn store_pairing(
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-        let inner: Result<String, Response> = async {
+        let inner: Result<(String, bool, u64, bool, String), Response> = async {
             // Re-read the session inside the transaction (CAS).
             let row = sqlx::query(&format!(
                 "SELECT {SESSION_COLS} FROM onboard_sessions WHERE id = ? AND expires_at > ?"
@@ -1067,66 +1255,153 @@ async fn store_pairing(
                     ));
                 }
             }
-            // Ownership: structural validation alone does not prove
-            // the pairing belongs to the claimed UDID, so a fresh
-            // session (code only, no device token) must not
-            // overwrite a known device's pairing. Re-pairing a
-            // known device requires its device token, or the admin
-            // re-import path which verifies ownership live. The
-            // second type in the same session is fine: the session
-            // is already locked to this UDID by the first upload.
-            if token_udid != Some(udid.as_str()) && fresh.udid.as_deref() != Some(udid.as_str()) {
-                let known: i64 = sqlx::query_scalar(
-                    "SELECT (SELECT COUNT(*) FROM device_pairings WHERE udid = ?) + \
-                            (SELECT COUNT(*) FROM devices WHERE udid = ?)",
-                )
-                .bind(&udid)
-                .bind(&udid)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|e| {
-                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
-                })?;
-                if known > 0 {
+            // Ownership / recovery authorization (SB-X-01 +
+            // SB-HIST-01). Structural validation alone does not
+            // prove the pairing belongs to the claimed UDID:
+            //  - a pairing code alone NEVER overwrites a known
+            //    device (verified registration) or a pending
+            //    unverified one;
+            //  - overwriting either requires a verified
+            //    administrator credential plus explicit recovery
+            //    confirmation bound to this session + UDID
+            //    (validated before the transaction);
+            //  - a code-only first registration is stored
+            //    unverified and cannot issue tokens / register /
+            //    sign until an administrator confirms it or a
+            //    trusted upload replaces it;
+            //  - the second pairing type in the same session
+            //    continues the first upload's authorization tier,
+            //    but an administrator/device-token tier must
+            //    present that credential again, so a leaked code
+            //    cannot complete a trusted session with a fake
+            //    second file.
+            let (known_verified, known_any): (i64, i64) = sqlx::query_as(
+                "SELECT \
+                   (SELECT COUNT(*) FROM device_pairings WHERE udid = ? AND verified = 1) + \
+                   (SELECT COUNT(*) FROM devices WHERE udid = ? AND pairing_verified = 1), \
+                   (SELECT COUNT(*) FROM device_pairings WHERE udid = ?) + \
+                   (SELECT COUNT(*) FROM devices WHERE udid = ?)",
+            )
+            .bind(&udid)
+            .bind(&udid)
+            .bind(&udid)
+            .bind(&udid)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+            })?;
+            let existing_same: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT updated_at, verified FROM device_pairings \
+                 WHERE udid = ? AND pairing_type = ?",
+            )
+            .bind(&udid)
+            .bind(pairing_type)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+            })?;
+            let trusted = upload_auth.admin.is_some()
+                || token_udid == Some(udid.as_str());
+            let mut authorization: &str = if token_udid == Some(udid.as_str()) {
+                "device_token"
+            } else if upload_auth.admin.is_some() {
+                "admin"
+            } else {
+                "code_only"
+            };
+            let continuation_ok = fresh.udid.as_deref() == Some(udid.as_str())
+                && fresh.pairing_authorized_udid.as_deref() == Some(udid.as_str())
+                && match fresh.pairing_authorization.as_deref() {
+                    Some("admin") | Some("admin_recovery") | Some("admin_confirmed") => {
+                        upload_auth.admin.is_some()
+                    }
+                    Some("device_token") => token_udid == Some(udid.as_str()),
+                    // Code-only continuation may only complete its
+                    // own unverified registration.
+                    Some("code_only") => known_verified == 0,
+                    _ => false,
+                };
+            let mut recovered_known_device = false;
+            if token_udid != Some(udid.as_str()) && !continuation_ok && known_any > 0 {
+                if upload_auth.admin.is_none() {
                     return Err(api_error(
                         StatusCode::CONFLICT,
                         "pairing_device_known",
-                        "这台设备已在服务器登记，配对码不能覆盖它的配对文件；请用设备令牌重新配对，或在管理页重新导入配对文件",
+                        "这台设备已在服务器登记，配对码不能覆盖它的配对文件；                         请在小助手里以管理员登录走「已知设备恢复」并显式确认，                         或用设备令牌重新配对，或在管理页重新导入配对文件",
                     ));
                 }
+                if !upload_auth.recover_confirmed {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "pairing_recovery_confirmation_required",
+                        "这台设备已在服务器登记：覆盖它的配对文件并撤销旧设备令牌前，                         必须显式确认恢复（带恢复确认标志并绑定该设备 UDID）",
+                    ));
+                }
+                recovered_known_device = true;
+                authorization = "admin_recovery";
+            }
+            // Administrator + explicit confirmation replacing an
+            // existing same-type file (e.g. a pending fake uploaded
+            // earlier in this session) is also a recovery overwrite.
+            if upload_auth.admin.is_some()
+                && upload_auth.recover_confirmed
+                && existing_same.is_some()
+                && token_udid != Some(udid.as_str())
+            {
+                recovered_known_device = true;
+                authorization = "admin_recovery";
             }
             // Repeat upload of the same type in one session must not
             // silently overwrite (code may have leaked after the real
-            // upload). Device-token re-pairing still works.
-            if fresh.code_used_at.is_some() && token_udid != Some(udid.as_str()) {
-                let existing_updated: Option<i64> = sqlx::query_scalar(
-                    "SELECT updated_at FROM device_pairings WHERE udid = ? AND pairing_type = ?",
+            // upload). Device-token re-pairing and confirmed
+            // administrator recovery still work.
+            if fresh.code_used_at.is_some()
+                && token_udid != Some(udid.as_str())
+                && !recovered_known_device
+            {
+                if let Some((updated_at, _)) = existing_same {
+                    if updated_at >= fresh.created_at {
+                        return Err(api_error(
+                            StatusCode::CONFLICT,
+                            "pairing_already_uploaded",
+                            "这台设备的配对文件已上传过；要重新配对请重新生成配对码",
+                        ));
+                    }
+                }
+            }
+            // Recovery revokes the old device token in the same
+            // transaction as the overwrite: the old token and the
+            // new pairing must never be valid together.
+            let mut revoked_tokens: u64 = 0;
+            if recovered_known_device {
+                let revoked = sqlx::query(
+                    "UPDATE device_tokens SET revoked_at = ? \
+                     WHERE udid = ? AND revoked_at IS NULL",
                 )
+                .bind(auth::now())
                 .bind(&udid)
-                .bind(pairing_type)
-                .fetch_optional(&mut *conn)
+                .execute(&mut *conn)
                 .await
                 .map_err(|e| {
                     api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
                 })?;
-                if existing_updated.map(|t| t >= fresh.created_at).unwrap_or(false) {
-                    return Err(api_error(
-                        StatusCode::CONFLICT,
-                        "pairing_already_uploaded",
-                        "这台设备的配对文件已上传过；要重新配对请重新生成配对码",
-                    ));
-                }
+                revoked_tokens = revoked.rows_affected();
             }
             sqlx::query(
-                "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
-                 VALUES (?, ?, ?, ?) \
+                "INSERT INTO device_pairings \
+                 (udid, pairing_type, pairing_blob, updated_at, verified) \
+                 VALUES (?, ?, ?, ?, ?) \
                  ON CONFLICT(udid, pairing_type) DO UPDATE SET \
-                 pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+                 pairing_blob = excluded.pairing_blob, \
+                 updated_at = excluded.updated_at, verified = excluded.verified",
             )
             .bind(&udid)
             .bind(pairing_type)
             .bind(&enc_pairing)
             .bind(auth::now())
+            .bind(trusted as i64)
             .execute(&mut *conn)
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
@@ -1147,15 +1422,19 @@ async fn store_pairing(
                 match existing {
                     Some((device_id, existing_name)) => {
                         let may_rename = token_udid == Some(udid.as_str())
+                            || recovered_known_device
                             || existing_name.starts_with("设备 ");
                         sqlx::query(
                             "UPDATE devices SET name = CASE WHEN ? THEN ? ELSE name END, \
-                             pairing_blob = ?, last_seen = ? WHERE id = ?",
+                             pairing_blob = ?, last_seen = ?, \
+                             pairing_verified = CASE WHEN ? THEN 1 ELSE pairing_verified END \
+                             WHERE id = ?",
                         )
                         .bind(may_rename as i64)
                         .bind(&name)
                         .bind(&enc_device)
                         .bind(auth::now())
+                        .bind(trusted as i64)
                         .bind(&device_id)
                         .execute(&mut *conn)
                         .await
@@ -1165,13 +1444,15 @@ async fn store_pairing(
                     }
                     None => {
                         sqlx::query(
-                            "INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery) \
-                             VALUES (?, ?, ?, '', 49152, ?, 'direct')",
+                            "INSERT INTO devices \
+                             (id, name, udid, ip, port, pairing_blob, discovery, pairing_verified) \
+                             VALUES (?, ?, ?, '', 49152, ?, 'direct', ?)",
                         )
                         .bind(uuid::Uuid::new_v4().to_string())
                         .bind(&name)
                         .bind(&udid)
                         .bind(&enc_device)
+                        .bind(trusted as i64)
                         .execute(&mut *conn)
                         .await
                         .map_err(|e| {
@@ -1191,6 +1472,7 @@ async fn store_pairing(
                  pairing_blob = COALESCE(pairing_blob, ?), pairing_uploaded_at = ?, \
                  code_used_at = COALESCE(code_used_at, ?), udid = ?, \
                  device_name = COALESCE(?, device_name), \
+                 pairing_authorization = ?, pairing_authorized_udid = ?, \
                  step = CASE WHEN ? THEN 'identified' ELSE step END, \
                  error = CASE WHEN ? THEN NULL ELSE error END \
                  WHERE id = ?",
@@ -1200,18 +1482,62 @@ async fn store_pairing(
             .bind(auth::now())
             .bind(&udid)
             .bind(&clean_name)
+            .bind(authorization)
+            .bind(&udid)
             .bind(advance as i64)
             .bind(advance as i64)
             .bind(&session.id)
             .execute(&mut *conn)
             .await
             .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-            Ok(result_step)
+            // Audit every pairing store in the same transaction:
+            // recovery overwrites, unverified registrations and
+            // trusted stores are all reconstructable afterwards.
+            let (actor_kind, actor_id) = match &upload_auth.admin {
+                Some(admin) => admin.actor(),
+                None if token_udid == Some(udid.as_str()) => ("device_token", None),
+                None => ("pairing_code", None),
+            };
+            let event = if recovered_known_device {
+                "pairing_recovery_overwrite"
+            } else if trusted {
+                "pairing_trusted_stored"
+            } else {
+                "pairing_unverified_registered"
+            };
+            sqlx::query(
+                "INSERT INTO pairing_audit_events \
+                 (id, created_at, event, udid, pairing_type, actor_kind, actor_id, \
+                  session_id, detail) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(auth::now())
+            .bind(event)
+            .bind(&udid)
+            .bind(pairing_type)
+            .bind(actor_kind)
+            .bind(actor_id)
+            .bind(&session.id)
+            .bind(format!(
+                "authorization={authorization} known_verified={known_verified} \
+                 known_any={known_any} revoked_device_tokens={revoked_tokens}"
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            Ok((
+                result_step,
+                recovered_known_device,
+                revoked_tokens,
+                trusted,
+                authorization.to_string(),
+            ))
         }
         .await;
         match inner {
-            Ok(step) => match conn.commit().await {
-                Ok(()) => Ok(step),
+            Ok(outcome) => match conn.commit().await {
+                Ok(()) => Ok(outcome),
                 Err(e) => Err(api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
@@ -1225,11 +1551,25 @@ async fn store_pairing(
         }
     }
     .await;
-    let result_step = match tx_result {
-        Ok(step) => step,
-        Err(resp) => return resp,
-    };
-
+    let (result_step, recovered_known_device, revoked_tokens, stored_verified, authorization) =
+        match tx_result {
+            Ok(outcome) => outcome,
+            Err(resp) => return resp,
+        };
+    if recovered_known_device {
+        warn!(
+            "已知设备恢复：UDID {} 的 {} 配对已被管理员覆盖，撤销旧设备令牌 {} 张（审计已落库）",
+            auth::mask_tail(&udid),
+            pairing_type,
+            revoked_tokens
+        );
+    } else if !stored_verified {
+        warn!(
+            "配对 {} 已登记为待确认（仅配对码）UDID {}：管理员确认前不能发令牌/注册/签名",
+            pairing_type,
+            auth::mask_tail(&udid)
+        );
+    }
     info!(
         "Pairing {} stored for UDID {} ({} bytes)",
         pairing_type,
@@ -1249,6 +1589,12 @@ async fn store_pairing(
         "pairingStatus": "uploaded",
         "pairingType": pairing_type,
         "udidTail": auth::mask_tail(&udid),
+        // SB-X-01/SB-HIST-01 contract additions (additive):
+        "recoveredKnownDevice": recovered_known_device,
+        "deviceTokenRevoked": revoked_tokens > 0,
+        "pairingVerified": stored_verified,
+        "requiresAdminConfirmation": !stored_verified,
+        "pairingAuthorization": authorization,
         "helperToken": helper_token,
         "helperTokenExpiresInSecs": helper_token_expires_in,
         "helperStatePath": "/onboard/api/state",
@@ -1272,11 +1618,18 @@ async fn upload_pairing_json(
             )
         }
     };
-    let (session, token_udid) =
+    let (session, token_udid, mut upload_auth) =
         match pairing_session(&state, &headers, req.code.as_deref()).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    // JSON confirmation fields merge with (never weaken) headers.
+    if req.recover_known_device {
+        upload_auth.recover_confirmed = true;
+    }
+    if req.recover_udid.is_some() {
+        upload_auth.recover_udid = req.recover_udid.clone();
+    }
     let bytes = match BASE64_STANDARD.decode(req.pairing_base64.trim()) {
         Ok(b) => b,
         Err(_) => {
@@ -1291,6 +1644,7 @@ async fn upload_pairing_json(
         &state,
         &session,
         token_udid.as_deref(),
+        &upload_auth,
         &req.udid,
         &req.pairing_type,
         &bytes,
@@ -1315,10 +1669,11 @@ async fn upload_pairing_raw(
     Query(q): Query<PairingTypeQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    let (session, token_udid) = match pairing_session(&state, &headers, None).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (session, token_udid, upload_auth) =
+        match pairing_session(&state, &headers, None).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let pairing_type = q.pairing_type.as_deref().unwrap_or("rppairing");
     let Some(udid) = headers
         .get("x-device-udid")
@@ -1332,8 +1687,211 @@ async fn upload_pairing_raw(
             "缺少 X-Device-Udid 头：配对上传必须带设备 UDID",
         );
     };
-    store_pairing(&state, &session, token_udid.as_deref(), &udid, pairing_type, &body, None)
-        .await
+    store_pairing(
+        &state,
+        &session,
+        token_udid.as_deref(),
+        &upload_auth,
+        &udid,
+        pairing_type,
+        &body,
+        None,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Administrator confirmation of a code-only registration
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmPairingRequest {
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    udid: Option<String>,
+}
+
+/// Explicitly confirm a pending (code-only) pairing registration
+/// for this session's locked UDID. Administrator credential
+/// required (portal login or Helper admin token); the UDID must
+/// be named in the body and match the session, so confirmation
+/// cannot be replayed onto another device/session. Confirmation
+/// marks every stored pairing type for the UDID verified — the
+/// administrator is asserting they checked the device identity
+/// (e.g. Helper USB connection) — and is audit-logged. If a
+/// pairing type might be a pre-empted fake, re-upload both types
+/// with the administrator credential instead of confirming.
+async fn confirm_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let admin = match resolve_pairing_admin(&state, &headers).await {
+        Ok(Some(admin)) => admin,
+        Ok(None) => {
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "pairing_recovery_admin_required",
+                "确认配对登记需要管理员凭据（小助手管理员登录或门户登录）",
+            )
+        }
+        Err(resp) => return resp,
+    };
+    let session = match require_session(&state, &headers, q.token.as_deref()).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let req: ConfirmPairingRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("请求格式不对：{e}"),
+            )
+        }
+    };
+    let Some(udid) = session.udid.clone() else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "pairing_not_uploaded",
+            "还没锁定设备 UDID，先完成配对上传再确认",
+        );
+    };
+    if session.pairing_uploaded_at.is_none() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "pairing_not_uploaded",
+            "先完成配对上传再确认",
+        );
+    }
+    if !req.confirm
+        || req.udid.as_deref().and_then(normalize_udid).as_deref()
+            != Some(udid.as_str())
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "pairing_confirmation_mismatch",
+            "确认必须带 confirm=true 且 udid 与本会话锁定设备一致",
+        );
+    }
+    if !auth::rate_limit_ok(&format!("pairing-confirm:{}", session.id), 10, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "确认配对登记太频繁，稍后再试",
+        );
+    }
+    let (actor_kind, actor_id) = admin.actor();
+    let tx_result: Result<u64, Response> = async {
+        let mut conn = state
+            .db
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+        let inner: Result<u64, Response> = async {
+            // Session must still be live and locked to this UDID.
+            let live: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM onboard_sessions \
+                 WHERE id = ? AND udid = ? AND expires_at > ? \
+                   AND pairing_uploaded_at IS NOT NULL",
+            )
+            .bind(&session.id)
+            .bind(&udid)
+            .bind(auth::now())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            if live.is_none() {
+                return Err(api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "onboard_session_expired",
+                    "向导会话不存在、已过期或设备已变更，请重新运行小助手",
+                ));
+            }
+            let updated = sqlx::query(
+                "UPDATE device_pairings SET verified = 1 WHERE udid = ? AND verified = 0",
+            )
+            .bind(&udid)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            let _ = sqlx::query(
+                "UPDATE devices SET pairing_verified = 1 WHERE udid = ?",
+            )
+            .bind(&udid)
+            .execute(&mut *conn)
+            .await;
+            sqlx::query(
+                "UPDATE onboard_sessions SET pairing_authorization = 'admin_confirmed', \
+                 pairing_authorized_udid = ? WHERE id = ?",
+            )
+            .bind(&udid)
+            .bind(&session.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO pairing_audit_events \
+                 (id, created_at, event, udid, pairing_type, actor_kind, actor_id, \
+                  session_id, detail) \
+                 VALUES (?, ?, 'pairing_admin_confirmed', ?, NULL, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(auth::now())
+            .bind(&udid)
+            .bind(actor_kind)
+            .bind(actor_id)
+            .bind(&session.id)
+            .bind(format!(
+                "confirmed_pairing_types={}",
+                updated.rows_affected()
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            Ok(updated.rows_affected())
+        }
+        .await;
+        match inner {
+            Ok(n) => match conn.commit().await {
+                Ok(()) => Ok(n),
+                Err(e) => Err(api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    e.to_string(),
+                )),
+            },
+            Err(resp) => {
+                let _ = conn.rollback().await;
+                Err(resp)
+            }
+        }
+    }
+    .await;
+    match tx_result {
+        Ok(confirmed) => {
+            info!(
+                "管理员已确认配对登记 UDID {}（{} 份配对）",
+                auth::mask_tail(&udid),
+                confirmed
+            );
+            Json(json!({
+                "ok": true,
+                "pairingVerified": true,
+                "confirmedPairingTypes": confirmed,
+                "udidTail": auth::mask_tail(&udid),
+            }))
+            .into_response()
+        }
+        Err(resp) => resp,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,11 +1994,17 @@ async fn session_state(
             install_token = None;
         }
     }
+    let pairing_verified_value = match &session.udid {
+        Some(udid) => Some(pairing_verified(&state, udid).await),
+        None => None,
+    };
     Json(json!({
         "step": session.step,
         "pairingStatus": pairing_status(&session),
         "pairingUploaded": session.pairing_uploaded_at.is_some(),
         "pairingTypes": pairing_types,
+        "pairingVerified": pairing_verified_value,
+        "pairingAuthorization": session.pairing_authorization,
         "appleIdLoggedIn": account.is_some() && !session_missing,
         "sessionMissing": session_missing && account.is_some(),
         "appleId": apple_id,
@@ -1493,6 +2057,9 @@ async fn register_team(
             "sign_in_progress",
             "签名正在进行，签完再注册设备",
         );
+    }
+    if let Err(resp) = require_pairing_verified(&state, &udid).await {
+        return resp;
     }
     if !auth::rate_limit_ok(&format!("register-team:{}", session.id), 10, 600) {
         return api_error(
@@ -1571,14 +2138,17 @@ async fn register_team(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    if let Err(e) = dev_session
-        .ensure_device_registered(
+    if let Err(e) = auth::with_portal_timeout(
+        "注册设备到 team",
+        auth::PORTAL_EXTERNAL_TIMEOUT,
+        dev_session.ensure_device_registered(
             &team,
             &name,
             &udid,
             isideload::dev::device_type::DeveloperDeviceType::Ios,
-        )
-        .await
+        ),
+    )
+    .await
     {
         let message = format!("注册设备到 team 失败：{e}");
         set_step(&state, &session.id, "identified", Some(&message)).await;
@@ -1633,6 +2203,9 @@ async fn issue_token(
             "还没锁定设备 UDID，先完成配对上传再生成令牌",
         );
     };
+    if let Err(resp) = require_pairing_verified(&state, &udid).await {
+        return resp;
+    }
     // Rotating an existing token kills the phone's current one:
     // require explicit confirmation.
     let confirm = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -1829,7 +2402,13 @@ pub(crate) async fn cert_status_value_forced(
         Some(t) if t.to_lowercase().contains("free") => Some(api::FREE_TEAM_CERT_LIMIT),
         _ => None,
     };
-    match dev_session.list_ios_certs(&team).await {
+    match auth::with_portal_timeout(
+        "列出证书",
+        auth::PORTAL_EXTERNAL_TIMEOUT,
+        dev_session.list_ios_certs(&team),
+    )
+    .await
+    {
         Ok(certs) => {
             let value = json!({
                 "loggedIn": true,
@@ -1909,6 +2488,11 @@ async fn sign_sb(
             "team_not_registered",
             "先把设备注册到 team 再签名",
         );
+    }
+    if let Some(udid) = &session.udid {
+        if let Err(resp) = require_pairing_verified(&state, udid).await {
+            return resp;
+        }
     }
     let ipa_path = api::sidebridge_ipa_path(&state);
     if tokio::fs::metadata(&ipa_path).await.is_err() {
