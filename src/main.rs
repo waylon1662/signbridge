@@ -41,6 +41,24 @@ async fn main() {
         }
     };
 
+    // Single-instance lock (SB-SRV-02): taken at the earliest
+    // point where the data directory is known — after config and
+    // secret validation (pure reads), before logging setup, admin
+    // password generation, pending-import application, database
+    // open/migration/recovery, or any cleanup. A second process
+    // sharing the data directory exits here having done no
+    // destructive startup work. The handle is held until main
+    // returns (after the shutdown drain); the OS releases the
+    // lock on exit/crash, so no stale lock survives.
+    let _instance_lock =
+        match jas::server::config::acquire_instance_lock(&config) {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("SignBridge 启动拒绝：{e}");
+                std::process::exit(3);
+            }
+        };
+
     // Init logging.
     let log_level = config.server.log_level.clone();
     tracing_subscriber::fmt()
