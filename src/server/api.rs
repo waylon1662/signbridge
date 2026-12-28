@@ -4003,7 +4003,7 @@ async fn sign_cancel(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let mut dir_to_remove = None;
+    let mut queued_dir_to_remove = None;
     let mut cancel_applied = false;
     let response = {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
@@ -4018,7 +4018,7 @@ async fn sign_cancel(
                     cancel_applied = true;
                     job.cancel_requested = true;
                     job.status = "cancelled";
-                    dir_to_remove = Some(job.dir.clone());
+                    queued_dir_to_remove = Some(job.dir.clone());
                     Json(json!({
                         "jobId": job_id,
                         "status": "cancelled",
@@ -4053,12 +4053,21 @@ async fn sign_cancel(
             },
         }
     };
-    // Persist the cancel flag/status: a restart must not resurrect
-    // a cancelled job (init_sign_jobs honours cancel_requested).
-    if cancel_applied {
-        persist_sign_job(&job_id).await;
+
+    // A cancellation is not acknowledged until its durable state is
+    // written. Keep the in-memory cancellation request on failure:
+    // a running worker may already have observed it, so rolling it
+    // back could race with the worker. Do not delete queued input on
+    // failure; the persisted queued row must remain recoverable.
+    if cancel_applied && !persist_sign_job(&job_id).await {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cancel_persist_failed",
+            "无法持久化取消状态，取消尚未确认。请稍后重试。",
+        );
     }
-    if let Some(dir) = dir_to_remove {
+
+    if let Some(dir) = queued_dir_to_remove {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
     response
