@@ -2449,6 +2449,13 @@ pub async fn init_sign_jobs(state: &AppState) {
             continue;
         }
         match status {
+            // A cancelled job's input/output is no longer resumable.
+            // Remove its directory on restart too, covering a crash
+            // after the durable cancel row was written but before the
+            // request/worker removed the directory.
+            "cancelled" => {
+                expired_dirs.push(dir.clone());
+            }
             "done" if !dir.join("signed.ipa").exists() => {
                 status = "failed";
                 error = Some(json!({
