@@ -1649,9 +1649,9 @@ async fn issue_token(
             }
         }
     };
-    // Serialize check-then-issue: two concurrent requests without
-    // confirmRotate must not both see "no token yet" and both
-    // issue (the first returned token would already be dead).
+    // Serialize requests within this process. The final no-rotation UPSERT
+    // also has a database-level condition, which protects multiple server
+    // processes sharing this SQLite database.
     fn issue_token_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
             std::sync::OnceLock::new();
@@ -1697,7 +1697,8 @@ async fn issue_token(
             "这台设备已有令牌；重新生成会让旧令牌失效，确认后带 confirmRotate=true 再提交",
         ),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
-    }}
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Certificate status + sign SideBridge + install link
