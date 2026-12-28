@@ -197,26 +197,31 @@ async fn main() {
     // period to finish signing/installing rather than being
     // killed mid-operation. Anything still running after that
     // is left for orphan recovery on next start, as before.
+    // The drain covers BOTH scheduler jobs and detached API
+    // sign jobs (run_sign_job): HTTP draining does not wait for
+    // the latter, so counting only scheduler jobs exited under
+    // in-flight signs.
     scheduler_handle.abort();
     mdns_handle.abort();
     // Stop taking queued jobs; already-spawned job tasks are
     // detached and keep running through the drain below.
     workers_handle.abort();
+    let active_work = || {
+        jas::server::scheduler::active_jobs() + jas::server::api::active_sign_jobs()
+    };
     let drain_deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(25);
-    while jas::server::scheduler::active_jobs() > 0
-        && tokio::time::Instant::now() < drain_deadline
-    {
+    while active_work() > 0 && tokio::time::Instant::now() < drain_deadline {
         info!(
             "Shutdown: waiting for {} running job(s) to finish",
-            jas::server::scheduler::active_jobs()
+            active_work()
         );
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    if jas::server::scheduler::active_jobs() > 0 {
+    if active_work() > 0 {
         tracing::warn!(
             "Shutdown: {} job(s) still running after grace period, exiting",
-            jas::server::scheduler::active_jobs()
+            active_work()
         );
     }
 }

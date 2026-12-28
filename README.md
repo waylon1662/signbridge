@@ -156,8 +156,13 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
   prints it to the log exactly once — save it immediately, then clear
   the container log so the plaintext does not linger (log rotation is
   not a cleanup guarantee); there is no default weak password. Log in
-  at `/login`, change it at `/admin/password` (hash only; old logins
-  and the logged initial password are invalidated). Forgot it:
+  at `/login`: a session using the initial password is restricted to
+  `/admin/password` until it is changed (hash only; old logins and
+  the logged initial password are invalidated). The desktop helper
+  may still log in with the initial password for first install —
+  its login/status responses carry `mustChangePassword: true`, and
+  changing the password revokes that helper token, so log the
+  helper in again with the new password. Forgot it:
   delete `admin-password.hash` from the data volume and restart to
   regenerate; other data is untouched. Reverse-proxy login (Authelia)
   and the management channel (localhost/Tailscale) still pass directly.

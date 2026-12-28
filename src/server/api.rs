@@ -37,7 +37,7 @@ use isideload::{
         app_groups::AppGroupsApi, app_ids::AppIdsApi, certificates::CertificatesApi,
         developer_session::DeveloperSession, device_type::DeveloperDeviceType,
         teams::{DeveloperTeam, TeamsApi},
-        v1::{app_ids::V1AppIdsApi, capabilities::CapabilitiesApi},
+        v1::{app_ids::V1AppIdsApi, capabilities::CapabilitiesApi, v1_dev_url},
     },
     sideload::{builder::MaxCertsBehavior, sideloader::Sideloader, SideloaderBuilder, TeamSelection},
     util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
@@ -373,6 +373,19 @@ struct StatusSnapshot {
 
 const STATUS_SNAPSHOT_TTL_SECS: i64 = 60;
 
+/// Free-team judgement shared by /status and refresh-profiles:
+/// a type naming "free", or a free-shaped AppID quota
+/// (max_quantity <= 10), means free. An unknown quota stays
+/// conservative and
+/// treat the team as free, so free-blocked capabilities are
+/// warned about instead of silently attempted.
+fn team_is_free(team_type: Option<&str>, max_quantity: Option<u64>) -> bool {
+    team_type
+        .map(|t| t.to_lowercase().contains("free"))
+        .unwrap_or(false)
+        || max_quantity.map(|q| q <= 10).unwrap_or(true)
+}
+
 fn status_snapshot_cell() -> &'static Mutex<Option<StatusSnapshot>> {
     static CELL: OnceLock<Mutex<Option<StatusSnapshot>>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(None))
@@ -454,13 +467,18 @@ async fn status_snapshot(
                 resp.available_quantity,
             )
         });
-        let ty = match team.r#type.as_deref() {
-            Some(t) if t.to_lowercase().contains("free") => Some("free"),
-            _ => match app_ids.as_ref().and_then(|r| r.max_quantity) {
-                Some(q) if q <= 10 => Some("free"),
-                Some(_) => Some("paid"),
-                None => None,
-            },
+        let max_quantity = app_ids.as_ref().and_then(|r| r.max_quantity);
+        let ty = if team_is_free(team.r#type.as_deref(), max_quantity.map(|q| q as u64)) {
+            // Unknown type + unknown quota is conservative-free for
+            // capability planning, but /status must not claim a
+            // type it does not know.
+            if team.r#type.is_none() && max_quantity.is_none() {
+                None
+            } else {
+                Some("free")
+            }
+        } else {
+            Some("paid")
         };
         Some((team, ty, usage))
     };
@@ -789,6 +807,180 @@ fn plan_capabilities(
     (enable, warnings)
 }
 
+/// Merge already-enabled capabilities with the ones this refresh
+/// needs, preserving the existing order. isideload's
+/// v1_update_app_id PATCHes relationships.bundleIdCapabilities.data
+/// as exactly the list it is given (full-object attributes resent,
+/// no read/merge of the current set), so the caller must pass the
+/// complete desired set or omitted capabilities are dropped.
+fn merge_capabilities(existing: &[String], enable: &[String]) -> Vec<String> {
+    let mut merged = existing.to_vec();
+    for cap in enable {
+        if !merged.contains(cap) {
+            merged.push(cap.clone());
+        }
+    }
+    merged
+}
+
+/// Parse the currently enabled capability ids out of a v1
+/// bundleIds response (include=bundleIdCapabilities). Accepts the
+/// private shape (full bundleIdCapabilities objects carrying
+/// attributes.enabled + relationships.capability.data.id) and the
+/// JSON:API linkage shape (relationship data = {type, id} plus
+/// top-level included[] with attributes.capabilityType). Returns
+/// None when the shape is not recognisable or any linked entry
+/// cannot be resolved: a partial set must never be PATCHed back,
+/// because the replace-style update would clear the rest.
+fn parse_enabled_capabilities(
+    response: &Value,
+    identifier: &str,
+    known: &[String],
+) -> Option<Vec<String>> {
+    let bundle = response
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|b| {
+            b.get("attributes")
+                .and_then(|a| a.get("identifier"))
+                .and_then(|v| v.as_str())
+                == Some(identifier)
+        })?;
+    let linked = bundle
+        .get("relationships")?
+        .get("bundleIdCapabilities")?
+        .get("data")?
+        .as_array()?;
+    let included: Vec<&Value> = response
+        .get("included")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("type").and_then(|v| v.as_str()) == Some("bundleIdCapabilities")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if linked.is_empty() && !included.is_empty() {
+        return None;
+    }
+    let mut enabled: Vec<String> = Vec::new();
+    for entry in linked {
+        let mut candidates: Vec<&Value> = vec![entry];
+        if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+            if let Some(full) = included
+                .iter()
+                .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id))
+            {
+                candidates.push(*full);
+            }
+        }
+        let explicitly_disabled = candidates.iter().any(|c| {
+            c.get("attributes")
+                .and_then(|a| a.get("enabled"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+        });
+        if explicitly_disabled {
+            continue;
+        }
+        let mut cap_id: Option<String> = None;
+        for candidate in &candidates {
+            if let Some(id) = candidate
+                .get("relationships")
+                .and_then(|r| r.get("capability"))
+                .and_then(|r| r.get("data"))
+                .and_then(|d| d.get("id"))
+                .and_then(|v| v.as_str())
+            {
+                cap_id = Some(id.to_string());
+                break;
+            }
+            if let Some(id) = candidate
+                .get("attributes")
+                .and_then(|a| a.get("capabilityType"))
+                .and_then(|v| v.as_str())
+            {
+                cap_id = Some(id.to_string());
+                break;
+            }
+        }
+        if cap_id.is_none() {
+            // Linkage-only entries: the id is either the capability
+            // id itself or "<bundleId resource id>_<CAPABILITY>".
+            for candidate in &candidates {
+                let Some(id) = candidate.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if known.iter().any(|k| k == id) {
+                    cap_id = Some(id.to_string());
+                    break;
+                }
+                // Capability ids contain '_' themselves
+                // (PUSH_NOTIFICATIONS): match a known id as the
+                // "_<CAPABILITY>" suffix, longest first.
+                let mut known_sorted: Vec<&String> = known.iter().collect();
+                known_sorted.sort_by_key(|k| std::cmp::Reverse(k.len()));
+                if let Some(k) = known_sorted
+                    .iter()
+                    .find(|k| id.ends_with(&format!("_{}", k.as_str())))
+                {
+                    cap_id = Some((*k).clone());
+                    break;
+                }
+            }
+        }
+        let cap_id = cap_id?;
+        if !enabled.contains(&cap_id) {
+            enabled.push(cap_id);
+        }
+    }
+    Some(enabled)
+}
+
+/// Read the App ID's currently enabled capabilities from the v1
+/// API so the replace-style PATCH can carry them along.
+async fn fetch_enabled_capabilities(
+    session: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app_id: &isideload::dev::app_ids::AppId,
+    known: &[String],
+) -> Result<Vec<String>, String> {
+    let endpoint = v1_dev_url("bundleIds");
+    // Prefer include= so the relationship is populated; fall back
+    // to the plain list query (same shape v1_get_app_id uses) in
+    // case the private endpoint rejects include but still embeds
+    // the relationship by default.
+    let queries = [
+        format!(
+            "limit=100&filter[identifier]={}&include=bundleIdCapabilities",
+            app_id.identifier
+        ),
+        format!("limit=100&filter[identifier]={}", app_id.identifier),
+    ];
+    let mut last_error = "响应未带可识别的 bundleIdCapabilities 关系".to_string();
+    for query in queries {
+        let body = json!({
+            "teamId": team.team_id,
+            "urlEncodedQueryParams": query,
+        });
+        match session.v1_get(&endpoint, Some(body)).await {
+            Ok(response) => {
+                if let Some(enabled) =
+                    parse_enabled_capabilities(&response, &app_id.identifier, known)
+                {
+                    return Ok(enabled);
+                }
+            }
+            Err(e) => last_error = auth::redact_sensitive(&e.to_string()),
+        }
+    }
+    Err(last_error)
+}
+
 /// Enable the capabilities this item's entitlement keys need.
 /// Failures degrade to warnings (the profile is still returned, as
 /// before) but are never silent: response warnings + server log.
@@ -858,19 +1050,47 @@ async fn apply_entitlement_capabilities(
         warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
     }
     if !enable.is_empty() {
-        match session.v1_update_app_id(team, app_id, enable.clone()).await {
-            Ok(_) => info!(
-                "API refresh-profiles: {} enabled capabilities {:?}",
-                item.bundle_identifier, enable
-            ),
+        // v1_update_app_id is replace-style: PATCH only the merged
+        // set (existing + needed), never just the new ones. If the
+        // existing set cannot be read, skip the PATCH entirely
+        // rather than risk clearing capabilities already enabled.
+        let known: Vec<String> = capabilities.iter().map(|(id, _)| id.clone()).collect();
+        match fetch_enabled_capabilities(session, team, app_id, &known).await {
             Err(e) => {
                 let warning = format!(
-                    "entitlement capability 启用失败（{}）：{}",
-                    enable.join(", "),
-                    auth::redact_sensitive(&e.to_string())
+                    "entitlement capability 现有启用集合读取失败，未 PATCH 以免清掉已有 capability（{}）：{e}",
+                    enable.join(", ")
                 );
                 warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
                 warnings.push(warning);
+            }
+            Ok(existing) => {
+                let merged = merge_capabilities(&existing, &enable);
+                if merged == existing {
+                    info!(
+                        "API refresh-profiles: {} capabilities {:?} already enabled, no PATCH",
+                        item.bundle_identifier, enable
+                    );
+                } else {
+                    match session.v1_update_app_id(team, app_id, merged.clone()).await {
+                        Ok(_) => info!(
+                            "API refresh-profiles: {} enabled capabilities {:?} (merged set {:?})",
+                            item.bundle_identifier, enable, merged
+                        ),
+                        Err(e) => {
+                            let warning = format!(
+                                "entitlement capability 启用失败（{}）：{}",
+                                enable.join(", "),
+                                auth::redact_sensitive(&e.to_string())
+                            );
+                            warn!(
+                                "API refresh-profiles: {} {warning}",
+                                item.bundle_identifier
+                            );
+                            warnings.push(warning);
+                        }
+                    }
+                }
             }
         }
     }
@@ -946,6 +1166,39 @@ fn profile_cache_key(
         norm(&item.entitlement_keys),
     ])
     .to_string()
+}
+
+/// Fill still-empty profile slots from the cache under `team_id`.
+/// Store and lookup must use the same team identity: entries are
+/// stored under the team actually fetched from, so when the
+/// stored row has no team_id the pre-fetch lookups (team_id None)
+/// can never hit and the caller re-checks with the fetched team.
+fn fill_profiles_from_cache(
+    profiles: &mut [Option<Value>],
+    items: &[RefreshItem],
+    apple_id: &str,
+    team_id: Option<&str>,
+    device_type: &str,
+    device_udid: Option<&str>,
+) {
+    for (index, item) in items.iter().enumerate() {
+        if profiles[index].is_none() {
+            profiles[index] = cached_profile(&profile_cache_key(
+                apple_id,
+                team_id,
+                device_type,
+                device_udid,
+                item,
+            ))
+            .map(|(profile_b64, warnings)| {
+                json!({
+                    "bundleIdentifier": item.bundle_identifier,
+                    "profileDataBase64": profile_b64,
+                    "warnings": warnings,
+                })
+            });
+        }
+    }
 }
 
 fn cached_profile(key: &str) -> Option<(String, Vec<String>)> {
@@ -1472,19 +1725,15 @@ async fn refresh_profiles(
     // Serve only minutes-old profiles from cache (duplicate-request
     // de-duplication); anything older is fetched fresh from Apple so
     // the profile expiry moves forward on every real refresh.
-    let mut profiles: Vec<Option<Value>> = req
-        .items
-        .iter()
-        .map(|item| {
-            cached_profile(&profile_cache_key(&row.apple_id, row.team_id.as_deref(), &req.device_type, device_udid.as_deref(), item)).map(|(profile_b64, warnings)| {
-                json!({
-                    "bundleIdentifier": item.bundle_identifier,
-                    "profileDataBase64": profile_b64,
-                    "warnings": warnings,
-                })
-            })
-        })
-        .collect();
+    let mut profiles: Vec<Option<Value>> = vec![None; req.items.len()];
+    fill_profiles_from_cache(
+        &mut profiles,
+        &req.items,
+        &row.apple_id,
+        row.team_id.as_deref(),
+        &req.device_type,
+        device_udid.as_deref(),
+    );
     if profiles.iter().all(|p| p.is_some()) {
         let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
         let warnings = collect_profile_warnings(&profiles);
@@ -1499,24 +1748,14 @@ async fn refresh_profiles(
     // duplicates all missed above and queued here; the leader has
     // since stored fresh profiles, so followers must not each
     // re-download from Apple (quota/rate-limit stampede).
-    for (index, item) in req.items.iter().enumerate() {
-        if profiles[index].is_none() {
-            profiles[index] = cached_profile(&profile_cache_key(
-                &row.apple_id,
-                row.team_id.as_deref(),
-                &req.device_type,
-                device_udid.as_deref(),
-                item,
-            ))
-            .map(|(profile_b64, warnings)| {
-                json!({
-                    "bundleIdentifier": item.bundle_identifier,
-                    "profileDataBase64": profile_b64,
-                    "warnings": warnings,
-                })
-            });
-        }
-    }
+    fill_profiles_from_cache(
+        &mut profiles,
+        &req.items,
+        &row.apple_id,
+        row.team_id.as_deref(),
+        &req.device_type,
+        device_udid.as_deref(),
+    );
     if profiles.iter().all(|p| p.is_some()) {
         let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
         let warnings = collect_profile_warnings(&profiles);
@@ -1553,6 +1792,23 @@ async fn refresh_profiles(
             return resp;
         }
     };
+    // Entries are stored under the fetched team; when the stored
+    // row had no team_id the lookups above used None and could
+    // never hit. Re-check now that the actual team is known, so
+    // store/lookup keys agree.
+    fill_profiles_from_cache(
+        &mut profiles,
+        &req.items,
+        &row.apple_id,
+        Some(&team.team_id),
+        &req.device_type,
+        device_udid.as_deref(),
+    );
+    if profiles.iter().all(|p| p.is_some()) {
+        let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
+        let warnings = collect_profile_warnings(&profiles);
+        return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
+    }
 
     // 刷新失败自动重试（有限次）：列 AppID / 下 profile 是最常见的
     // 瞬时失败点，各重试 3 次、间隔递增；最终失败才返回错误，
@@ -1593,13 +1849,11 @@ async fn refresh_profiles(
     if let Some(e) = list_err {
         return refresh_failure(&state, "list app ids（已自动重试 3 次）", e).await;
     }
-    // Paid teams may enable the capabilities a free team cannot;
-    // unknown type falls back to the AppID quota shape, and
-    // unknown quota stays conservative (treated as free).
-    let team_is_free = match team.r#type.as_deref() {
-        Some(t) => t.to_lowercase().contains("free"),
-        None => team_max_quantity.map(|q| q <= 10).unwrap_or(true),
-    };
+    // Same judgement as /status (see team_is_free): type naming
+    // "free" OR a free-shaped quota means free, unknown stays
+    // conservative. A non-free type string must not override a
+    // max_quantity <= 10 quota into "paid".
+    let team_is_free = team_is_free(team.r#type.as_deref(), team_max_quantity);
 
     // New AppIDs created by this request, for quota + rollback.
     let mut created_app_ids: Vec<(String, String)> = Vec::new();
@@ -1777,8 +2031,9 @@ async fn refresh_profiles(
         // ID capabilities before downloading, so the profile
         // actually carries them. Unmappable / free-blocked keys
         // come back as explicit warnings, never silent drops.
-        // (Capability enables are additive; rollback below does not
-        // undo them on pre-existing AppIDs, same as created groups.)
+        // (The capability PATCH is replace-style and is sent with
+        // the existing set merged in; rollback below does not undo
+        // enables on pre-existing AppIDs, same as created groups.)
         let item_warnings = apply_entitlement_capabilities(
             &mut session,
             &team,
@@ -1953,6 +2208,19 @@ struct SignJob {
 
 const JOB_NOT_FOUND_MSG: &str =
     "签名任务不存在（ID 不对、已过期清理，或服务器重启后任务已失效），请重新提交签名";
+
+/// Sign jobs still queued/running. The shutdown drain waits on
+/// this (plus scheduler jobs): HTTP draining alone does not cover
+/// detached run_sign_job tasks, and exiting under them mid-sign
+/// would lose the result the client is polling for.
+pub fn active_sign_jobs() -> usize {
+    sign_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .filter(|j| matches!(j.status, "queued" | "running"))
+        .count()
+}
 
 pub(crate) fn sign_job_cancel_requested(job_id: &str) -> bool {
     sign_jobs()
@@ -2668,13 +2936,19 @@ fn set_job(job_id: &str, update: impl FnOnce(&mut SignJob)) {
 async fn read_field_capped(
     mut field: axum::extract::multipart::Field<'_>,
     cap: usize,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        // Idle timeout: a slow-drip field must not hold the
-        // caller's sign slot indefinitely.
+        // Idle timeout AND the caller's total upload deadline: a
+        // slow-drip field (a chunk every <60s) must not hold the
+        // sign slot past the deadline the IPA field obeys.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("field upload timed out".to_string());
+        }
         let chunk = match tokio::time::timeout(
-            std::time::Duration::from_secs(60),
+            remaining.min(std::time::Duration::from_secs(60)),
             field.chunk(),
         )
         .await
@@ -2856,7 +3130,7 @@ async fn sign(
             // Profiles the client fetched via /refresh-profiles. Recorded for
             // reference; signing regenerates profiles server-side so the
             // embedded profile always matches the signing certificate.
-            "profiles" | "profile" => match read_field_capped(field, 1024 * 1024).await {
+            "profiles" | "profile" => match read_field_capped(field, 1024 * 1024, upload_deadline).await {
                 Ok(bytes) => {
                     if serde_json::from_slice::<Value>(&bytes).is_err() {
                         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2872,7 +3146,7 @@ async fn sign(
             // Explicit confirmation that revoking an old certificate is
             // acceptable if the team is at its certificate limit.
             "confirmCertRisk" | "confirm_cert_risk" => {
-                match read_field_capped(field, 64).await {
+                match read_field_capped(field, 64, upload_deadline).await {
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes);
                         confirm_cert_risk = matches!(
@@ -2888,7 +3162,7 @@ async fn sign(
             }
             _ => {
                 // Ignore unknown fields, drained with a cap.
-                if read_field_capped(field, 1024 * 1024).await.is_err() {
+                if read_field_capped(field, 1024 * 1024, upload_deadline).await.is_err() {
                     let _ = tokio::fs::remove_dir_all(&dir).await;
                     return bad_request("unknown multipart field too large");
                 }
@@ -4024,7 +4298,11 @@ mod range_tests {
 
 #[cfg(test)]
 mod entitlement_tests {
-    use super::{classify_entitlement_key, plan_capabilities, EntitlementClass};
+    use super::{
+        classify_entitlement_key, merge_capabilities, parse_enabled_capabilities,
+        plan_capabilities, profile_cache_key, team_is_free, EntitlementClass, RefreshItem,
+    };
+    use serde_json::json;
 
     fn caps() -> Vec<(String, Vec<String>)> {
         vec![
@@ -4101,6 +4379,149 @@ mod entitlement_tests {
         // Settings-bearing capability: explicit settings warning.
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("settings"));
+    }
+
+    #[test]
+    fn merge_preserves_existing_and_appends_new() {
+        let existing = keys(&["APP_GROUPS", "PUSH_NOTIFICATIONS"]);
+        assert_eq!(
+            merge_capabilities(&existing, &keys(&["PUSH_NOTIFICATIONS", "ICLOUD"])),
+            keys(&["APP_GROUPS", "PUSH_NOTIFICATIONS", "ICLOUD"])
+        );
+        // Already-complete set merges to itself (caller skips PATCH).
+        assert_eq!(
+            merge_capabilities(&existing, &keys(&["APP_GROUPS"])),
+            existing
+        );
+    }
+
+    #[test]
+    fn parse_enabled_private_full_objects() {
+        let known = keys(&["APP_GROUPS", "PUSH_NOTIFICATIONS", "ICLOUD"]);
+        let response = json!({
+            "data": [{
+                "type": "bundleIds",
+                "id": "RES1",
+                "attributes": {"identifier": "com.example.app"},
+                "relationships": {"bundleIdCapabilities": {"data": [
+                    {"type": "bundleIdCapabilities",
+                     "attributes": {"enabled": true, "settings": []},
+                     "relationships": {"capability": {"data": {"type": "capabilities", "id": "APP_GROUPS"}}}},
+                    {"type": "bundleIdCapabilities",
+                     "attributes": {"enabled": false, "settings": []},
+                     "relationships": {"capability": {"data": {"type": "capabilities", "id": "ICLOUD"}}}}
+                ]}}
+            }]
+        });
+        assert_eq!(
+            parse_enabled_capabilities(&response, "com.example.app", &known),
+            Some(keys(&["APP_GROUPS"]))
+        );
+    }
+
+    #[test]
+    fn parse_enabled_linkage_and_included() {
+        let known = keys(&["APP_GROUPS", "PUSH_NOTIFICATIONS"]);
+        let response = json!({
+            "data": [{
+                "type": "bundleIds",
+                "id": "RES1",
+                "attributes": {"identifier": "com.example.app"},
+                "relationships": {"bundleIdCapabilities": {"data": [
+                    {"type": "bundleIdCapabilities", "id": "RES1_PUSH_NOTIFICATIONS"},
+                    {"type": "bundleIdCapabilities", "id": "CAP2"}
+                ]}}
+            }],
+            "included": [
+                {"type": "bundleIdCapabilities", "id": "CAP2",
+                 "attributes": {"capabilityType": "APP_GROUPS", "settings": null}}
+            ]
+        });
+        assert_eq!(
+            parse_enabled_capabilities(&response, "com.example.app", &known),
+            Some(keys(&["PUSH_NOTIFICATIONS", "APP_GROUPS"]))
+        );
+    }
+
+    #[test]
+    fn parse_enabled_unknown_shape_fails_closed() {
+        let known = keys(&["APP_GROUPS"]);
+        // No relationships at all: cannot tell "none enabled" from
+        // "include ignored", so the caller must not PATCH.
+        let no_relationships = json!({
+            "data": [{"type": "bundleIds", "id": "RES1",
+                      "attributes": {"identifier": "com.example.app"}}]
+        });
+        assert_eq!(
+            parse_enabled_capabilities(&no_relationships, "com.example.app", &known),
+            None
+        );
+        // Unresolvable linkage entry: partial set must not PATCH.
+        let unresolved = json!({
+            "data": [{
+                "type": "bundleIds", "id": "RES1",
+                "attributes": {"identifier": "com.example.app"},
+                "relationships": {"bundleIdCapabilities": {"data": [
+                    {"type": "bundleIdCapabilities", "id": "OPAQUE123"}
+                ]}}
+            }]
+        });
+        assert_eq!(
+            parse_enabled_capabilities(&unresolved, "com.example.app", &known),
+            None
+        );
+        // Explicit empty relationship is a recognisable empty set.
+        let empty = json!({
+            "data": [{
+                "type": "bundleIds", "id": "RES1",
+                "attributes": {"identifier": "com.example.app"},
+                "relationships": {"bundleIdCapabilities": {"data": []}}
+            }]
+        });
+        assert_eq!(
+            parse_enabled_capabilities(&empty, "com.example.app", &known),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn team_is_free_matches_status_judgement() {
+        // Type naming free wins regardless of quota.
+        assert!(team_is_free(Some("Free"), Some(100)));
+        assert!(team_is_free(Some("free"), None));
+        // Non-free type string must not override a free-shaped
+        // quota (the old refresh-only judgement called this paid
+        // while /status called it free).
+        assert!(team_is_free(Some("Individual"), Some(10)));
+        assert!(team_is_free(None, Some(3)));
+        // Paid: non-free type with a paid quota, or quota alone.
+        assert!(!team_is_free(Some("Individual"), Some(100)));
+        assert!(!team_is_free(None, Some(100)));
+        // Unknown stays conservative (free), even with a
+        // non-free-looking type and no quota signal.
+        assert!(team_is_free(None, None));
+        assert!(team_is_free(Some("Individual"), None));
+    }
+
+    #[test]
+    fn profile_cache_key_team_identity_must_match() {
+        let item = RefreshItem {
+            bundle_identifier: "com.example.app".to_string(),
+            name: String::new(),
+            app_groups: Vec::new(),
+            entitlement_keys: Vec::new(),
+        };
+        // Stored under the fetched team; a lookup with no stored
+        // team_id is a different key (hence the post-fetch
+        // re-check), and the same team hits.
+        assert_ne!(
+            profile_cache_key("a@example.com", None, "iphone", None, &item),
+            profile_cache_key("a@example.com", Some("TEAM1"), "iphone", None, &item)
+        );
+        assert_eq!(
+            profile_cache_key("a@example.com", Some("TEAM1"), "iphone", None, &item),
+            profile_cache_key("A@example.com", Some("TEAM1"), "iPhone", None, &item)
+        );
     }
 
     #[test]

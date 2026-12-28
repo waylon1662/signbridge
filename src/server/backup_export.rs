@@ -583,12 +583,31 @@ async fn export_backup(
                 "sidebridge.ipa 是软链接，拒绝导出，请放真实文件",
             );
         }
+        // A candidate that exists but cannot be opened (or is not
+        // a regular file) aborts the export: silently exporting
+        // without the IPA would hand back a backup the user
+        // believes is complete.
         match open_regular_file(&path) {
             Ok(file) => {
-                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let len = match file.metadata() {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        return auth::api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "backup_failed",
+                            format!("读取 sidebridge.ipa 信息失败，备份中止：{e}"),
+                        )
+                    }
+                };
                 ipa_entry = Some(("ipas/sidebridge.ipa".to_string(), file, len));
             }
-            Err(_) => {}
+            Err(e) => {
+                return auth::api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "backup_failed",
+                    format!("打开 sidebridge.ipa 失败，备份中止：{e}"),
+                )
+            }
         }
     }
     // Size check from metadata before reading anything into memory.
@@ -1355,9 +1374,6 @@ async fn import_backup(
     // backup without one cannot mix with an older staged package),
     // then DB, then the marker file as the commit point. Any write
     // failure cleans up and reports failure — never success.
-    let pending_db = dir.join("import-pending.db");
-    let pending_ipa = dir.join("import-pending-sidebridge.ipa");
-    let marker = dir.join("import-pending.json");
     // A previously staged pending import must survive a failed
     // re-stage: prepare every new file under a temp name first,
     // park the old pending set aside, and only then swap. Any
@@ -1392,57 +1408,19 @@ async fn import_backup(
             let _ = std::fs::remove_file(&tmp_marker);
             return Err(e);
         }
-        // Park the old pending set (marker first: without it the
-        // old files are never applied mid-swap).
-        let park_id = uuid::Uuid::new_v4();
-        let old_marker = dir.join(format!(".backup-staged-old-{park_id}.json"));
-        let old_db = dir.join(format!(".backup-staged-old-{park_id}.db"));
-        let old_ipa = dir.join(format!(".backup-staged-old-{park_id}.ipa"));
-        let mut parked: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let swap = |parked: &mut Vec<(PathBuf, PathBuf)>| -> std::io::Result<()> {
-            for (live, old) in [
-                (&marker, &old_marker),
-                (&pending_db, &old_db),
-                (&pending_ipa, &old_ipa),
-            ] {
-                if live.exists() {
-                    std::fs::rename(live, old)?;
-                    parked.push((live.clone(), old.clone()));
-                }
-            }
-            // Install the new set, marker last as commit point. A
-            // backup without an IPA leaves no pending IPA, so it
-            // cannot mix with the older staged package.
-            if ipa_range.is_some() {
-                std::fs::rename(&tmp_ipa, &pending_ipa)?;
-            }
-            std::fs::rename(&staged, &pending_db)?;
-            std::fs::rename(&tmp_marker, &marker)?;
-            Ok(())
-        };
-        let result = swap(&mut parked);
-        let parked_out = parked;
-        match result {
-            Ok(()) => {
-                for (_, old) in &parked_out {
-                    let _ = std::fs::remove_file(old);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                // Remove any partially installed new set, then
-                // restore the parked old set untouched.
-                let _ = std::fs::remove_file(&pending_db);
-                let _ = std::fs::remove_file(&pending_ipa);
-                let _ = std::fs::remove_file(&marker);
-                for (live, old) in &parked_out {
-                    let _ = std::fs::rename(old, live);
-                }
-                let _ = std::fs::remove_file(&tmp_ipa);
-                let _ = std::fs::remove_file(&tmp_marker);
-                Err(e)
-            }
+        let park_id = uuid::Uuid::new_v4().to_string();
+        let result = install_pending_set(
+            &dir,
+            &staged,
+            ipa_range.is_some().then_some(tmp_ipa.as_path()),
+            &tmp_marker,
+            &park_id,
+        );
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_ipa);
+            let _ = std::fs::remove_file(&tmp_marker);
         }
+        result
     };
     if let Err(e) = stage_pending() {
         // Only the new staged DB is ours to clean; the previous
@@ -1476,6 +1454,97 @@ async fn import_backup(
         }))
         .into_response()
     }
+}
+
+/// Swap a prepared pending set into place: park the old set
+/// (marker first, so it is never applied mid-swap), install the
+/// new files (marker last as commit point), drop the parked set.
+/// On any failure only files this call actually installed are
+/// removed and only files it actually parked are restored: a
+/// park failure part-way must not delete the not-yet-parked old
+/// pending files, and an install failure must not delete old
+/// files that were never parked.
+fn install_pending_set(
+    dir: &Path,
+    staged_db: &Path,
+    tmp_ipa: Option<&Path>,
+    tmp_marker: &Path,
+    park_id: &str,
+) -> std::io::Result<()> {
+    let pending_db = dir.join("import-pending.db");
+    let pending_ipa = dir.join("import-pending-sidebridge.ipa");
+    let marker = dir.join("import-pending.json");
+    let old_marker = dir.join(format!(".backup-staged-old-{park_id}.json"));
+    let old_db = dir.join(format!(".backup-staged-old-{park_id}.db"));
+    let old_ipa = dir.join(format!(".backup-staged-old-{park_id}.ipa"));
+    let mut parked: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut installed: Vec<PathBuf> = Vec::new();
+    let swap = |parked: &mut Vec<(PathBuf, PathBuf)>,
+                installed: &mut Vec<PathBuf>|
+     -> std::io::Result<()> {
+        for (live, old) in [
+            (&marker, &old_marker),
+            (&pending_db, &old_db),
+            (&pending_ipa, &old_ipa),
+        ] {
+            if live.exists() {
+                std::fs::rename(live, old)?;
+                parked.push((live.clone(), old.clone()));
+            }
+        }
+        // A backup without an IPA leaves no pending IPA, so it
+        // cannot mix with the older staged package.
+        if let Some(tmp_ipa) = tmp_ipa {
+            std::fs::rename(tmp_ipa, &pending_ipa)?;
+            installed.push(pending_ipa.clone());
+        }
+        std::fs::rename(staged_db, &pending_db)?;
+        installed.push(pending_db.clone());
+        std::fs::rename(tmp_marker, &marker)?;
+        installed.push(marker.clone());
+        Ok(())
+    };
+    match swap(&mut parked, &mut installed) {
+        Ok(()) => {
+            for (_, old) in &parked {
+                let _ = std::fs::remove_file(old);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            for live in &installed {
+                let _ = std::fs::remove_file(live);
+            }
+            // Restore in reverse park order: marker last, as the
+            // commit point, mirroring the install order.
+            for (live, old) in parked.iter().rev() {
+                let _ = std::fs::rename(old, live);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Hashes a valid pending marker must carry. A marker without
+/// them (old build, hand-written, tampered) is rejected outright
+/// instead of applying the staged files unverified: the staging
+/// path always writes both hashes (ipaSha256 null only when the
+/// backup has no IPA).
+fn marker_hashes(marker: &serde_json::Value, has_ipa: bool) -> Option<(String, Option<String>)> {
+    let hash = |key: &str| {
+        marker
+            .get(key)
+            .and_then(|h| h.as_str())
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_string())
+    };
+    let db = hash("dbSha256")?;
+    let ipa = if has_ipa {
+        Some(hash("ipaSha256")?)
+    } else {
+        None
+    };
+    Some((db, ipa))
 }
 
 fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
@@ -1624,28 +1693,25 @@ pub async fn apply_pending_import(config: &Config) {
         return;
     };
     // Re-verify before anything live is touched: staged-file
-    // hashes from the marker (when present) plus a full DB
-    // re-validation. A pending import that fails is discarded,
-    // never applied on the strength of the earlier check alone.
+    // hashes from the marker plus a full DB re-validation. A
+    // marker without hashes (old/hand-written) is rejected, not
+    // applied unverified. A pending import that fails is
+    // discarded, never applied on the earlier check alone.
+    let hashes = marker_json
+        .as_ref()
+        .and_then(|v| marker_hashes(v, has_ipa));
     let verify = async {
-        if let Some(expected) = marker_json
-            .as_ref()
-            .and_then(|v| v.get("dbSha256").and_then(|h| h.as_str()))
-        {
-            let actual = file_sha256_hex(&pending_db).map_err(|e| e.to_string())?;
-            if actual != expected {
-                return Err("pending DB hash mismatch".to_string());
-            }
+        let Some((expected_db, expected_ipa)) = hashes else {
+            return Err("pending marker missing staged-file hashes".to_string());
+        };
+        let actual = file_sha256_hex(&pending_db).map_err(|e| e.to_string())?;
+        if actual != expected_db {
+            return Err("pending DB hash mismatch".to_string());
         }
-        if has_ipa {
-            if let Some(expected) = marker_json
-                .as_ref()
-                .and_then(|v| v.get("ipaSha256").and_then(|h| h.as_str()))
-            {
-                let actual = file_sha256_hex(&pending_ipa).map_err(|e| e.to_string())?;
-                if actual != expected {
-                    return Err("pending IPA hash mismatch".to_string());
-                }
+        if let Some(expected) = expected_ipa {
+            let actual = file_sha256_hex(&pending_ipa).map_err(|e| e.to_string())?;
+            if actual != expected {
+                return Err("pending IPA hash mismatch".to_string());
             }
         }
         verify_pending_db(&pending_db).await
@@ -1870,6 +1936,113 @@ fn prune_import_artifacts(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-backup-test-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn install_pending_park_failure_keeps_unparked_old_files() {
+        let dir = temp_dir("park");
+        std::fs::write(dir.join("import-pending.json"), "old-marker").unwrap();
+        std::fs::write(dir.join("import-pending.db"), "old-db").unwrap();
+        std::fs::write(dir.join("import-pending-sidebridge.ipa"), "old-ipa").unwrap();
+        let staged = dir.join("staged.db");
+        let tmp_marker = dir.join("tmp.json");
+        std::fs::write(&staged, "new-db").unwrap();
+        std::fs::write(&tmp_marker, "new-marker").unwrap();
+        // Block parking the DB: the park target is a non-empty
+        // directory, so rename(file -> it) fails after the marker
+        // was already parked.
+        let blocked = dir.join(".backup-staged-old-test.db");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("x"), "x").unwrap();
+        let result = install_pending_set(&dir, &staged, None, &tmp_marker, "test");
+        assert!(result.is_err());
+        // Parked marker restored; unparked old DB/IPA untouched
+        // (the old rollback deleted all three).
+        assert_eq!(
+            std::fs::read_to_string(dir.join("import-pending.json")).unwrap(),
+            "old-marker"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("import-pending.db")).unwrap(),
+            "old-db"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("import-pending-sidebridge.ipa")).unwrap(),
+            "old-ipa"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_pending_install_failure_restores_old_set() {
+        let dir = temp_dir("install");
+        std::fs::write(dir.join("import-pending.json"), "old-marker").unwrap();
+        std::fs::write(dir.join("import-pending.db"), "old-db").unwrap();
+        std::fs::write(dir.join("import-pending-sidebridge.ipa"), "old-ipa").unwrap();
+        let tmp_ipa = dir.join("tmp.ipa");
+        let tmp_marker = dir.join("tmp.json");
+        std::fs::write(&tmp_ipa, "new-ipa").unwrap();
+        std::fs::write(&tmp_marker, "new-marker").unwrap();
+        // Missing staged DB: IPA installs, then the DB rename
+        // fails; rollback removes only the installed IPA and
+        // restores the whole old set.
+        let missing = dir.join("missing.db");
+        let result = install_pending_set(
+            &dir,
+            &missing,
+            Some(&tmp_ipa),
+            &tmp_marker,
+            "test2",
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("import-pending.json")).unwrap(),
+            "old-marker"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("import-pending.db")).unwrap(),
+            "old-db"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("import-pending-sidebridge.ipa")).unwrap(),
+            "old-ipa"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_without_hashes_rejected() {
+        let db_hash = "a".repeat(64);
+        let ipa_hash = "b".repeat(64);
+        // Old marker: hasIpa but no hashes at all.
+        assert!(marker_hashes(&serde_json::json!({"hasIpa": false}), false).is_none());
+        assert!(marker_hashes(
+            &serde_json::json!({"hasIpa": true, "dbSha256": db_hash}),
+            true
+        )
+        .is_none());
+        // Malformed hash rejected too.
+        assert!(marker_hashes(
+            &serde_json::json!({"hasIpa": false, "dbSha256": "xyz"}),
+            false
+        )
+        .is_none());
+        assert_eq!(
+            marker_hashes(
+                &serde_json::json!({"hasIpa": true, "dbSha256": db_hash, "ipaSha256": ipa_hash}),
+                true
+            ),
+            Some((db_hash, Some(ipa_hash)))
+        );
+    }
 
     #[test]
     fn export_password_min_length() {

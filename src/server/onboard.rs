@@ -253,11 +253,33 @@ fn step_rank(step: &str) -> i64 {
 }
 
 /// Advance the wizard step without ever regressing it (a late
-/// pairing upload or a failed re-register must not move a signed
-/// session backwards). The one allowed backwards move is
-/// signing -> team_registered after a failed sign. CAS on the
-/// current step so concurrent writers cannot interleave.
+/// pairing upload or a re-register must not move a signing or
+/// signed session backwards). CAS on the current step so
+/// concurrent writers cannot interleave.
 async fn set_step(state: &AppState, id: &str, step: &str, error: Option<&str>) {
+    set_step_inner(state, id, step, error, false).await
+}
+
+/// The one allowed backwards move, signing -> team_registered
+/// after a failed/interrupted sign. Only the sign runner may
+/// use it: register_team racing a sign must not regress the
+/// session out of signing/signed via the generic path.
+async fn set_step_after_sign_failure(
+    state: &AppState,
+    id: &str,
+    step: &str,
+    error: Option<&str>,
+) {
+    set_step_inner(state, id, step, error, true).await
+}
+
+async fn set_step_inner(
+    state: &AppState,
+    id: &str,
+    step: &str,
+    error: Option<&str>,
+    allow_signing_regress: bool,
+) {
     let current: Option<String> =
         sqlx::query_scalar("SELECT step FROM onboard_sessions WHERE id = ?")
             .bind(id)
@@ -267,7 +289,7 @@ async fn set_step(state: &AppState, id: &str, step: &str, error: Option<&str>) {
             .flatten();
     let Some(current) = current else { return };
     let allowed = step_rank(step) >= step_rank(&current)
-        || (current == "signing" && step == "team_registered");
+        || (allow_signing_regress && current == "signing" && step == "team_registered");
     if !allowed {
         // Still record the error for visibility, keep the step.
         if error.is_some() {
@@ -477,6 +499,24 @@ pub(crate) async fn issue_helper_token(
     state: &AppState,
     session_id: &str,
 ) -> Result<(String, i64), String> {
+    issue_helper_token_inner(state, session_id, false).await
+}
+
+/// Sentinel error: the pairing code was spent/expired between
+/// the caller's check and the token-issuing UPDATE.
+const CODE_SPENT_ERR: &str = "pairing_code_used";
+
+/// With `code_guard`, the issuing UPDATE itself carries the
+/// code conditions (unused, session unexpired, inside the
+/// pairing window) and stamps code_verified_at in the same
+/// statement: a pairing upload marking the code used (or the
+/// window expiring) between a separate verify-CAS and the issue
+/// must not still mint a helper token for a spent code.
+async fn issue_helper_token_inner(
+    state: &AppState,
+    session_id: &str,
+    code_guard: bool,
+) -> Result<(String, i64), String> {
     let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT helper_token_version, expires_at, helper_token_expires_at \
          FROM onboard_sessions WHERE id = ?",
@@ -516,19 +556,39 @@ pub(crate) async fn issue_helper_token(
     // the read and this write bumps the version and clears the
     // hash, and an unconditional update would resurrect the
     // revoked token. Zero rows = revoked (or gone); hand back an
-    // empty token like the already-revoked path.
-    let updated = sqlx::query(
+    // empty token like the already-revoked path. With the code
+    // guard, zero rows instead means the code was spent/expired
+    // in between (or a revoke raced): either way no token is
+    // handed out, reported as CODE_SPENT_ERR.
+    let now = auth::now();
+    let mut query = sqlx::query(if code_guard {
         "UPDATE onboard_sessions SET helper_token_hash = ?, \
-         helper_token_expires_at = ? WHERE id = ? AND helper_token_version = ?",
-    )
+         helper_token_expires_at = ?, \
+         code_verified_at = COALESCE(code_verified_at, ?) \
+         WHERE id = ? AND helper_token_version = ? \
+         AND code_used_at IS NULL AND expires_at > ? \
+         AND created_at >= ?"
+    } else {
+        "UPDATE onboard_sessions SET helper_token_hash = ?, \
+         helper_token_expires_at = ? WHERE id = ? AND helper_token_version = ?"
+    })
     .bind(auth::hash_hex(&token))
-    .bind(effective_expiry)
-    .bind(session_id)
-    .bind(version)
-    .execute(&state.db)
-    .await
-    .map_err(|e| e.to_string())?;
+    .bind(effective_expiry);
+    if code_guard {
+        query = query.bind(now);
+    }
+    query = query.bind(session_id).bind(version);
+    if code_guard {
+        query = query.bind(now).bind(now - PAIRING_UPLOAD_WINDOW_SECS);
+    }
+    let updated = query
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
     if updated.rows_affected() == 0 {
+        if code_guard {
+            return Err(CODE_SPENT_ERR.to_string());
+        }
         return Ok((String::new(), 0));
     }
     Ok((token, (effective_expiry - auth::now()).max(0)))
@@ -616,37 +676,21 @@ async fn code_verify(
             "配对码已超时（15 分钟），请在向导页重新生成",
         );
     }
-    // CAS against the state just checked: a pairing upload marking
-    // the code used (or expiry) between the load and this write
-    // must not still mint a helper token for a spent code.
-    let now = auth::now();
-    let verified = sqlx::query(
-        "UPDATE onboard_sessions SET code_verified_at = COALESCE(code_verified_at, ?) \
-         WHERE id = ? AND code_used_at IS NULL AND expires_at > ? \
-         AND created_at >= ?",
-    )
-    .bind(now)
-    .bind(&session.id)
-    .bind(now)
-    .bind(now - PAIRING_UPLOAD_WINDOW_SECS)
-    .execute(&state.db)
-    .await;
-    match verified {
-        Ok(r) if r.rows_affected() > 0 => {}
-        Ok(_) => {
-            return api_error(
-                StatusCode::CONFLICT,
-                "pairing_code_used",
-                "这个配对码已经用过了或已过期，请重新生成",
-            )
-        }
-        Err(e) => {
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
-        }
-    }
+    // One guarded UPDATE stamps code_verified_at and issues the
+    // helper token atomically under the code conditions (unused,
+    // unexpired, in-window): a pairing upload spending the code
+    // between the load above and this write cannot still mint a
+    // token for a spent code.
     let (helper_token, helper_token_expires_in) =
-        match issue_helper_token(&state, &session.id).await {
+        match issue_helper_token_inner(&state, &session.id, true).await {
             Ok(v) => v,
+            Err(e) if e == CODE_SPENT_ERR => {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "pairing_code_used",
+                    "这个配对码已经用过了或已过期，请重新生成",
+                )
+            }
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
         };
     Json(json!({
@@ -934,10 +978,16 @@ async fn store_pairing(
     if bytes.is_empty() || bytes.len() > PAIRING_MAX_BYTES {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "配对文件为空或过大");
     }
+    // Lockdown records embed their device UDID: cross-check it
+    // against the declared UDID so another device's file cannot be
+    // stored under this UDID (absent key is fine, it is optional).
+    // RemotePairing files carry no UDID key, so the same check is a
+    // no-op there unless a stray mismatched key is present.
     let validated = if pairing_type == "lockdown" {
-        sideload::validate_lockdown_pairing_bytes(bytes)
+        sideload::validate_lockdown_pairing_bytes_for_udid(bytes, &udid)
     } else {
         sideload::validate_pairing_bytes(bytes)
+            .and_then(|()| sideload::check_embedded_udid_matches(bytes, &udid))
     };
     if let Err(e) = validated {
         return api_error(
@@ -1464,6 +1514,48 @@ async fn register_team(
         Ok(guard) => guard,
         Err(_) => return auth::portal_busy_response(),
     };
+    // Re-check the session inside the portal lock: the snapshot
+    // above predates the lock wait, and a sign may have started
+    // (or the session expired / re-locked to another UDID) while
+    // queued. Registering under a signing session, then writing
+    // team_registered over it, would corrupt the wizard state.
+    let fresh = {
+        let row = sqlx::query(&format!(
+            "SELECT {SESSION_COLS} FROM onboard_sessions \
+             WHERE id = ? AND expires_at > ?"
+        ))
+        .bind(&session.id)
+        .bind(auth::now())
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        row.map(|r| row_to_session(&r))
+    };
+    let Some(fresh) = fresh else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "onboard_session_expired",
+            "向导会话不存在或已过期，请重新运行小助手",
+        );
+    };
+    if fresh.udid.as_deref() != Some(udid.as_str())
+        || fresh.pairing_uploaded_at.is_none()
+        || fresh.step == "created"
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "pairing_not_uploaded",
+            "会话状态已变化，先完成配对上传再注册设备",
+        );
+    }
+    if fresh.step == "signing" {
+        return api_error(
+            StatusCode::CONFLICT,
+            "sign_in_progress",
+            "签名正在进行，签完再注册设备",
+        );
+    }
     let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -1804,6 +1896,17 @@ async fn sign_sb(
             "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
         );
     }
+    // Peek the quota BEFORE the certificate query: an exhausted
+    // quota must not still cost a portal round-trip (and queue
+    // behind the portal lock) on every retry. Recorded only
+    // after the CAS below wins, so duplicates do not burn it.
+    if !auth::rate_limit_check(&format!("sign-sb:{}", session.id), 5, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "签名太频繁，稍后再试",
+        );
+    }
     // Confirming the revocation risk is only meaningful when the
     // current certificate count is actually known: if the cert
     // query failed / no account, refuse instead of letting a
@@ -1823,15 +1926,6 @@ async fn sign_sb(
             )
         }
         Err(resp) => return resp,
-    }
-    // Peek the quota before the CAS; record it only after the CAS
-    // wins, so invalid/duplicate submits do not burn it.
-    if !auth::rate_limit_check(&format!("sign-sb:{}", session.id), 5, 3600) {
-        return api_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "签名太频繁，稍后再试",
-        );
     }
     // CAS into 'signing': a double submit (or helper + wizard race)
     // spawns exactly one sign.
@@ -1902,7 +1996,7 @@ async fn run_sign_sb(
 ) {
     let dir = session_dir(&state, &session.id);
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        set_step(&state, &session.id, "team_registered", Some(&format!("创建目录失败：{e}"))).await;
+        set_step_after_sign_failure(&state, &session.id, "team_registered", Some(&format!("创建目录失败：{e}"))).await;
         inflight.finish(&Err(format!("创建目录失败：{e}")));
         return;
     }
@@ -2005,7 +2099,7 @@ async fn run_sign_sb(
                 "Onboard sign {} failed: {message}",
                 auth::mask_tail(&session.id)
             );
-            set_step(&state, &session.id, "team_registered", Some(&message)).await;
+            set_step_after_sign_failure(&state, &session.id, "team_registered", Some(&message)).await;
             inflight.finish(&Err(message));
         }
     }

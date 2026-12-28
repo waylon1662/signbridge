@@ -1116,8 +1116,8 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-    let sem = SEM.get_or_init(|| tokio::sync::Semaphore::new(2));
+    static SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    let sem = SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
     // Bounded queue, in count as well as time: a timeout alone
     // still lets unlimited futures (each holding a password copy)
     // pile up behind two running derivations for 15s. Excess
@@ -1126,14 +1126,26 @@ where
         KDF_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         return Err("kdf queue full".to_string());
     }
-    let _inflight = KdfInflightGuard;
-    let _permit = tokio::time::timeout(std::time::Duration::from_secs(15), sem.acquire())
-        .await
-        .map_err(|_| "kdf queue timeout".to_string())?
-        .map_err(|_| "kdf semaphore closed".to_string())?;
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| format!("kdf task failed: {e}"))
+    let inflight = KdfInflightGuard;
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        sem.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| "kdf queue timeout".to_string())?
+    .map_err(|_| "kdf semaphore closed".to_string())?;
+    // Permit + inflight guard move INTO the blocking task: if
+    // the caller is cancelled while awaiting, the derivation
+    // keeps running on its thread and must keep holding its
+    // slot, or cancelled callers would let unbounded KDFs run
+    // past the cap of 2.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _inflight = inflight;
+        f()
+    })
+    .await
+    .map_err(|e| format!("kdf task failed: {e}"))
 }
 
 /// …record only when verification actually failed…
@@ -1279,6 +1291,39 @@ mod tests {
         assert!(!redact_sensitive(r#"{"password": "hunter2secret"}"#).contains("hunter2"));
         assert!(!redact_sensitive(r#"{"password":"hunter2secret"}"#).contains("hunter2"));
         assert!(!redact_sensitive("'token': 'abc123secret'").contains("abc123secret"));
+    }
+
+    #[tokio::test]
+    async fn kdf_cancelled_caller_keeps_slot_until_blocking_done() {
+        let baseline = KDF_INFLIGHT.load(std::sync::atomic::Ordering::SeqCst);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let task = tokio::spawn(kdf_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            42
+        }));
+        // Wait until the derivation is actually running.
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        // Caller gone, blocking work still running: its slot
+        // (inflight count + semaphore permit) must still be held.
+        assert!(
+            KDF_INFLIGHT.load(std::sync::atomic::Ordering::SeqCst) > baseline,
+            "cancelled KDF released its slot early"
+        );
+        let _ = release_tx.send(());
+        for _ in 0..100 {
+            if KDF_INFLIGHT.load(std::sync::atomic::Ordering::SeqCst) <= baseline {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("KDF slot never released after blocking work finished");
     }
 
     #[test]

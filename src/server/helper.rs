@@ -28,7 +28,12 @@
 //! Auth: `X-Helper-Admin-Token`, issued at login, hash-only in
 //! `helper_admin_tokens`, 30-day expiry, revocable, and bound to the
 //! admin password hash in force at issue time (changing the admin
-//! password revokes all helper tokens). Scope is this API plus the
+//! password revokes all helper tokens). Login with the generated
+//! initial password is allowed so first install is never blocked;
+//! the login/status responses then carry `mustChangePassword: true`
+//! so the helper can prompt the user to change it in the portal
+//! (after which this token is revoked and the helper logs in again
+//! with the new password). Scope is this API plus the
 //! wizard steps the helper drives (state / register-team /
 //! device-token / cert-status / sign-sb, still with X-Onboard-Token;
 //! pairing upload keeps its session-token/code credential). It cannot
@@ -201,6 +206,13 @@ async fn login(
     // racing this login bind the token to the NEW fingerprint,
     // surviving the very change that should revoke it.
     let issued_under = admin::password_fingerprint();
+    // Snapshot with the fingerprint: a racing password change is
+    // rejected below, so this flag always matches the issued token.
+    // The initial password may exchange for a token (first install
+    // must not be blocked); the flag tells the helper to prompt a
+    // portal password change, which revokes this token via the
+    // fingerprint binding.
+    let must_change = admin::must_change_password();
     if !admin::verify_password_async(&req.password).await {
         return api_error(
             StatusCode::UNAUTHORIZED,
@@ -213,13 +225,6 @@ async fn login(
             StatusCode::UNAUTHORIZED,
             "admin_password_changed",
             "管理员密码刚被修改，请用新密码重新登录",
-        );
-    }
-    if admin::password_must_change() {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "password_change_required",
-            "这是首次生成的初始密码，请先打开门户 /admin/password 改密，再用新密码登录小助手",
         );
     }
     // Shared IP bucket is not cleared on success: behind NAT/a
@@ -259,6 +264,7 @@ async fn login(
         "token": token,
         "expiresAt": expires_at,
         "expiresInSecs": TOKEN_TTL_SECS,
+        "mustChangePassword": must_change,
     }))
     .into_response()
 }
@@ -369,6 +375,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let notices = ops::notices(&state, None).await;
     let transport = ops::transport_mode(&state.db).await;
     Json(json!({
+        "mustChangePassword": admin::must_change_password(),
         "appleIdLoggedIn": account.is_some() && !session_missing,
         "sessionMissing": session_missing && account.is_some(),
         "appleId": account.as_deref().map(auth::mask_email),

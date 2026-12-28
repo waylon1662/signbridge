@@ -4,17 +4,27 @@
 //!   password, store only its salted iterated hash in the data
 //!   volume, and print the plaintext to the log exactly once with a
 //!   "save it now, then clear the log" prompt. There is no
-//!   default/weak password (192-bit random), but the log line is
-//!   the only plaintext copy and log rotation is not a cleanup
-//!   guarantee, so a freshly generated initial password is
-//!   flagged must-change: portal/wizard/helper login stay blocked
-//!   (device APIs keep working) until it is changed at
-//!   `/admin/password`, which invalidates the logged plaintext.
-//!   Existing hash files without the flag are unaffected.
+//!   default/weak password. The log line is the only plaintext copy
+//!   and log rotation is not a cleanup guarantee: after saving,
+//!   clear/truncate the container log, or change the password —
+//!   changing it immediately invalidates the logged initial
+//!   password, so the old log line can no longer log in.
 //! - Change it at `/admin/password` (current password required);
 //!   only the new hash is stored, never plaintext. Changing it
 //!   invalidates existing login cookies and the initial password
 //!   printed in the first-start log.
+//! - The generated initial password carries a `must-change` flag in
+//!   its hash line: a session authenticated with it (cookie / Basic
+//!   / header) may only reach `/admin/password` (and `/logout`)
+//!   until the password is changed, which clears the flag. The
+//!   helper first-install flow is not blocked: `/helper/api/login`
+//!   still exchanges the initial password for a helper token (the
+//!   response flags `mustChangePassword`), and that token is bound
+//!   to the password fingerprint, so the eventual change revokes
+//!   it and the helper simply logs in again with the new password.
+//!   Management-channel / proxy-identity requests that present no
+//!   admin credential are not gated by the flag, and pre-flag hash
+//!   lines (existing deployments) count as already changed.
 //! - Forgot it: delete the password file
 //!   (`admin-password.hash` next to the database, override with
 //!   `SIGNBRIDGE_ADMIN_PASSWORD_FILE`) and restart — a fresh one is
@@ -112,6 +122,16 @@ fn hash_password_legacy(password: &str, salt_hex: &str, iterations: u32) -> Stri
 }
 
 fn make_hash_line(password: &str) -> String {
+    make_hash_line_flagged(password, false)
+}
+
+/// `must_change` marks a generated initial password that has not
+/// been replaced yet. The flag lives in the hash line itself so it
+/// is written/cleared atomically with the password (a user-chosen
+/// password is stored without it), and it feeds the password
+/// fingerprint, so helper tokens issued under the initial password
+/// stop validating once the password is changed.
+fn make_hash_line_flagged(password: &str, must_change: bool) -> String {
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     let salt_hex = hex::encode(salt);
@@ -120,20 +140,23 @@ fn make_hash_line(password: &str) -> String {
         &salt,
         HASH_ITERATIONS,
     );
-    format!("v2${HASH_ITERATIONS}${salt_hex}${}", hex::encode(dk))
+    let line = format!("v2${HASH_ITERATIONS}${salt_hex}${}", hex::encode(dk));
+    if must_change {
+        format!("{line}$must-change")
+    } else {
+        line
+    }
 }
 
-fn make_initial_hash_line(password: &str) -> String {
-    format!("{}$must-change", make_hash_line(password))
+fn line_must_change(line: &str) -> bool {
+    line.split('$').nth(4) == Some("must-change")
 }
 
-/// True while a freshly generated initial password is still in
-/// force. Only generation sets the flag; changing the password
-/// writes a plain line and clears it.
-pub fn password_must_change() -> bool {
-    read_hash_line()
-        .map(|line| line.ends_with("$must-change"))
-        .unwrap_or(false)
+/// True while the password in force is still the generated initial
+/// one. Legacy lines without the flag count as already changed, so
+/// existing deployments are not suddenly locked to the change page.
+pub fn must_change_password() -> bool {
+    read_hash_line().map(|line| line_must_change(&line)).unwrap_or(false)
 }
 
 fn valid_hash_line(line: &str) -> bool {
@@ -218,7 +241,7 @@ fn ensure_password() {
         );
     }
     let password = generate_password();
-    match write_hash_line(&make_initial_hash_line(&password)) {
+    match write_hash_line(&make_hash_line_flagged(&password, true)) {
         Ok(()) => {
             // Printed exactly once, SR-style. Only the hash is stored.
             // One line carries the plaintext (not two): fewer copies
@@ -227,11 +250,11 @@ fn ensure_password() {
             info!("SignBridge 门户管理员密码（首次生成，只显示这一次，请立刻保存）:");
             info!("  {password}");
             info!("Portal admin password (generated once, save it now).");
-            info!("首次登录必须改密：打开门户登录后会跳到 /admin/password，");
-            info!("改密前门户/向导/小助手登录不可用（设备刷新不受影响）；");
-            info!("改密后日志里的初始密码立即失效，仍请清理容器日志。");
-            info!("First login must change this password at /admin/password;");
-            info!("portal/wizard/helper login stay blocked until then.");
+            info!("保存后请清理容器日志，日志里这行明文不要长期留存；");
+            info!("用初始密码登录门户会被要求先改密（/admin/password），改密后日志里的初始密码立即失效；");
+            info!("小助手首装可先用初始密码登录，改密后小助手令牌失效、用新密码重新登录即可。");
+            info!("Clear the container log after saving, or change the password");
+            info!("at /admin/password: the logged initial password then stops working.");
             info!(
                 "忘记密码: 删除 {:?} 后重启，会重新生成，数据不动",
                 file_path()
@@ -250,9 +273,12 @@ fn ensure_password() {
 /// Helper admin tokens record it at issue time and stop validating
 /// when it changes, so changing (or regenerating) the admin password
 /// revokes every outstanding helper token, like login cookies.
-pub fn password_fingerprint() -> String {
-    let line = read_hash_line().unwrap_or_default();
+fn fingerprint_of(line: &str) -> String {
     hex::encode(Sha256::digest(line.as_bytes()))
+}
+
+pub fn password_fingerprint() -> String {
+    fingerprint_of(&read_hash_line().unwrap_or_default())
 }
 
 /// Short-lived cache of a just-verified password so Basic/header
@@ -491,6 +517,62 @@ async fn basic_or_header_valid(headers: &HeaderMap) -> bool {
 /// Built-in-password login via cookie, Basic auth, or header.
 pub async fn admin_logged_in(headers: &HeaderMap) -> bool {
     cookie_valid(headers) || basic_or_header_valid(headers).await
+}
+
+/// Cheap presence check (no verification, no file read): only a
+/// request presenting an admin credential can be an initial-
+/// password session, so management-channel / proxy-identity
+/// requests without one skip the must-change gate entirely.
+fn has_admin_credential(headers: &HeaderMap) -> bool {
+    if presented_admin_password(headers).is_some() {
+        return true;
+    }
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(|cookie| {
+            cookie.split(';').any(|part| {
+                part.trim()
+                    .strip_prefix(&format!("{COOKIE_NAME}="))
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Paths an initial-password session may still reach. `/login` and
+/// `/logout` are gate-exempt already; everything else non-exempt
+/// (portal pages, wizard, server functions, backup) waits until
+/// the password has been changed. Exempt scoped-credential paths
+/// (helper / device / sign / install) are never blocked here, so
+/// helper first install and phone refresh keep working.
+fn must_change_allows(path: &str) -> bool {
+    path == "/admin/password"
+}
+
+/// API-style requests get a JSON 403 the caller can surface;
+/// page navigations redirect to the change form.
+fn must_change_is_api(path: &str, method: &axum::http::Method) -> bool {
+    use axum::http::Method;
+    !matches!(*method, Method::GET | Method::HEAD)
+        || path.starts_with("/api/")
+        || path.starts_with("/onboard/api/")
+        || path.starts_with("/helper/api/")
+}
+
+fn must_change_block(path: &str, method: &axum::http::Method) -> Response {
+    let mut resp = if must_change_is_api(path, method) {
+        auth::api_error(
+            StatusCode::FORBIDDEN,
+            "password_change_required",
+            "这是首次生成的初始密码，请先打开 /admin/password 修改密码再继续",
+        )
+    } else {
+        Redirect::to("/admin/password?must_change=1").into_response()
+    };
+    add_security_headers(&mut resp, path);
+    resp
 }
 
 fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
@@ -740,23 +822,18 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let exempt = is_exempt(&path, req.headers());
     if exempt || auth::portal_logged_in(req.headers()).await {
-        // Fresh initial password still in force: block portal and
-        // wizard use until it is changed, so the plaintext printed
-        // in the first-start log cannot stay valid indefinitely.
-        // Exempt device APIs keep working; the change page itself
-        // (and login/logout, which are exempt) stay reachable.
-        if !exempt && path != "/admin/password" && password_must_change() {
-            if path.starts_with("/onboard/api/")
-                || path.starts_with("/api/")
-                || path.starts_with("/helper/api/")
-            {
-                return auth::api_error(
-                    StatusCode::FORBIDDEN,
-                    "password_change_required",
-                    "首次登录必须先修改管理员密码：打开门户 /admin/password 改密",
-                );
-            }
-            return Redirect::to("/admin/password").into_response();
+        // Initial-password session: only the change form (plus the
+        // exempt login/logout and scoped-credential paths) until
+        // the password is replaced. Verified credential required —
+        // a bogus cookie riding the management channel or a proxy
+        // identity is not an initial-password login.
+        if !exempt
+            && !must_change_allows(&path)
+            && has_admin_credential(req.headers())
+            && must_change_password()
+            && admin_logged_in(req.headers()).await
+        {
+            return must_change_block(&path, req.method());
         }
         if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
             return auth::api_error(
@@ -853,11 +930,18 @@ fn page(title: &str, body: &str) -> Html<String> {
     ))
 }
 
+/// After a successful login the initial password goes straight to
+/// the change form, ignoring any `next` the gate would bounce.
+fn post_login_target(next: Option<String>, must_change: bool) -> String {
+    if must_change {
+        "/admin/password?must_change=1".to_string()
+    } else {
+        safe_next(next)
+    }
+}
+
 async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response {
     if auth::portal_logged_in(&headers).await {
-        if password_must_change() {
-            return Redirect::to("/admin/password").into_response();
-        }
         return Redirect::to(&safe_next(q.next)).into_response();
     }
     let error = if q.error.is_some() {
@@ -875,8 +959,8 @@ async fn login_page(Query(q): Query<LoginQuery>, headers: HeaderMap) -> Response
              <label>管理员密码 / Admin password\
              <input type=\"password\" name=\"password\" autocomplete=\"current-password\" autofocus required></label>\
              <button type=\"submit\">登录 / Log in</button></form>\
-             <p class=\"muted\">首次密码在容器日志里，只显示一次；保存后请清理日志，\
-             或登录后改密使日志里的初始密码失效。忘记了删数据卷里的 \
+             <p class=\"muted\">首次密码在容器日志里，只显示一次；保存后请清理日志。\
+             用初始密码登录后会被要求先改密，改密后日志里的初始密码失效。忘记了删数据卷里的 \
              admin-password.hash 后重启重新生成。</p>"
         ),
     )
@@ -898,12 +982,8 @@ async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Respon
         return Redirect::to("/login?error=1").into_response();
     }
     // Shared IP bucket not cleared on success (see basic auth).
-    let target = if password_must_change() {
-        "/admin/password".to_string()
-    } else {
-        safe_next(form.next)
-    };
-    let mut resp = Redirect::to(&target).into_response();
+    let mut resp = Redirect::to(&post_login_target(form.next, must_change_password()))
+        .into_response();
     if let Ok(value) = make_cookie(&headers).parse() {
         resp.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -929,11 +1009,6 @@ async fn logout(headers: HeaderMap) -> Response {
 }
 
 async fn change_page(Query(q): Query<LoginQuery>) -> Response {
-    let must = if password_must_change() {
-        "<p class=\"err\">这是首次生成的初始密码，必须先改密才能使用门户/向导/小助手。 /          This is the generated initial password; change it before using the portal.</p>"
-    } else {
-        ""
-    };
     let done = if q.error.as_deref() == Some("done") {
         "<p class=\"ok\">密码已修改，旧密码（含首次生成时日志里的初始密码）已失效。\
          仍建议清理含初始密码的旧容器日志。 / Password changed; the old password, \
@@ -941,6 +1016,11 @@ async fn change_page(Query(q): Query<LoginQuery>) -> Response {
          Clearing that old log is still recommended.</p>"
     } else if q.error.is_some() {
         "<p class=\"err\">改密失败：当前密码不对、新密码太短（至少 12 位）或两次不一致</p>"
+    } else if must_change_password() {
+        "<p class=\"err\">你正在用首次生成的初始密码登录，请先改成自己的密码；\
+         改完之前门户其他页面不可用。改密后小助手令牌会失效，用新密码在小助手里重新登录即可。\
+         / You logged in with the generated initial password: change it first. \
+         Helper tokens are revoked by the change; log the helper in again with the new password.</p>"
     } else {
         ""
     };
@@ -1063,9 +1143,69 @@ mod tests {
         assert!(!valid_hash_line(&format!("v2$600000$zz${hash}")));
         assert!(!valid_hash_line(&format!("v2$600000${salt}$abcd")));
         assert!(!valid_hash_line("v3$600000$aa$bb"));
-        assert!(valid_hash_line(&format!(
-            "v2$600000${salt}${hash}$must-change"
-        )));
-        assert!(!valid_hash_line(&format!("v2$600000${salt}${hash}$bogus")));
+    }
+
+    #[test]
+    fn must_change_flag_round_trip() {
+        let salt = "ab".repeat(16);
+        let hash = "cd".repeat(32);
+        let initial = format!("v2$600000${salt}${hash}$must-change");
+        let changed = format!("v2$600000${salt}${hash}");
+        assert!(valid_hash_line(&initial));
+        assert!(line_must_change(&initial));
+        // A user-chosen password is stored without the flag, and
+        // legacy pre-flag lines count as already changed.
+        assert!(valid_hash_line(&changed));
+        assert!(!line_must_change(&changed));
+        assert!(!line_must_change(&format!("v1$210000${salt}${hash}")));
+        // Only the exact flag is accepted; anything else is a
+        // corrupt/tampered line and must not verify.
+        assert!(!valid_hash_line(&format!("{changed}$must_change")));
+        assert!(!valid_hash_line(&format!("{initial}$extra")));
+        // The flag feeds the fingerprint helper tokens bind to, so
+        // clearing it by changing the password revokes tokens
+        // issued under the initial password.
+        assert_ne!(fingerprint_of(&initial), fingerprint_of(&changed));
+    }
+
+    #[test]
+    fn must_change_gate_decisions() {
+        use axum::http::Method;
+        assert!(must_change_allows("/admin/password"));
+        assert!(!must_change_allows("/"));
+        assert!(!must_change_allows("/admin/backup"));
+        assert!(!must_change_allows("/onboard"));
+        // Page navigations redirect; mutations and API calls get
+        // the JSON 403 instead of an HTML redirect.
+        assert!(!must_change_is_api("/", &Method::GET));
+        assert!(!must_change_is_api("/settings", &Method::HEAD));
+        assert!(must_change_is_api("/admin/backup/export", &Method::POST));
+        assert!(must_change_is_api("/api/export_pairing", &Method::GET));
+        assert!(must_change_is_api("/onboard/api/state", &Method::GET));
+        assert_eq!(
+            post_login_target(Some("/onboard".into()), true),
+            "/admin/password?must_change=1"
+        );
+        assert_eq!(post_login_target(Some("/onboard".into()), false), "/onboard");
+        assert_eq!(post_login_target(None, false), "/");
+    }
+
+    #[test]
+    fn admin_credential_presence() {
+        let mut headers = HeaderMap::new();
+        assert!(!has_admin_credential(&headers));
+        headers.insert(header::COOKIE, "other=1".parse().unwrap());
+        assert!(!has_admin_credential(&headers));
+        headers.insert(header::COOKIE, "sb_admin=".parse().unwrap());
+        assert!(!has_admin_credential(&headers));
+        headers.insert(
+            header::COOKIE,
+            "other=1; sb_admin=123.abc".parse().unwrap(),
+        );
+        assert!(has_admin_credential(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-admin-password", "secret".parse().unwrap());
+        assert!(has_admin_credential(&headers));
     }
 }

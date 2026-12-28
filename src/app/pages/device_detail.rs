@@ -297,6 +297,14 @@ fn DeviceManagementCard(
                                 if b64.is_empty() {
                                     return;
                                 }
+                                // Overwrites a known device's stored
+                                // pairing: confirm first (the server
+                                // still verifies ownership live).
+                                if !confirm(
+                                    "重新导入会覆盖这台设备现有的配对文件，确定继续吗？",
+                                ) {
+                                    return;
+                                }
                                 reimport_action
                                     .dispatch(ReimportPairing {
                                         device_id: did.get_untracked(),

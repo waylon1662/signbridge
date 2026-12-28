@@ -124,6 +124,22 @@ pub enum LoginFailure {
     Other,
 }
 
+/// Whole-token match: "429" inside a longer number/identifier
+/// (14290, 4290, abc429) is not an HTTP 429.
+fn contains_token(msg: &str, token: &str) -> bool {
+    let bytes = msg.as_bytes();
+    let needle = token.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    bytes.windows(needle.len()).enumerate().any(|(i, w)| {
+        w == needle
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && (i + needle.len() == bytes.len()
+                || !bytes[i + needle.len()].is_ascii_alphanumeric())
+    })
+}
+
 pub fn classify_login_failure(msg: &str) -> LoginFailure {
     if msg.contains("-29004") {
         LoginFailure::IdentityRefused
@@ -131,7 +147,7 @@ pub fn classify_login_failure(msg: &str) -> LoginFailure {
         LoginFailure::IdentityNotProvisioned
     } else if msg.contains("-20970") || msg.contains("-20101") || msg.contains("-22406") {
         LoginFailure::Credentials
-    } else if msg.contains("429") || msg.contains("-20209") {
+    } else if contains_token(msg, "429") || msg.contains("-20209") {
         LoginFailure::RateLimited
     } else {
         LoginFailure::Other
@@ -285,7 +301,11 @@ pub async fn begin_login(
         logins.insert(session_key.clone(), pending.clone());
         old_logins
     };
-    drop(begin_guard);
+    // begin_guard is held until the login thread is spawned
+    // below: dropping it here let a second begin bump the
+    // generation and drain this pending login during the
+    // unwind wait, after which this call still spawned a stale
+    // thread for a superseded generation.
     // Serialize against the superseded thread for the same Apple ID:
     // give it a bounded window to unwind (its generation is already
     // stale, so any late write is refused even if it outlives this).
@@ -739,6 +759,7 @@ pub async fn begin_login(
             *result_clone.lock().await = Some(outcome);
         });
         });
+    drop(begin_guard);
     if let Err(e) = spawn_result {
         state.pending_logins.lock().await.remove(&session_key);
         return Err(format!("登录线程启动失败：{e}"));
@@ -1203,6 +1224,20 @@ mod tests {
         for msg in ["-20101", "-22406", "-20209 locked", "HTTP 429"] {
             let (o, _) = simulate(&[msg, "ok"], None);
             assert!(matches!(o, Outcome::Failed { attempts: 1, .. }), "{msg}");
+        }
+    }
+
+    #[test]
+    fn rate_limited_429_needs_token_boundary() {
+        for msg in ["HTTP 429", "429 Too Many Requests", "(429)", "status:429"] {
+            assert_eq!(
+                classify_login_failure(msg),
+                LoginFailure::RateLimited,
+                "{msg}"
+            );
+        }
+        for msg in ["error 14290", "code 4290", "id abc429", "429abc"] {
+            assert_eq!(classify_login_failure(msg), LoginFailure::Other, "{msg}");
         }
     }
 

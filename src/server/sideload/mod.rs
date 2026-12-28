@@ -84,7 +84,9 @@ async fn open_cdtunnel_verified(
             .ok_or_else(|| anyhow::anyhow!("UniqueDeviceID is not a string"))
     })
     .await?;
-    if actual.trim().to_uppercase() != expected_udid.trim().to_uppercase() {
+    // Case/hyphen-insensitive: lockdown may spell the UDID
+    // without the hyphen the stored record carries.
+    if !udids_match(&actual, expected_udid) {
         return Err(anyhow::anyhow!(
             "device at {} is {}…, not the expected {}…; refusing to operate on the wrong device",
             mask_tail(device_ip),
@@ -412,16 +414,20 @@ pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<
 /// cross-protocol ambiguity test below.
 const RP_REQUIRED_KEYS: [&str; 3] = ["private_key", "public_key", "identifier"];
 
-/// Lockdown pair-record required keys. EscrowBag and UDID are NOT
-/// required: the idevice crate's RawPairingFile models both as
-/// Option (EscrowBag is absent on Apple Watch), so files produced
-/// by our own helper ecosystem may legitimately lack them and
-/// requiring all ten keys would reject those uploads. When present
-/// they must still be well-typed and non-empty.
-const LOCKDOWN_REQUIRED_STRING_KEYS: [&str; 3] = ["WiFiMACAddress", "SystemBUID", "HostID"];
+/// Lockdown pair-record keys. Only the certificates and the host
+/// private key are required: without real-device evidence that
+/// every helper-produced record carries WiFiMACAddress /
+/// SystemBUID / HostID / RootPrivateKey (EscrowBag and UDID are
+/// already known-optional — idevice models both as Option,
+/// EscrowBag absent on Apple Watch), requiring them risks
+/// rejecting legitimate helper output. Optional keys, when
+/// present, must still be well-typed and non-empty; certificates
+/// are always checked.
+const LOCKDOWN_OPTIONAL_STRING_KEYS: [&str; 3] = ["WiFiMACAddress", "SystemBUID", "HostID"];
 const LOCKDOWN_REQUIRED_CERT_KEYS: [&str; 3] =
     ["RootCertificate", "HostCertificate", "DeviceCertificate"];
-const LOCKDOWN_REQUIRED_PRIVATE_KEY_KEYS: [&str; 2] = ["RootPrivateKey", "HostPrivateKey"];
+const LOCKDOWN_REQUIRED_PRIVATE_KEY_KEYS: [&str; 1] = ["HostPrivateKey"];
+const LOCKDOWN_OPTIONAL_PRIVATE_KEY_KEYS: [&str; 1] = ["RootPrivateKey"];
 
 fn pairing_dict(bytes: &[u8]) -> Option<plist::Dictionary> {
     plist::from_bytes(bytes).ok()
@@ -464,11 +470,11 @@ fn rp_keys_satisfied(dict: &plist::Dictionary) -> bool {
 }
 
 /// Required lockdown keys that are missing or ill-typed, plus
-/// optional keys (EscrowBag/UDID) that are present but ill-typed.
+/// optional keys that are present but ill-typed.
 fn lockdown_bad_keys(dict: &plist::Dictionary) -> Vec<&'static str> {
     let mut bad = Vec::new();
-    for key in LOCKDOWN_REQUIRED_STRING_KEYS {
-        if !non_empty_string(dict, key) {
+    for key in LOCKDOWN_OPTIONAL_STRING_KEYS {
+        if dict.get(key).is_some() && !non_empty_string(dict, key) {
             bad.push(key);
         }
     }
@@ -490,6 +496,13 @@ fn lockdown_bad_keys(dict: &plist::Dictionary) -> Vec<&'static str> {
             bad.push(key);
         }
     }
+    for key in LOCKDOWN_OPTIONAL_PRIVATE_KEY_KEYS {
+        if let Some(v) = dict.get(key) {
+            if !looks_like_pem_or_der(v, "PRIVATE KEY") {
+                bad.push(key);
+            }
+        }
+    }
     if let Some(v) = dict.get("EscrowBag") {
         let ok = match v {
             plist::Value::Data(d) => !d.is_empty(),
@@ -508,6 +521,57 @@ fn lockdown_bad_keys(dict: &plist::Dictionary) -> Vec<&'static str> {
 
 fn lockdown_keys_satisfied(dict: &plist::Dictionary) -> bool {
     lockdown_bad_keys(dict).is_empty()
+}
+
+/// UDID equality ignoring case and hyphens: the same device is
+/// spelled `00008110-001A…` in one place and `00008110001a…` in
+/// another, and neither spelling should fail an ownership check.
+pub fn udids_match(a: &str, b: &str) -> bool {
+    fn normalized(s: &str) -> String {
+        s.trim()
+            .chars()
+            .filter(|c| *c != '-')
+            .collect::<String>()
+            .to_uppercase()
+    }
+    let (a, b) = (normalized(a), normalized(b));
+    !a.is_empty() && a == b
+}
+
+/// Cross-check a pairing file's embedded `UDID` key (lockdown pair
+/// records carry one; RemotePairing files normally do not) against
+/// the declared/target UDID. A present-but-mismatched UDID means
+/// the file belongs to another device and is rejected; a file
+/// without the key is not penalised (the key is optional — see
+/// LOCKDOWN_REQUIRED_* above). Values are never echoed in errors.
+pub fn check_embedded_udid_matches(bytes: &[u8], expected_udid: &str) -> anyhow::Result<()> {
+    let Some(dict) = pairing_dict(bytes) else {
+        // Unparseable as a plist dict: structural validation of the
+        // declared type reports that; nothing to cross-check here.
+        return Ok(());
+    };
+    check_embedded_udid_in_dict(&dict, expected_udid)
+}
+
+fn check_embedded_udid_in_dict(
+    dict: &plist::Dictionary,
+    expected_udid: &str,
+) -> anyhow::Result<()> {
+    let Some(value) = dict.get("UDID") else {
+        return Ok(());
+    };
+    let Some(embedded) = value.as_string().filter(|s| !s.trim().is_empty()) else {
+        return Err(anyhow::anyhow!(
+            "Invalid pairing file: UDID key is present but not a non-empty string"
+        ));
+    };
+    if !udids_match(embedded, expected_udid) {
+        return Err(anyhow::anyhow!(
+            "Pairing file UDID does not match the declared device UDID; \
+             refusing to store another device's pairing file"
+        ));
+    }
+    Ok(())
 }
 
 /// Parse an RPPairing plist to confirm it is structurally valid.
@@ -535,6 +599,24 @@ pub fn validate_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
 /// is ambiguous and rejected even though the declared type is
 /// lockdown.
 pub fn validate_lockdown_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
+    validate_lockdown_pairing_inner(bytes, None)
+}
+
+/// As above, plus: when the pair record carries a `UDID` key it
+/// must name `expected_udid` (case/hyphen-insensitive), so a
+/// lockdown file for another device cannot be stored under this
+/// device's UDID on the strength of the declared UDID alone.
+pub fn validate_lockdown_pairing_bytes_for_udid(
+    bytes: &[u8],
+    expected_udid: &str,
+) -> anyhow::Result<()> {
+    validate_lockdown_pairing_inner(bytes, Some(expected_udid))
+}
+
+fn validate_lockdown_pairing_inner(
+    bytes: &[u8],
+    expected_udid: Option<&str>,
+) -> anyhow::Result<()> {
     let dict: plist::Dictionary = plist::from_bytes(bytes)
         .map_err(|e| anyhow::anyhow!("Invalid lockdown pairing file: {e}"))?;
     let bad = lockdown_bad_keys(&dict);
@@ -551,6 +633,9 @@ pub fn validate_lockdown_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
              it as lockdown",
             RP_REQUIRED_KEYS.join(", ")
         ));
+    }
+    if let Some(expected) = expected_udid {
+        check_embedded_udid_in_dict(&dict, expected)?;
     }
     Ok(())
 }
@@ -1711,13 +1796,9 @@ mod pairing_validation_tests {
     #[test]
     fn lockdown_missing_required_key_rejected() {
         for key in [
-            "WiFiMACAddress",
-            "SystemBUID",
-            "HostID",
             "RootCertificate",
             "HostCertificate",
             "DeviceCertificate",
-            "RootPrivateKey",
             "HostPrivateKey",
         ] {
             let bytes = plist_xml(&lockdown_entries(Some(key)));
@@ -1731,7 +1812,59 @@ mod pairing_validation_tests {
     }
 
     #[test]
+    fn lockdown_without_optional_keys_passes() {
+        // No real-device evidence every helper record carries
+        // these; absence must not reject the upload.
+        for key in ["WiFiMACAddress", "SystemBUID", "HostID", "RootPrivateKey"] {
+            let bytes = plist_xml(&lockdown_entries(Some(key)));
+            assert!(
+                validate_lockdown_pairing_bytes(&bytes).is_ok(),
+                "missing optional {key} must pass"
+            );
+        }
+        // All four absent at once (minimal helper record: certs +
+        // host key only, plus EscrowBag/UDID dropped too).
+        let mut entries = lockdown_entries(None);
+        for key in [
+            "WiFiMACAddress",
+            "SystemBUID",
+            "HostID",
+            "RootPrivateKey",
+            "EscrowBag",
+            "UDID",
+        ] {
+            let bytes = plist_xml(&lockdown_entries(Some(key)));
+            assert!(validate_lockdown_pairing_bytes(&bytes).is_ok());
+            entries = entries.replace(
+                &format!("<key>{key}</key>"),
+                &format!("<key>Absent{key}</key>"),
+            );
+        }
+        // Renamed-away optional keys are just extra keys; the
+        // required certs/host key still carry the file. (The
+        // renamed RootPrivateKey value is inert extra data.)
+        assert!(validate_lockdown_pairing_bytes(&plist_xml(&entries)).is_ok());
+    }
+
+    #[test]
     fn lockdown_ill_typed_optional_key_rejected() {
+        // Present-but-ill-typed optional keys still fail.
+        for (key, bad) in [
+            ("WiFiMACAddress", "<key>WiFiMACAddress</key><integer>7</integer>"),
+            ("SystemBUID", "<key>SystemBUID</key><string> </string>"),
+            ("HostID", "<key>HostID</key><integer>7</integer>"),
+            (
+                "RootPrivateKey",
+                "<key>RootPrivateKey</key><string>junk</string>",
+            ),
+        ] {
+            let entries = lockdown_entries(Some(key)) + bad;
+            let bytes = plist_xml(&entries);
+            assert!(
+                validate_lockdown_pairing_bytes(&bytes).is_err(),
+                "ill-typed optional {key} must be rejected"
+            );
+        }
         let entries = lockdown_entries(Some("EscrowBag"))
             + "<key>EscrowBag</key><integer>7</integer>";
         let bytes = plist_xml(&entries);
@@ -1772,5 +1905,57 @@ mod pairing_validation_tests {
         assert!(validate_pairing_bytes(&lockdown).is_err());
         let rp = plist_xml(&rp_entries(None));
         assert!(validate_lockdown_pairing_bytes(&rp).is_err());
+    }
+
+    // Fixture UDID embedded by lockdown_entries.
+    const FIXTURE_UDID: &str = "00008110-001A2B3C4D5E6F70";
+
+    #[test]
+    fn lockdown_embedded_udid_matching_declared_passes() {
+        let bytes = plist_xml(&lockdown_entries(None));
+        assert!(validate_lockdown_pairing_bytes_for_udid(&bytes, FIXTURE_UDID).is_ok());
+        // Case and hyphen spelling differences are the same device.
+        assert!(
+            validate_lockdown_pairing_bytes_for_udid(&bytes, "00008110001a2b3c4d5e6f70")
+                .is_ok()
+        );
+        assert!(check_embedded_udid_matches(&bytes, " 00008110-001a2b3c4d5e6f70 ").is_ok());
+    }
+
+    #[test]
+    fn lockdown_embedded_udid_mismatch_rejected() {
+        let bytes = plist_xml(&lockdown_entries(None));
+        let err = validate_lockdown_pairing_bytes_for_udid(&bytes, "00008110-001A2B3C4D5E6F71")
+            .expect_err("another device's lockdown file must be rejected");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        // Error must not echo either UDID.
+        assert!(!err.to_string().contains(FIXTURE_UDID), "{err}");
+        assert!(check_embedded_udid_matches(&bytes, "00008110-001A2B3C4D5E6F71").is_err());
+    }
+
+    #[test]
+    fn lockdown_without_udid_key_not_rejected_by_cross_check() {
+        let bytes = plist_xml(&lockdown_entries(Some("UDID")));
+        assert!(validate_lockdown_pairing_bytes_for_udid(&bytes, FIXTURE_UDID).is_ok());
+        assert!(check_embedded_udid_matches(&bytes, FIXTURE_UDID).is_ok());
+        // RemotePairing files carry no UDID key either.
+        let rp = plist_xml(&rp_entries(None));
+        assert!(check_embedded_udid_matches(&rp, FIXTURE_UDID).is_ok());
+    }
+
+    #[test]
+    fn embedded_udid_ill_typed_rejected() {
+        let entries = lockdown_entries(Some("UDID")) + "<key>UDID</key><integer>7</integer>";
+        let bytes = plist_xml(&entries);
+        assert!(validate_lockdown_pairing_bytes_for_udid(&bytes, FIXTURE_UDID).is_err());
+        assert!(check_embedded_udid_matches(&bytes, FIXTURE_UDID).is_err());
+    }
+
+    #[test]
+    fn udids_match_normalizes_case_and_hyphens_only() {
+        assert!(udids_match(FIXTURE_UDID, "00008110001a2b3c4d5e6f70"));
+        assert!(!udids_match(FIXTURE_UDID, "00008110-001A2B3C4D5E6F71"));
+        assert!(!udids_match("", ""));
+        assert!(!udids_match(FIXTURE_UDID, ""));
     }
 }

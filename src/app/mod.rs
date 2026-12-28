@@ -1389,16 +1389,6 @@ pub async fn reimport_pairing(
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    // Replacing a device credential is strict-admin only, same as
-    // exporting one: the management channel alone is not enough.
-    let headers = leptos_axum::extract::<axum::http::HeaderMap>()
-        .await
-        .map_err(|_| ServerFnError::new("无法读取请求头"))?;
-    if !crate::server::admin::admin_logged_in(&headers).await {
-        return Err(ServerFnError::new(
-            "重新导入配对文件需要先用管理员密码登录",
-        ));
-    }
 
     let device = db::get_device(&state.db, &device_id)
         .await
@@ -1411,11 +1401,16 @@ pub async fn reimport_pairing(
     let bytes = BASE64_STANDARD
         .decode(&pairing_blob_b64)
         .map_err(|e| ServerFnError::new(format!("base64 无效：{e}")))?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(ServerFnError::new("配对文件过大"));
+    if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+        return Err(ServerFnError::new("配对文件为空或过大"));
     }
 
+    // Same structural bar as the onboard upload path (incl. the
+    // dual-protocol rejection), plus the embedded-UDID cross-check
+    // when the file carries a UDID key.
     sideload::validate_pairing_bytes(&bytes).map_err(|e| ServerFnError::new(e.to_string()))?;
+    sideload::check_embedded_udid_matches(&bytes, &device.udid)
+        .map_err(|_| ServerFnError::new("配对文件属于另一台设备，已拒绝导入"))?;
 
     // Ownership: the pairing must actually talk to this device and
     // report the same UDID; otherwise refuse (wrong-device file or
@@ -1433,7 +1428,7 @@ pub async fn reimport_pairing(
     };
     let (fetched_udid, _name) = fetched
         .map_err(|e| ServerFnError::new(format!("无法用新配对文件连接设备验证归属：{e}")))?;
-    if fetched_udid.trim().to_uppercase() != device.udid.trim().to_uppercase() {
+    if !sideload::udids_match(&fetched_udid, &device.udid) {
         return Err(ServerFnError::new(
             "配对文件属于另一台设备，已拒绝导入",
         ));
@@ -1447,35 +1442,59 @@ pub async fn reimport_pairing(
         &crate::server::crypto::ctx_pairing(&device.udid, "rppairing"),
         &bytes,
     );
-    // Both stores in one transaction: devices.pairing_blob and
-    // device_pairings.rppairing must never diverge (a swallowed
-    // second-write error previously left the stale pairing in
-    // device_pairings). The mDNS address is kept: replacing the
-    // pairing does not invalidate the device's address, and
-    // clearing it broke scheduled refresh until rediscovery.
+    // All three writes in one immediate transaction, re-checking
+    // inside it that the device row still is the device ownership
+    // was verified against (the live check above is slow; the row
+    // may have been deleted/replaced meanwhile). Any failure rolls
+    // back instead of leaving devices/device_pairings disagreeing,
+    // and no write error is swallowed.
     let mut tx = state
         .db
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
-    sqlx::query("UPDATE devices SET pairing_blob = ? WHERE id = ?")
-        .bind(&encrypted)
-        .bind(&device_id)
+    let current_udid: Option<String> =
+        sqlx::query_scalar("SELECT udid FROM devices WHERE id = ?")
+            .bind(&device_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
+    match current_udid {
+        Some(udid) if sideload::udids_match(&udid, &device.udid) => {}
+        _ => {
+            let _ = tx.rollback().await;
+            return Err(ServerFnError::new(
+                "设备记录已变更，请刷新页面后重新导入",
+            ));
+        }
+    }
+    let write_result: Result<(), sqlx::Error> = async {
+        sqlx::query("UPDATE devices SET pairing_blob = ? WHERE id = ?")
+            .bind(&encrypted)
+            .bind(&device_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
+             VALUES (?, 'rppairing', ?, ?) \
+             ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+             pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+        )
+        .bind(&device.udid)
+        .bind(&enc_pairing)
+        .bind(crate::server::auth::now())
         .execute(&mut *tx)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-    sqlx::query(
-        "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
-         VALUES (?, 'rppairing', ?, ?) \
-         ON CONFLICT(udid, pairing_type) DO UPDATE SET \
-         pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
-    )
-    .bind(&device.udid)
-    .bind(&enc_pairing)
-    .bind(crate::server::auth::now())
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| ServerFnError::new(e.to_string()))?;
+        .await?;
+        // mDNS address kept: replacing the pairing does not
+        // invalidate the device address; clearing it broke
+        // scheduled refresh until rediscovery.
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_result {
+        let _ = tx.rollback().await;
+        return Err(ServerFnError::new(e.to_string()));
+    }
     tx.commit()
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
