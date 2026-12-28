@@ -636,6 +636,7 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
                     | "/onboard/api/device-token"
                     | "/onboard/api/cert-status"
                     | "/onboard/api/sign-sb"
+                    | "/onboard/api/pairing/confirm"
             ))
 }
 
