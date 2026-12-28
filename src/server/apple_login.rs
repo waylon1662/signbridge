@@ -507,6 +507,13 @@ pub async fn begin_login(
                             + crate::server::auth::PORTAL_EXTERNAL_TIMEOUT,
                     )));
                     let deadline_cb = network_deadline.clone();
+                    // Scope the login future so it is fully dropped
+                    // before `account` can be moved out of the attempt
+                    // loop on success. The future borrows `account`
+                    // mutably; it has either completed (Ok/Err result
+                    // below) or is dropped on the cancel/timeout return
+                    // paths inside this block, so no borrow outlives it.
+                    let login_result = {
                     let login_fut = account
                         .login(&password_clone, move |params: TwoFactorCallbackParams| {
                             let action_rx = action_rx_cb.clone();
@@ -635,6 +642,7 @@ pub async fn begin_login(
                                 }
                             }
                         }
+                    }
                     };
 
                     match login_result {
