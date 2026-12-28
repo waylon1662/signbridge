@@ -1397,7 +1397,14 @@ async fn session_state(
         None => Vec::new(),
     };
     let token_issued = match &session.udid {
-        Some(udid) => auth::device_token_issued(&state, udid).await,
+        Some(udid) => match auth::device_token_issued(&state, udid).await {
+            Ok(issued) => issued,
+            Err(e) => return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("查询设备令牌状态失败：{e}"),
+            ),
+        },
         None => false,
     };
     // The install link carries a download-only token, never the
@@ -1651,7 +1658,15 @@ async fn issue_token(
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
     let _issue_guard = issue_token_lock().lock().await;
-    if auth::device_token_issued(&state, &udid).await && !confirm {
+    let token_already_issued = match auth::device_token_issued(&state, &udid).await {
+        Ok(issued) => issued,
+        Err(e) => return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("查询设备令牌状态失败：{e}"),
+        ),
+    };
+    if token_already_issued && !confirm {
         return api_error(
             StatusCode::CONFLICT,
             "token_already_issued",
