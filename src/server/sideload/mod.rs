@@ -394,62 +394,165 @@ pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<
     }
 }
 
+/// Pairing-file key requirements, modelled on minimuxer's upstream
+/// rules (idea only, no code copied): each protocol has a fixed set
+/// of required keys, and a file satisfying both protocols is
+/// ambiguous and rejected rather than stored under whichever type
+/// was declared. Stored bytes are deliberately NOT filtered down to
+/// the required keys: RemotePairing files legitimately carry
+/// `alt_irk`, which mDNS discovery reads back from the stored blob
+/// (see mdns.rs), and the lockdown blob's consumer is the client
+/// direct mode, whose key needs are not this server's to prune;
+/// re-serialising would also rewrite the plist format for no gain,
+/// since extra keys are inert for both parsers here.
+///
+/// RemotePairing required keys. `RpPairingFile::from_bytes` already
+/// enforces all three (private_key/public_key as 32-byte Data,
+/// identifier as String); the explicit check exists for the
+/// cross-protocol ambiguity test below.
+const RP_REQUIRED_KEYS: [&str; 3] = ["private_key", "public_key", "identifier"];
+
+/// Lockdown pair-record required keys. EscrowBag and UDID are NOT
+/// required: the idevice crate's RawPairingFile models both as
+/// Option (EscrowBag is absent on Apple Watch), so files produced
+/// by our own helper ecosystem may legitimately lack them and
+/// requiring all ten keys would reject those uploads. When present
+/// they must still be well-typed and non-empty.
+const LOCKDOWN_REQUIRED_STRING_KEYS: [&str; 3] = ["WiFiMACAddress", "SystemBUID", "HostID"];
+const LOCKDOWN_REQUIRED_CERT_KEYS: [&str; 3] =
+    ["RootCertificate", "HostCertificate", "DeviceCertificate"];
+const LOCKDOWN_REQUIRED_PRIVATE_KEY_KEYS: [&str; 2] = ["RootPrivateKey", "HostPrivateKey"];
+
+fn pairing_dict(bytes: &[u8]) -> Option<plist::Dictionary> {
+    plist::from_bytes(bytes).ok()
+}
+
+fn non_empty_string(dict: &plist::Dictionary, key: &str) -> bool {
+    dict.get(key)
+        .and_then(|v| v.as_string())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn data_len(dict: &plist::Dictionary, key: &str) -> Option<usize> {
+    match dict.get(key) {
+        Some(plist::Value::Data(d)) => Some(d.len()),
+        _ => None,
+    }
+}
+
+/// Certificate/private-key values must be non-empty Data (or PEM
+/// string) that at least looks like a certificate/key, not junk
+/// of the wrong type parked under the right key name.
+fn looks_like_pem_or_der(v: &plist::Value, marker: &str) -> bool {
+    let bytes: Vec<u8> = match v {
+        plist::Value::Data(d) => d.clone(),
+        plist::Value::String(s) => s.as_bytes().to_vec(),
+        _ => return false,
+    };
+    if bytes.len() < 64 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains(marker) || bytes.first() == Some(&0x30)
+}
+
+fn rp_keys_satisfied(dict: &plist::Dictionary) -> bool {
+    data_len(dict, "private_key") == Some(32)
+        && data_len(dict, "public_key") == Some(32)
+        && non_empty_string(dict, "identifier")
+}
+
+/// Required lockdown keys that are missing or ill-typed, plus
+/// optional keys (EscrowBag/UDID) that are present but ill-typed.
+fn lockdown_bad_keys(dict: &plist::Dictionary) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    for key in LOCKDOWN_REQUIRED_STRING_KEYS {
+        if !non_empty_string(dict, key) {
+            bad.push(key);
+        }
+    }
+    for key in LOCKDOWN_REQUIRED_CERT_KEYS {
+        let ok = dict
+            .get(key)
+            .map(|v| looks_like_pem_or_der(v, "BEGIN CERTIFICATE"))
+            .unwrap_or(false);
+        if !ok {
+            bad.push(key);
+        }
+    }
+    for key in LOCKDOWN_REQUIRED_PRIVATE_KEY_KEYS {
+        let ok = dict
+            .get(key)
+            .map(|v| looks_like_pem_or_der(v, "PRIVATE KEY"))
+            .unwrap_or(false);
+        if !ok {
+            bad.push(key);
+        }
+    }
+    if let Some(v) = dict.get("EscrowBag") {
+        let ok = match v {
+            plist::Value::Data(d) => !d.is_empty(),
+            plist::Value::String(s) => !s.trim().is_empty(),
+            _ => false,
+        };
+        if !ok {
+            bad.push("EscrowBag");
+        }
+    }
+    if dict.get("UDID").is_some() && !non_empty_string(dict, "UDID") {
+        bad.push("UDID");
+    }
+    bad
+}
+
+fn lockdown_keys_satisfied(dict: &plist::Dictionary) -> bool {
+    lockdown_bad_keys(dict).is_empty()
+}
+
 /// Parse an RPPairing plist to confirm it is structurally valid.
+/// A file that also satisfies the lockdown requirements is
+/// ambiguous (a real pairing file never satisfies both) and is
+/// rejected even though the declared type is rppairing.
 pub fn validate_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(dict) = pairing_dict(bytes) {
+        if lockdown_keys_satisfied(&dict) {
+            return Err(anyhow::anyhow!(
+                "Invalid pairing file: also satisfies the lockdown pairing \
+                 requirements (ambiguous or wrong type); refusing to store it \
+                 as rppairing"
+            ));
+        }
+    }
     RpPairingFile::from_bytes(bytes)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Invalid pairing file: {e:?}"))
 }
 
-/// Parse a lockdown pairing plist (direct mode) and require the keys a
-/// real pair record carries, so junk uploads are rejected up front.
+/// Parse a lockdown pairing plist (direct mode) and require the keys
+/// a real pair record carries, so junk uploads are rejected up
+/// front. A file that also satisfies the RemotePairing requirements
+/// is ambiguous and rejected even though the declared type is
+/// lockdown.
 pub fn validate_lockdown_pairing_bytes(bytes: &[u8]) -> anyhow::Result<()> {
     let dict: plist::Dictionary = plist::from_bytes(bytes)
         .map_err(|e| anyhow::anyhow!("Invalid lockdown pairing file: {e}"))?;
-    let string_key = |k: &str| {
-        dict.get(k)
-            .and_then(|v| v.as_string())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-    };
-    if !(string_key("HostID") || string_key("SystemBUID")) {
+    let bad = lockdown_bad_keys(&dict);
+    if !bad.is_empty() {
         return Err(anyhow::anyhow!(
-            "Invalid lockdown pairing file: HostID/SystemBUID missing or not a string"
+            "Invalid lockdown pairing file: missing or invalid keys: {}",
+            bad.join(", ")
         ));
     }
-    // Certificate/private-key values must be non-empty Data (or PEM
-    // string) that at least looks like a certificate/key, not junk
-    // of the wrong type parked under the right key name.
-    let looks_like_pem_or_der = |v: &plist::Value, marker: &str| -> bool {
-        let bytes: Vec<u8> = match v {
-            plist::Value::Data(d) => d.clone(),
-            plist::Value::String(s) => s.as_bytes().to_vec(),
-            _ => return false,
-        };
-        if bytes.len() < 64 {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        text.contains(marker) || bytes.first() == Some(&0x30)
-    };
-    let has_cert = ["DeviceCertificate", "HostCertificate", "RootCertificate"]
-        .iter()
-        .any(|k| {
-            dict.get(*k)
-                .map(|v| looks_like_pem_or_der(v, "BEGIN CERTIFICATE"))
-                .unwrap_or(false)
-        });
-    let has_key = dict
-        .get("HostPrivateKey")
-        .map(|v| looks_like_pem_or_der(v, "PRIVATE KEY"))
-        .unwrap_or(false);
-    if has_cert && has_key {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "Invalid lockdown pairing file: need a parseable certificate and HostPrivateKey"
-        ))
+    if rp_keys_satisfied(&dict) {
+        return Err(anyhow::anyhow!(
+            "Invalid lockdown pairing file: also satisfies the RemotePairing \
+             requirements ({}) (ambiguous or wrong type); refusing to store \
+             it as lockdown",
+            RP_REQUIRED_KEYS.join(", ")
+        ));
     }
+    Ok(())
 }
 
 /// Storage prefix used to scope anisette state (and other sideload storage)
@@ -1515,5 +1618,159 @@ mod identity_tests {
         assert!(!masked.client_info_masked.contains("26B131"));
         assert!(!masked.user_agent_masked.contains("3896"));
         assert!(masked.user_agent_masked.contains("Darwin/27.2.0"));
+    }
+}
+
+#[cfg(test)]
+mod pairing_validation_tests {
+    use super::*;
+
+    fn plist_xml(entries: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>{entries}</dict></plist>"#
+        )
+        .into_bytes()
+    }
+
+    fn cert_entry(key: &str) -> String {
+        format!(
+            "<key>{key}</key><string>-----BEGIN CERTIFICATE-----{}-----END CERTIFICATE-----</string>",
+            "A".repeat(80)
+        )
+    }
+
+    fn private_key_entry(key: &str) -> String {
+        format!(
+            "<key>{key}</key><string>-----BEGIN PRIVATE KEY-----{}-----END PRIVATE KEY-----</string>",
+            "B".repeat(80)
+        )
+    }
+
+    /// All ten lockdown keys; `omit` drops one entry by key name.
+    fn lockdown_entries(omit: Option<&str>) -> String {
+        let entries = [
+            "<key>WiFiMACAddress</key><string>aa:bb:cc:dd:ee:ff</string>".to_string(),
+            "<key>SystemBUID</key><string>11111111-2222-3333-4444-555555555555</string>"
+                .to_string(),
+            "<key>HostID</key><string>66666666-7777-8888-9999-000000000000</string>".to_string(),
+            cert_entry("RootCertificate"),
+            cert_entry("HostCertificate"),
+            cert_entry("DeviceCertificate"),
+            private_key_entry("RootPrivateKey"),
+            private_key_entry("HostPrivateKey"),
+            "<key>EscrowBag</key><data>ZXNjcm93LWJhZy1ieXRlcw==</data>".to_string(),
+            "<key>UDID</key><string>00008110-001A2B3C4D5E6F70</string>".to_string(),
+        ];
+        entries
+            .iter()
+            .filter(|e| omit.map(|k| !e.starts_with(&format!("<key>{k}</key>"))).unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    /// RemotePairing three required keys plus the legitimate extra
+    /// alt_irk. private_key is 32 bytes of 0x02; public_key is the
+    /// ed25519 basepoint (a valid verifying key).
+    fn rp_entries(omit: Option<&str>) -> String {
+        let entries = [
+            "<key>private_key</key><data>AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=</data>"
+                .to_string(),
+            "<key>public_key</key><data>WGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=</data>"
+                .to_string(),
+            "<key>identifier</key><string>12345678-1234-1234-1234-1234567890AB</string>"
+                .to_string(),
+            "<key>alt_irk</key><data>BwcHBwcHBwcHBwcHBwcHBw==</data>".to_string(),
+        ];
+        entries
+            .iter()
+            .filter(|e| omit.map(|k| !e.starts_with(&format!("<key>{k}</key>"))).unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn lockdown_full_ten_keys_passes() {
+        let bytes = plist_xml(&lockdown_entries(None));
+        assert!(validate_lockdown_pairing_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn lockdown_without_escrow_bag_and_udid_passes() {
+        // idevice models both as Option (EscrowBag absent on Apple
+        // Watch); requiring them would reject legitimate files.
+        let entries = lockdown_entries(Some("EscrowBag"));
+        let bytes = plist_xml(&entries.replace(
+            "<key>UDID</key><string>00008110-001A2B3C4D5E6F70</string>",
+            "",
+        ));
+        assert!(validate_lockdown_pairing_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn lockdown_missing_required_key_rejected() {
+        for key in [
+            "WiFiMACAddress",
+            "SystemBUID",
+            "HostID",
+            "RootCertificate",
+            "HostCertificate",
+            "DeviceCertificate",
+            "RootPrivateKey",
+            "HostPrivateKey",
+        ] {
+            let bytes = plist_xml(&lockdown_entries(Some(key)));
+            let err = validate_lockdown_pairing_bytes(&bytes)
+                .expect_err(&format!("missing {key} must be rejected"));
+            assert!(
+                err.to_string().contains(key),
+                "error for missing {key} should name it: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lockdown_ill_typed_optional_key_rejected() {
+        let entries = lockdown_entries(Some("EscrowBag"))
+            + "<key>EscrowBag</key><integer>7</integer>";
+        let bytes = plist_xml(&entries);
+        assert!(validate_lockdown_pairing_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn rp_three_keys_plus_alt_irk_passes() {
+        let bytes = plist_xml(&rp_entries(None));
+        assert!(validate_pairing_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn rp_missing_required_key_rejected() {
+        for key in RP_REQUIRED_KEYS {
+            let bytes = plist_xml(&rp_entries(Some(key)));
+            assert!(
+                validate_pairing_bytes(&bytes).is_err(),
+                "missing {key} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_protocol_file_rejected_both_ways() {
+        let bytes = plist_xml(&(lockdown_entries(None) + &rp_entries(None)));
+        let err = validate_lockdown_pairing_bytes(&bytes)
+            .expect_err("dual-protocol file must be rejected as lockdown");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        let err = validate_pairing_bytes(&bytes)
+            .expect_err("dual-protocol file must be rejected as rppairing");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn wrong_declared_type_rejected() {
+        let lockdown = plist_xml(&lockdown_entries(None));
+        assert!(validate_pairing_bytes(&lockdown).is_err());
+        let rp = plist_xml(&rp_entries(None));
+        assert!(validate_lockdown_pairing_bytes(&rp).is_err());
     }
 }
