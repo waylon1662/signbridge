@@ -1681,17 +1681,23 @@ async fn issue_token(
             "生成设备令牌太频繁，稍后再试",
         );
     }
-    match auth::issue_device_token(&state, &udid).await {
-        Ok(token) => Json(json!({
+    match auth::issue_device_token(&state, &udid, confirm).await {
+        Ok(Some(token)) => Json(json!({
             "ok": true,
             "deviceToken": token,
             "udidTail": auth::mask_tail(&udid),
             "warning": "令牌只显示这一次；重新生成会让旧令牌失效，SideBridge 里要同步更换",
         }))
         .into_response(),
+        // Another server process may have issued a token after the
+        // status pre-check. Never overwrite it without explicit confirmation.
+        Ok(None) => api_error(
+            StatusCode::CONFLICT,
+            "token_already_issued",
+            "这台设备已有令牌；重新生成会让旧令牌失效，确认后带 confirmRotate=true 再提交",
+        ),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
-    }
-}
+    }}
 
 // ---------------------------------------------------------------------------
 // Certificate status + sign SideBridge + install link
