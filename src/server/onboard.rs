@@ -1397,7 +1397,14 @@ async fn session_state(
         None => Vec::new(),
     };
     let token_issued = match &session.udid {
-        Some(udid) => auth::device_token_issued(&state, udid).await,
+        Some(udid) => match auth::device_token_issued(&state, udid).await {
+            Ok(issued) => issued,
+            Err(e) => return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("查询设备令牌状态失败：{e}"),
+            ),
+        },
         None => false,
     };
     // The install link carries a download-only token, never the
@@ -1642,16 +1649,24 @@ async fn issue_token(
             }
         }
     };
-    // Serialize check-then-issue: two concurrent requests without
-    // confirmRotate must not both see "no token yet" and both
-    // issue (the first returned token would already be dead).
+    // Serialize requests within this process. The final no-rotation UPSERT
+    // also has a database-level condition, which protects multiple server
+    // processes sharing this SQLite database.
     fn issue_token_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
             std::sync::OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
     let _issue_guard = issue_token_lock().lock().await;
-    if auth::device_token_issued(&state, &udid).await && !confirm {
+    let token_already_issued = match auth::device_token_issued(&state, &udid).await {
+        Ok(issued) => issued,
+        Err(e) => return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("查询设备令牌状态失败：{e}"),
+        ),
+    };
+    if token_already_issued && !confirm {
         return api_error(
             StatusCode::CONFLICT,
             "token_already_issued",
@@ -1666,14 +1681,21 @@ async fn issue_token(
             "生成设备令牌太频繁，稍后再试",
         );
     }
-    match auth::issue_device_token(&state, &udid).await {
-        Ok(token) => Json(json!({
+    match auth::issue_device_token(&state, &udid, confirm).await {
+        Ok(Some(token)) => Json(json!({
             "ok": true,
             "deviceToken": token,
             "udidTail": auth::mask_tail(&udid),
             "warning": "令牌只显示这一次；重新生成会让旧令牌失效，SideBridge 里要同步更换",
         }))
         .into_response(),
+        // Another server process may have issued a token after the
+        // status pre-check. Never overwrite it without explicit confirmation.
+        Ok(None) => api_error(
+            StatusCode::CONFLICT,
+            "token_already_issued",
+            "这台设备已有令牌；重新生成会让旧令牌失效，确认后带 confirmRotate=true 再提交",
+        ),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e),
     }
 }
