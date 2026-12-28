@@ -846,6 +846,27 @@ pub fn try_acquire_portal_lock() -> Option<tokio::sync::MutexGuard<'static, ()>>
     portal_lock().try_lock().ok()
 }
 
+/// RAII return of one portal-queue waiter slot (SB-SRV-01).
+///
+/// The counter must be returned on *every* exit from the queue
+/// wait: lock acquired, queue timeout, the waiting future being
+/// dropped (client disconnect, an outer timeout discarding the
+/// handler, task abort), or a panic unwinding through the wait.
+/// A manual `fetch_sub` after the `.await` only runs on the first
+/// two paths; each leaked increment permanently made status
+/// probes report busy, and `PORTAL_QUEUE_MAX_WAITERS` leaks wedged
+/// the queue until restart. Constructed exactly once, immediately
+/// after the successful `fetch_add`, and never cloned/moved into a
+/// spawned task separately from the wait it accounts for, so the
+/// count can neither leak nor underflow.
+struct PortalWaiterGuard;
+
+impl Drop for PortalWaiterGuard {
+    fn drop(&mut self) {
+        portal_waiters().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub async fn acquire_portal_lock_timeout(
     wait: std::time::Duration,
 ) -> Result<tokio::sync::MutexGuard<'static, ()>, PortalBusy> {
@@ -867,9 +888,71 @@ pub async fn acquire_portal_lock_timeout(
         waiters.fetch_sub(1, Ordering::SeqCst);
         return Err(PortalBusy);
     }
-    let result = tokio::time::timeout(wait, portal_lock().lock()).await;
-    waiters.fetch_sub(1, Ordering::SeqCst);
-    result.map_err(|_| PortalBusy)
+    // From here the guard owns the increment: dropping this future
+    // at any await point (cancellation) returns the slot.
+    let _waiter_guard = PortalWaiterGuard;
+    tokio::time::timeout(wait, portal_lock().lock())
+        .await
+        .map_err(|_| PortalBusy)
+}
+
+/// Total deadline for one Apple/Anisette network segment executed
+/// while holding the portal lock (SB-SRV-03).
+///
+/// The locked `isideload` revision builds its GrandSlam and
+/// Anisette reqwest clients without connect/read/total timeouts,
+/// and its provisioning websocket read loop waits indefinitely
+/// after connecting (only the connect itself is bounded). This
+/// process therefore cannot rely on the dependency to ever return:
+/// every external call made under the portal lock is wrapped in an
+/// explicit deadline here, so a silent peer releases the serial
+/// queue instead of wedging signing/refresh/login until restart.
+/// Re-verify this assumption whenever the isideload rev changes;
+/// if the dependency gains its own timeouts, keep this outer bound
+/// as the lock-holding guarantee anyway.
+pub const PORTAL_EXTERNAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Longer bound for composite segments that legitimately chain
+/// several Apple round-trips (developer-session construction,
+/// signing). Still a hard total: the portal lock is never held
+/// past it by one segment.
+pub const PORTAL_EXTERNAL_TIMEOUT_LONG: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+pub const PORTAL_EXTERNAL_TIMEOUT_CODE: &str = "portal_external_timeout";
+
+/// True when `message` is one of our portal external-call
+/// deadlines firing. Such a failure is *not* known-transient: the
+/// request may already have been accepted by Apple (certificate
+/// revoked, App ID created, device registered), so callers must
+/// not blindly retry the same remote side effect.
+pub fn is_portal_external_timeout(message: &str) -> bool {
+    message.contains(PORTAL_EXTERNAL_TIMEOUT_CODE)
+}
+
+/// Run one external (Apple/Anisette) future under a total
+/// deadline. On expiry the future is dropped — which also drops
+/// any portal guard the caller scoped to this segment as soon as
+/// the caller returns — and a marked error is returned so retry
+/// logic can tell "deadline, remote state unknown" apart from an
+/// ordinary transient failure.
+pub async fn with_portal_timeout<T, E>(
+    what: &str,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String>
+where
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "{PORTAL_EXTERNAL_TIMEOUT_CODE}: {what} 超过 {} 秒未返回，已放弃本次调用并释放门户锁；             远端可能已经受理该请求，请先核对状态，不要盲目重试",
+            limit.as_secs()
+        )),
+    }
 }
 
 /// 503 response for a queue-wait timeout.
@@ -1349,6 +1432,31 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("KDF slot never released after blocking work finished");
+    }
+
+    #[tokio::test]
+    async fn portal_waiter_count_returned_on_cancellation() {
+        use std::sync::atomic::Ordering;
+        let baseline = portal_waiters().load(Ordering::SeqCst);
+        let holder = acquire_portal_lock_timeout(std::time::Duration::from_secs(5))
+            .await
+            .expect("holder acquires portal lock");
+        // Queue a waiter, then cancel it mid-wait (client
+        // disconnect): the RAII guard must return its slot.
+        let waiter = tokio::spawn(acquire_portal_lock_timeout(
+            std::time::Duration::from_secs(30),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(portal_waiters().load(Ordering::SeqCst), baseline + 1);
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(portal_waiters().load(Ordering::SeqCst), baseline);
+        // Queue-timeout path also returns the slot.
+        let timed_out = acquire_portal_lock_timeout(std::time::Duration::from_millis(20)).await;
+        assert!(timed_out.is_err());
+        assert_eq!(portal_waiters().load(Ordering::SeqCst), baseline);
+        drop(holder);
+        assert!(try_acquire_portal_lock().is_some());
     }
 
     #[test]
