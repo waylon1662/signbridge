@@ -602,7 +602,7 @@ pub async fn begin_login(
                             }
                         });
                     tokio::pin!(login_fut);
-                    let login_result = loop {
+                    loop {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(1),
                             &mut login_fut,
