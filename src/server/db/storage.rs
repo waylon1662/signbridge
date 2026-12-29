@@ -456,9 +456,10 @@ mod tests {
             prefix
         ));
         let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}?mode=rwc", path.display());
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(4)
-            .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .connect(&url)
             .await
             .unwrap();
         sqlx::query(
@@ -468,7 +469,15 @@ mod tests {
         .await
         .unwrap();
         let crypto = Crypto::new([9u8; 32]);
-        let storage = DbStorage::load(pool.clone(), prefix, &crypto)
+        // Storage gets its own pool: its worker runs SQL on a
+        // separate runtime, and connections checked out there are
+        // not promptly reusable by this runtime's pool.
+        let storage_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect(&url)
+            .await
+            .unwrap();
+        let storage = DbStorage::load(storage_pool, prefix, &crypto)
             .await
             .unwrap();
         (pool, storage)
