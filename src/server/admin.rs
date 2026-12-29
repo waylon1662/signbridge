@@ -861,6 +861,13 @@ fn requires_strict_admin(path: &str) -> bool {
         return false;
     };
     let name = name.split('/').next().unwrap_or(name);
+    // Leptos' default server-fn endpoint is the function name
+    // followed by a unique numeric hash (e.g.
+    // /api/delete_device123456789); exact-name matching never
+    // fired on real requests. Strip the digit suffix, then match
+    // the bare name exactly (a different fn sharing a prefix,
+    // e.g. delete_appx, still does not match).
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
     matches!(
         name,
         "delete_device"
@@ -876,6 +883,14 @@ fn requires_strict_admin(path: &str) -> bool {
             | "set_anisette_url"
             | "register_device"
             | "change_device_ip"
+            // Signing triggers can revoke certificates; reconcile
+            // rewrites app rows; the refresh toggle and device
+            // probe are operator actions, not reads.
+            | "refresh_app"
+            | "refresh_device"
+            | "reconcile_apps"
+            | "set_refresh_enabled"
+            | "probe_device"
     )
 }
 
@@ -1240,12 +1255,18 @@ pub fn router() -> Router {
 mod tests {
     use super::*;
 
-        #[test]
+    #[test]
     fn strict_admin_and_body_cap_paths() {
         assert!(requires_strict_admin("/api/revoke_all_certs"));
         assert!(requires_strict_admin("/api/delete_account"));
         assert!(requires_strict_admin("/api/install_ipa"));
+        // Real Leptos paths carry a numeric hash suffix.
+        assert!(requires_strict_admin("/api/delete_device123456789"));
+        assert!(requires_strict_admin("/api/refresh_app42"));
+        assert!(requires_strict_admin("/api/install_ipa987654321"));
         assert!(!requires_strict_admin("/api/list_devices"));
+        assert!(!requires_strict_admin("/api/list_devices123456789"));
+        assert!(!requires_strict_admin("/api/delete_appx123"));
         assert!(!requires_strict_admin("/status"));
         assert_eq!(server_fn_body_cap("/api/install_ipa"), Some(720 * 1024 * 1024));
         assert_eq!(server_fn_body_cap("/api/list_devices"), Some(1024 * 1024));
