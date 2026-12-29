@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -288,6 +289,11 @@ impl DbStorage {
             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump(key)
         };
+        // Phase flag shared with the write job: 1 once its
+        // post-check passed (it will no longer undo itself), so
+        // a lost-reply reconcile can tell "landed for good" from
+        // "landed but about to be undone".
+        let phase = Arc::new(AtomicU8::new(0));
         let outcome = run_blocking(
             self.pool.clone(),
             key.to_string(),
@@ -296,6 +302,7 @@ impl DbStorage {
             version,
             generation,
             write_phase_timeout(timeout),
+            phase.clone(),
         );
         match outcome {
             Ok(outcome) => Ok(WriteResult {
@@ -346,35 +353,23 @@ impl DbStorage {
                     guard.values.remove(key);
                     bumped
                 };
-                // Reconcile FIFO behind the write job: by the time
-                // it runs, the write has fully finished (landed,
-                // skipped, or undone), so its read is the truth.
-                let reconcile = run_blocking_query(
+                // Reconcile by reading the DB directly, NOT via
+                // the single FIFO worker: a lost-reply write job
+                // (SQL + post-check done, reply delayed) still
+                // occupies the worker, so a queued reconcile
+                // would time out behind it and misreport a
+                // landed write as unknown (then undo it). The
+                // phase flag distinguishes landed-for-good
+                // (post-check passed) from landed-but-will-undo.
+                let reconcile = reconcile_direct(
                     self.pool.clone(),
+                    key,
+                    &encoded,
+                    &phase,
                     reconcile_phase_timeout(timeout),
-                    {
-                        let key = key.to_string();
-                        move |pool| async move {
-                            sqlx::query_scalar::<_, String>(
-                                "SELECT value FROM sideload_storage WHERE key = ?",
-                            )
-                            .bind(&key)
-                            .fetch_optional(&pool)
-                            .await
-                            .map_err(|e| format!("sqlx: {e}"))
-                        }
-                    },
                 );
                 match reconcile {
-                    Ok(raw) => {
-                        let landed = match &encoded {
-                            // Store: exactly this write is present
-                            // (encoded values carry a random nonce,
-                            // so equality means our write).
-                            Some(enc) => raw.as_deref() == Some(enc.as_str()),
-                            // Delete: row absent = delete achieved.
-                            None => raw.is_none(),
-                        };
+                    Ok(landed) => {
                         if landed {
                             if let Some(plain) = value {
                                 let mut guard = self
@@ -648,6 +643,76 @@ fn blocking_sender() -> tokio::sync::mpsc::Sender<BlockingJob> {
     guard.as_ref().unwrap().clone()
 }
 
+
+/// Direct DB read for reconcile, bypassing the storage worker
+/// queue (see write_through). Returns Ok(true) when the write
+/// landed for good, Ok(false) when it definitively did not,
+/// Err when still undecided at the deadline.
+fn reconcile_direct(
+    pool: SqlitePool,
+    key: &str,
+    encoded: &Option<String>,
+    phase: &Arc<AtomicU8>,
+    budget: Duration,
+) -> Result<bool, BlockingError> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(BlockingError::TimedOut);
+        }
+        let (reply_tx, reply_rx) =
+            std::sync::mpsc::channel::<Result<Option<String>, String>>();
+        let pool = pool.clone();
+        let key_owned = key.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("sb-storage-reconcile".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = reply_tx.send(Err(format!("runtime: {e}")));
+                        return;
+                    }
+                };
+                let result = rt.block_on(async move {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT value FROM sideload_storage WHERE key = ?",
+                    )
+                    .bind(&key_owned)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|e| format!("sqlx: {e}"))
+                });
+                let _ = reply_tx.send(result);
+            });
+        if spawned.is_err() {
+            return Err(BlockingError::TimedOut);
+        }
+        let raw = match reply_rx.recv_timeout(remaining) {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(e)) => return Err(BlockingError::Failed(e)),
+            Err(_) => return Err(BlockingError::TimedOut),
+        };
+        let landed = match encoded {
+            Some(enc) => raw.as_deref() == Some(enc.as_str()),
+            None => raw.is_none(),
+        };
+        if phase.load(Ordering::SeqCst) == 1 {
+            // Post-check passed: the job will not undo itself,
+            // so the row state is the final truth.
+            return Ok(landed);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(BlockingError::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run_blocking_query<T, F, Fut>(
     pool: SqlitePool,
     timeout: Duration,
@@ -746,6 +811,7 @@ fn run_blocking(
     version: u64,
     generation: u64,
     timeout: Duration,
+    phase: Arc<AtomicU8>,
 ) -> Result<WriteOutcome, BlockingError> {
     run_blocking_query(pool, timeout, move |pool| async move {
         {
@@ -830,6 +896,7 @@ fn run_blocking(
             }
             return Ok(WriteOutcome::Skipped);
         }
+        phase.store(1, Ordering::SeqCst);
         #[cfg(test)]
         test_hooks::maybe_delay(test_hooks::DelayPoint::AfterPostCheck);
         Ok(WriteOutcome::Applied(result))
