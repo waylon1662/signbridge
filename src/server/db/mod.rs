@@ -558,7 +558,8 @@ async fn normalize_apple_accounts(pool: &SqlitePool, crypto: &Crypto) {
             );
         }
         // Move scoped storage from the old-case prefix to lowercase.
-        let old_prefix = crate::server::sideload::account_storage_prefix(&row.1);
+        let old_prefix =
+            crate::server::sideload::account_storage_prefix_raw(&row.1);
         let new_prefix = crate::server::sideload::account_storage_prefix(&lower);
         if old_prefix != new_prefix {
             let keys: Vec<String> = sqlx::query_scalar(

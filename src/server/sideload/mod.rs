@@ -725,10 +725,18 @@ pub fn isolate_extracted_app(
 }
 
 pub fn account_storage_prefix(apple_id: &str) -> String {
+    // Apple IDs are case-insensitive; one account, one prefix.
+    account_storage_prefix_raw(&apple_id.trim().to_lowercase())
+}
+
+/// REV-12: prefix of the exact (non-normalized) spelling, for the
+/// account-normalization migration that moves rows stored under a
+/// pre-lowercase prefix. Using the normalized prefix for both
+/// sides made that move branch dead code.
+pub fn account_storage_prefix_raw(apple_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    // Apple IDs are case-insensitive; one account, one prefix.
-    h.update(apple_id.trim().to_lowercase().as_bytes());
+    h.update(apple_id.trim().as_bytes());
     hex::encode(h.finalize())
 }
 

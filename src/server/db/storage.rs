@@ -295,7 +295,7 @@ impl DbStorage {
             self.cache.clone(),
             version,
             generation,
-            timeout,
+            write_phase_timeout(timeout),
         );
         match outcome {
             Ok(outcome) => Ok(WriteResult {
@@ -351,7 +351,7 @@ impl DbStorage {
                 // skipped, or undone), so its read is the truth.
                 let reconcile = run_blocking_query(
                     self.pool.clone(),
-                    timeout,
+                    reconcile_phase_timeout(timeout),
                     {
                         let key = key.to_string();
                         move |pool| async move {
@@ -415,6 +415,9 @@ impl DbStorage {
                             None => schedule_delete_retry(
                                 self.pool.clone(),
                                 key.to_string(),
+                                self.cache.clone(),
+                                bumped_version,
+                                bumped_generation,
                             ),
                         }
                         Err(rootcause::report!(
@@ -446,7 +449,17 @@ impl DbStorage {
     }
 }
 
+/// Total budget for one synchronous storage operation as seen by
+/// the (possibly async) caller (P2-7): the trait is sync, so the
+/// caller thread blocks — bound the whole operation, not each
+/// phase. Write phase gets 60%, reconcile the remainder.
 const BLOCKING_TIMEOUT: Duration = Duration::from_secs(10);
+fn write_phase_timeout(total: Duration) -> Duration {
+    total.mul_f64(0.6)
+}
+fn reconcile_phase_timeout(total: Duration) -> Duration {
+    total.mul_f64(0.4)
+}
 const UNDO_FAILED_MARKER: &str = "sb-undo-failed:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,11 +538,29 @@ fn schedule_conditional_undo(pool: SqlitePool, key: String, encoded: String) {
 /// twice: reaching the deleted end state late is the fail-safe
 /// direction for secret material, and the caller was told the
 /// outcome was unknown.
-fn schedule_delete_retry(pool: SqlitePool, key: String) {
+fn schedule_delete_retry(
+    pool: SqlitePool,
+    key: String,
+    cache: Arc<Mutex<SharedCache>>,
+    version: u64,
+    generation: u64,
+) {
     std::thread::spawn(move || {
         for attempt in 0..30u32 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(2));
+            }
+            // P2-6: only delete while no newer mutation has
+            // claimed the key. A version/generation move means a
+            // newer store/delete owns the row now; deleting
+            // unconditionally would remove the new value.
+            {
+                let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.version_of(&key) != version
+                    || guard.generation != generation
+                {
+                    return;
+                }
             }
             let key = key.clone();
             let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
@@ -554,54 +585,67 @@ fn schedule_delete_retry(pool: SqlitePool, key: String) {
 type BlockingJob =
     std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-fn blocking_sender() -> &'static tokio::sync::mpsc::Sender<BlockingJob> {
-    static SENDER: OnceLock<tokio::sync::mpsc::Sender<BlockingJob>> = OnceLock::new();
-    SENDER.get_or_init(|| {
-        // Bounded: a stuck worker must not accumulate an
-        // unbounded queue of jobs holding secret values.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<BlockingJob>(64);
-        // One worker: FIFO order means a later delete always
-        // runs after (and beats) an earlier store. The worker
-        // runtime drives the loop itself (instead of block_on per
-        // job from a blocking recv): sqlx spawns connection-return
-        // tasks on the runtime that checked the connection out,
-        // and those tasks must run between jobs or the pool
-        // exhausts after max_connections writes and every later
-        // store wedges on acquire.
-        std::thread::Builder::new()
-            .name("sb-storage-0".to_string())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        tracing::error!("storage worker runtime failed: {e}");
-                        return;
+fn spawn_storage_worker() -> tokio::sync::mpsc::Sender<BlockingJob> {
+    // Bounded: a stuck worker must not accumulate an unbounded
+    // queue of jobs holding secret values.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<BlockingJob>(64);
+    // One worker: FIFO order means a later delete always runs
+    // after (and beats) an earlier store. The worker runtime
+    // drives the loop itself: sqlx spawns connection-return
+    // tasks on the runtime that checked the connection out, and
+    // those tasks must run between jobs or the pool exhausts.
+    let spawned = std::thread::Builder::new()
+        .name("sb-storage-0".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    // Channel closes with rx: blocking_sender()
+                    // respawns on next use (SB-SRV-17).
+                    tracing::error!("storage worker runtime failed: {e}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                while let Some(job) = rx.recv().await {
+                    if futures_util::FutureExt::catch_unwind(
+                        std::panic::AssertUnwindSafe(job),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::error!(
+                            "storage worker job panicked; worker continues"
+                        );
                     }
-                };
-                rt.block_on(async move {
-                    while let Some(job) = rx.recv().await {
-                        // A panicking job must not kill the sole
-                        // storage worker: every later store/delete
-                        // would time out.
-                        if futures_util::FutureExt::catch_unwind(
-                            std::panic::AssertUnwindSafe(job),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            tracing::error!(
-                                "storage worker job panicked; worker continues"
-                            );
-                        }
-                    }
-                });
-            })
-            .expect("spawn storage worker");
-        tx
-    })
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        tracing::error!("spawn storage worker failed: {e}");
+    }
+    tx
+}
+
+/// SB-SRV-17: if the sole worker thread died (runtime build
+/// failure, thread spawn failure), its channel is closed and the
+/// next caller respawns a fresh worker instead of failing every
+/// storage operation for the life of the process. Jobs queued to
+/// the dead worker are lost; their callers already timed out and
+/// reconciled via version guards.
+fn blocking_sender() -> tokio::sync::mpsc::Sender<BlockingJob> {
+    static SENDER: OnceLock<Mutex<Option<tokio::sync::mpsc::Sender<BlockingJob>>>> =
+        OnceLock::new();
+    let cell = SENDER.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    let alive = guard.as_ref().map(|tx| !tx.is_closed()).unwrap_or(false);
+    if !alive {
+        *guard = Some(spawn_storage_worker());
+    }
+    guard.as_ref().unwrap().clone()
 }
 
 fn run_blocking_query<T, F, Fut>(

@@ -40,8 +40,16 @@ async fn run_mdns_once(state: &AppState) {
 
     let iface = state.config.discovery.mdns_interface.trim();
     if !iface.is_empty() {
+        // SB-SRV-18: a configured interface that cannot be
+        // enabled must not silently widen discovery to every
+        // interface. Fail this round; run_mdns restarts with
+        // backoff and the operator sees the error. Note
+        // enable_interface only adds an interface in mdns-sd;
+        // it does not disable others — README documents that
+        // mdns_interface is a hint, not a restriction.
         if let Err(e) = daemon.enable_interface(iface) {
-            warn!("mDNS: enable_interface({iface}) failed: {e}");
+            warn!("mDNS: enable_interface({iface}) failed: {e}; not browsing unrestricted");
+            return;
         }
     }
 
@@ -252,9 +260,16 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
         }
 
         let ip_str = ip.to_string();
-        if device.mdns_ip.as_deref() == Some(ip_str.as_str()) {
-            // Same IP as last time (already handshake-verified when
-            // first stored); just bump mdns_seen_at.
+        if device.mdns_ip.as_deref() == Some(ip_str.as_str())
+            && device
+                .mdns_seen_at
+                .map(|seen| auth::now() - seen < 3600)
+                .unwrap_or(false)
+        {
+            // Same IP, recently handshake-verified: bump seen_at.
+            // SB-SRV-18: a replayed announcement must not keep a
+            // stale address alive forever — past an hour the
+            // same-IP path re-verifies by handshake below.
             if let Err(e) = db::update_device_mdns_ip(&state.db, &device.id, &ip_str).await {
                 warn!("mDNS: update for {} failed: {e}", device.id);
             }
@@ -328,15 +343,21 @@ fn pick_ip_from(addrs: &[IpAddr]) -> Option<IpAddr> {
 /// Handshake-verify a changed mDNS address in the background
 /// (single-flight per device) and persist only on success.
 fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr, pairing: Vec<u8>) {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let inflight = INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    // SB-SRV-18 single-flight keeps the LATEST pending address:
+    // dropping it meant a device that moved twice during one
+    // verification kept the first (already stale) address.
+    static INFLIGHT: OnceLock<Mutex<HashMap<String, Option<(IpAddr, Vec<u8>)>>>> =
+        OnceLock::new();
+    let inflight = INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
     {
-        let mut set = inflight.lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(device_id.clone()) {
+        let mut map = inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pending) = map.get_mut(&device_id) {
+            *pending = Some((ip, pairing));
             return;
         }
+        map.insert(device_id.clone(), None);
     }
     tokio::spawn(async move {
         let result = tokio::time::timeout(
@@ -362,10 +383,16 @@ fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr
             }
             Err(_) => warn!("mDNS: handshake at {ip} for {device_id} timed out, not storing"),
         }
-        inflight
+        let pending = inflight
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&device_id);
+            .remove(&device_id)
+            .flatten();
+        if let Some((next_ip, next_pairing)) = pending {
+            if next_ip != ip {
+                verify_and_store(state, device_id, udid, next_ip, next_pairing);
+            }
+        }
     });
 }
 

@@ -143,6 +143,21 @@ fn lock_one_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
             "单实例锁文件 {lock_path:?} 是符号链接，拒绝启动：请删除该链接后重启"
         ));
     }
+    // P3-1: a hard-linked lock file shares its inode with a file
+    // elsewhere; locking it does not exclude an instance using
+    // the other name's directory. Refuse multi-link lock files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = lock_path.metadata() {
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "单实例锁文件 {lock_path:?} 有 {} 个硬链接，拒绝启动：请删除多余链接后重启",
+                    meta.nlink()
+                ));
+            }
+        }
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -179,9 +194,19 @@ pub fn acquire_instance_lock(cfg: &Config) -> Result<InstanceLock, String> {
     // the lock belongs next to the real file: two configs naming
     // the same DB through different parent directories must still
     // exclude each other.
-    let db_dir = db_path
-        .canonicalize()
-        .ok()
+    // P3-1 dangling symlink: canonicalize fails, but the lock
+    // still belongs next to the link target (which will be
+    // created there), not next to the link.
+    let db_real = db_path.canonicalize().ok().or_else(|| {
+        let target = std::fs::read_link(&db_path).ok()?;
+        let joined = if target.is_absolute() {
+            target
+        } else {
+            db_path.parent()?.join(target)
+        };
+        Some(joined)
+    });
+    let db_dir = db_real
         .and_then(|real| real.parent().map(|d| d.to_path_buf()))
         .or_else(|| {
             db_path

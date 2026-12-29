@@ -713,6 +713,15 @@ pub async fn begin_login(
                                     "{LOGIN_RETRY_MESSAGE}（第 {attempt} 次失败，正在换身份重试）"
                                 );
                             }
+                            // SB-SRV-06: a superseded login must not
+                            // reset its successor's anisette identity.
+                            if pending_clone
+                                .cancelled
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                                || !generation_current(pending_clone.generation)
+                            {
+                                return Err("已取消登录".to_string());
+                            }
                             *pending_clone.prompt.lock().unwrap() = None;
                             sideload::reset_anisette_identity(
                                 &state_clone.db,

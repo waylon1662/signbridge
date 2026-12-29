@@ -59,6 +59,27 @@ async fn check_and_enqueue(state: &AppState) {
         Ok(_) => {}
         Err(e) => warn!("Scheduler: terminal job prune failed: {e}"),
     }
+    // SB-SRV-16: a job stuck 'running' past the per-attempt
+    // ceiling (60min + margin) with no live worker (panic /
+    // terminal-write failure) is failed in-process instead of
+    // waiting for a restart. Single-instance lock makes this
+    // safe: no other process owns these rows.
+    match sqlx::query(
+        "UPDATE jobs SET status = 'failed', \
+         error = '任务超时未结束（进程内监督回收），请重试' \
+         WHERE status = 'running' \
+           AND COALESCE(last_attempt_at, started_at, 0) < ?",
+    )
+    .bind(chrono::Utc::now().timestamp() - 65 * 60)
+    .execute(&state.db)
+    .await
+    {
+        Ok(r) if r.rows_affected() > 0 => {
+            warn!("Scheduler: reclaimed {} stuck running job(s)", r.rows_affected())
+        }
+        Ok(_) => {}
+        Err(e) => warn!("Scheduler: stuck-job reclaim failed: {e}"),
+    }
     let window = state.config.scheduler.refresh_window_days;
     let apps = match db::apps_needing_refresh(&state.db, window).await {
         Ok(a) => a,
@@ -137,13 +158,29 @@ async fn check_and_enqueue(state: &AppState) {
         // An installed list missing most known apps is incomplete
         // (partial instproxy answer), not a mass uninstall: present
         // apps still refresh, missing ones are not even stale-marked.
-        let known: Vec<String> = sqlx::query_scalar(
+        // SB-SRV-07: known-apps query failure is not "no known
+        // apps" — skip stale-marking for this device entirely
+        // (present apps still refresh next round).
+        let known: Vec<String> = match sqlx::query_scalar(
             "SELECT bundle_id FROM apps WHERE device_id = ? AND installed_at IS NOT NULL",
         )
         .bind(&device_id)
         .fetch_all(&state.db)
         .await
-        .unwrap_or_default();
+        {
+            Ok(k) => k,
+            Err(e) => {
+                warn!(
+                    "Scheduler: known-apps query for device {device_id} failed ({e}); skipping stale-marking"
+                );
+                verified_apps.extend(
+                    device_apps
+                        .into_iter()
+                        .filter(|a| installed.contains(&a.bundle_id)),
+                );
+                continue;
+            }
+        };
         let missing_known = known.iter().filter(|b| !installed.contains(*b)).count();
         let incomplete = known.len() >= 4 && missing_known * 2 > known.len();
         if incomplete {
@@ -371,8 +408,31 @@ pub async fn run_workers(state: AppState, mut rx: mpsc::Receiver<JobRequest>) {
         let Some(req) = rx.recv().await else { break };
         let state = state.clone();
         let semaphore = semaphore.clone();
+        // SB-SRV-16: supervise the worker task; a panic must mark
+        // the job failed (with retries), not leave it 'running'.
         tokio::spawn(async move {
-            execute_job(state, req, permit, semaphore).await;
+            let job_id = req.job_id.clone();
+            let db = state.db.clone();
+            let handle = tokio::spawn(execute_job(state, req, permit, semaphore));
+            if let Err(e) = handle.await {
+                error!("Job {job_id} worker panicked: {e}");
+                for attempt in 0..3 {
+                    if db::update_job_status(
+                        &db,
+                        &job_id,
+                        "failed",
+                        Some("任务执行异常中断（worker panic），请重试"),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        break;
+                    }
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
         });
     }
 }
@@ -521,8 +581,22 @@ async fn execute_job(
                 .await;
                 return;
             }
-            if let Err(e) = db::update_job_status(&state.db, job_id, "done", None).await {
-                error!("Job {job_id}: marking done failed: {e}");
+            // SB-SRV-16: terminal writes retry; a single DB hiccup
+            // must not strand the job in 'running'.
+            let mut done_err = None;
+            for attempt in 0..3 {
+                match db::update_job_status(&state.db, job_id, "done", None).await {
+                    Ok(()) => { done_err = None; break; }
+                    Err(e) => {
+                        done_err = Some(e);
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = done_err {
+                error!("Job {job_id}: marking done failed after retries: {e}");
             }
             info!("Job {job_id} complete (bundle id: {real_bundle_id})");
         }
@@ -533,16 +607,38 @@ async fn execute_job(
                 e.to_string()
             };
             error!("Job {job_id} failed: {msg}");
-            if let Err(db_err) =
-                db::update_job_status(&state.db, job_id, "failed", Some(&msg)).await
-            {
-                error!("Job {job_id}: marking failed also failed: {db_err}");
+            let mut fail_err = None;
+            for attempt in 0..3 {
+                match db::update_job_status(&state.db, job_id, "failed", Some(&msg)).await {
+                    Ok(()) => { fail_err = None; break; }
+                    Err(e) => {
+                        fail_err = Some(e);
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+            }
+            if let Some(db_err) = fail_err {
+                error!("Job {job_id}: marking failed also failed after retries: {db_err}");
             }
         }
     }
 }
 
 async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
+    // P2-3 queued drift: the app may have been reassigned to a
+    // different account/device while this job waited; signing
+    // under the stale account would use the wrong team/certs.
+    if let Some(app) = db::get_app(&state.db, &req.app_id).await? {
+        if app.device_id != req.device_id
+            || app.account_id.as_deref() != Some(req.account_id.as_str())
+        {
+            return Err(anyhow::anyhow!(
+                "排队期间应用的账号/设备已变化，已取消本次任务，请重新触发刷新"
+            ));
+        }
+    }
     let device = db::get_device(&state.db, &req.device_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Device {} not found", req.device_id))?;
