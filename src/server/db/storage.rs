@@ -2078,11 +2078,16 @@ mod tests {
         // SQL lands, then the job pauses before its post-check;
         // the caller times out and invalidates, so the post-check
         // must undo the landed write.
+        // The write phase receives 60% of the total timeout and
+        // reconciliation receives the remaining 40%. Keep the
+        // injected delay beyond the write-phase deadline but within
+        // the combined budget, so the caller times out first while
+        // reconciliation still has time to observe the undo.
         test_hooks::set_delay(
             test_hooks::DelayPoint::AfterSql,
-            Duration::from_millis(700),
+            Duration::from_millis(350),
         );
-        let result = storage.store_inner("k", "secret", Duration::from_millis(250));
+        let result = storage.store_inner("k", "secret", Duration::from_millis(500));
         let err = format!("{:?}", result.unwrap_err());
         assert!(
             err.contains("did not persist") && !err.contains("unknown"),
