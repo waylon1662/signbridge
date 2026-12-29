@@ -70,15 +70,18 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   `docker compose --scale`、不要手工再跑一份二进制共用 `./data`。
   数据目录须放本地磁盘（NFS 等网络文件系统的文件锁不可靠）；
   `storage.ipa_dir` 应与数据库同属一个数据目录。
-- 反代与通道：通道按对端 IP 分类，不信 Host 头。非本机反代用
-  `SIGNBRIDGE_TRUSTED_PROXIES` 声明（逗号分隔 CIDR），管理网段用
-  `SIGNBRIDGE_MANAGEMENT_CIDRS` 覆盖（默认 loopback + tailnet）；
+- 反代与通道：通道按对端 IP 分类，不信 Host 头。所有反代（包括
+  loopback 上的 Caddy/Nginx/Tailscale Serve）必须在
+  `SIGNBRIDGE_TRUSTED_PROXIES` 中显式声明其来源 CIDR；默认不信任任何
+  反代。可信反代必须传入可解析的 `X-Forwarded-For` 客户端 IP，
+  缺失或无效时请求降级为公网通道，不能获得管理通道免登录。
+  管理网段用 `SIGNBRIDGE_MANAGEMENT_CIDRS` 覆盖（默认 loopback + tailnet）。
   两个 env 里有非法 CIDR 时服务器拒绝启动（fail-fast），不会静默丢弃。
-  管理通道的免登录信任还要求 Host 是 IP/localhost/`.local`/`.ts.net`
-  形态（防 DNS rebinding：公网域名解析到 loopback/tailnet 时降级为
-  公网通道，须管理员登录或自带令牌）；用自定义域名直连管理通道时
-  把域名写入 `SIGNBRIDGE_ALLOWED_HOSTS`（逗号分隔，支持 `*.` 通配，
-  不带端口），非法条目同样拒绝启动。
+  管理通道的免登录 Host 形态仅默认接受 IP、localhost 和
+  `.localhost`；任意 `.local` / `.ts.net` 名称不再自动信任。
+  本地 mDNS 或 Tailscale MagicDNS 自定义主机名必须显式加入
+  `SIGNBRIDGE_ALLOWED_HOSTS`（逗号分隔，支持 `*.` 通配，不带端口），
+  非法条目同样拒绝启动。
   反代免登录路径必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、
   `X-Auth-Request-*`、`Tailscale-User-*` 头；`X-Forwarded-For` 只信
   trusted proxy 转发链的最后一跳，proto/host 只信反代明确写入的值。
