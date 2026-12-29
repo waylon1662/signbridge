@@ -1277,20 +1277,23 @@ mod tests {
     async fn prune_terminal_jobs_bounds_table() {
         let pool = migrated_pool().await;
         let (_d, _a, app_id) = seed_app(&pool, "02").await;
+        // One active job per app (unique index): running uses a
+        // second app.
+        let (_d2, _a2, app2_id) = seed_app(&pool, "02b").await;
         let now = 1_800_000_000i64;
-        for (id, status, finished) in [
-            ("old-done", "done", now - 31 * 86400),
-            ("recent-done", "done", now - 86400),
-            ("old-failed", "failed", now - 40 * 86400),
-            ("queued", "queued", now - 90 * 86400),
-            ("running", "running", now - 90 * 86400),
+        for (id, app, status, finished) in [
+            ("old-done", &app_id, "done", now - 31 * 86400),
+            ("recent-done", &app_id, "done", now - 86400),
+            ("old-failed", &app_id, "failed", now - 40 * 86400),
+            ("queued", &app_id, "queued", now - 90 * 86400),
+            ("running", &app2_id, "running", now - 90 * 86400),
         ] {
             sqlx::query(
                 "INSERT INTO jobs (id, app_id, kind, status, finished_at) \
                  VALUES (?, ?, 'refresh', ?, ?)",
             )
             .bind(id)
-            .bind(&app_id)
+            .bind(app)
             .bind(status)
             .bind(finished)
             .execute(&pool)
