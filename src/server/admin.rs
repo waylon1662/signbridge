@@ -997,6 +997,26 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
         .map(|info| info.0.ip());
     auth::normalize_channel(req.headers_mut(), peer);
     let path = req.uri().path().to_string();
+    // X-P2-1 版本门禁（最小改动）：只查跨端 API 路径且
+    // 客户端带了协议版本头时；无头旧客户端/门户浏览器
+    // 不拦。426 + 明确升级哪端，不让不兼容走到业务层
+    // 才撞字段/错误码不一致。
+    if path.starts_with("/helper/api/") || path.starts_with("/onboard/api/")
+        || matches!(path.as_str(),
+            "/status" | "/refresh-profiles" | "/sign"
+            | "/device/pairing" | "/device/resign-sb"
+            | "/device/backup/ack" | "/device/token/revoke")
+        || path.starts_with("/sign/")
+    {
+        let header = req.headers()
+            .get("x-sidebridge-api-version")
+            .and_then(|v| v.to_str().ok());
+        if let Some((code, message)) =
+            crate::server::ops::client_api_gate(header) {
+            return auth::api_error(
+                StatusCode::UPGRADE_REQUIRED, code, message);
+        }
+    }
     let exempt = is_exempt(&path, req.headers());
     if exempt || auth::portal_logged_in(req.headers()).await {
         // Initial-password session: only the change form (plus the

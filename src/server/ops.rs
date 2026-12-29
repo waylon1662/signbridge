@@ -8,6 +8,30 @@ use sqlx::{Row, SqlitePool};
 use crate::server::state::AppState;
 
 pub const BACKUP_REMIND_DAYS_DEFAULT: i64 = 30;
+/// X-P2-1 协议版本单一真源：version_info 下发、gate 校验
+/// 客户端 X-SideBridge-Api-Version 头共用，改版只改这里。
+pub const API_VERSION: i64 = 1;
+pub const MIN_CLIENT_API_VERSION: i64 = 1;
+
+/// 客户端协议版本门禁判定：无头（旧客户端/浏览器）不拦，
+/// 兼容存量；带头且低于最低 → 升级客户端，高于服务端
+/// 协议 → 升级服务端。返回 (错误码, 中文文案)。
+pub fn client_api_gate(header: Option<&str>) -> Option<(&'static str, String)> {
+    let raw = header?.trim();
+    let Ok(v) = raw.parse::<i64>() else {
+        return Some(("client_upgrade_required",
+            "客户端协议版本头不合法，请升级客户端后再继续".to_string()));
+    };
+    if v < MIN_CLIENT_API_VERSION {
+        return Some(("client_upgrade_required", format!(
+            "客户端协议版本 {v} 太旧，服务器要求至少 {MIN_CLIENT_API_VERSION}，请升级 SideBridge/小助手后再继续")));
+    }
+    if v > API_VERSION {
+        return Some(("server_upgrade_required", format!(
+            "客户端协议版本 {v} 高于服务器支持的 {API_VERSION}，请升级服务端（保留数据卷）后再继续")));
+    }
+    None
+}
 pub const APP_ID_FREE_LIMIT: i64 = 10;
 pub const APP_ID_WINDOW_DAYS: i64 = 7;
 
@@ -171,109 +195,6 @@ pub async fn set_transport_mode_for(
 
 pub async fn set_transport_mode(pool: &SqlitePool, mode: &str) -> Result<(), String> {
     set_transport_mode_for(pool, None, mode).await
-}
-
-// ---------------------------------------------------------------------------
-// Free-account sideload slots (device-side fact, helper-reported)
-// ---------------------------------------------------------------------------
-
-/// One helper-reported free-slot count for one device. The count
-/// is collected on the device by BridgeHelper (InstallationProxy:
-/// apps signed with a development identity), never derived from
-/// server install records or AppID usage.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FreeSlotsReport {
-    pub used: i64,
-    pub sb_installed: bool,
-    pub reported_at: i64,
-}
-
-fn free_slots_key(udid: &str) -> Option<String> {
-    crate::server::auth::normalize_udid(udid)
-        .map(|u| format!("free_slots:{u}"))
-}
-
-/// Store a helper report for one device. `used` is range-checked
-/// by the caller; the receipt time is stamped here so a stale or
-/// forged client clock cannot make an old count look fresh.
-pub async fn record_free_slots(
-    pool: &SqlitePool,
-    udid: &str,
-    used: i64,
-    sb_installed: bool,
-) -> Result<FreeSlotsReport, String> {
-    let key = free_slots_key(udid).ok_or("设备 UDID 格式不对")?;
-    let report = FreeSlotsReport { used, sb_installed, reported_at: now() };
-    let value = json!({
-        "used": report.used,
-        "sbInstalled": report.sb_installed,
-        "reportedAt": report.reported_at,
-        "source": "helper",
-    });
-    ops_set(pool, &key, &value.to_string()).await?;
-    Ok(report)
-}
-
-fn parse_free_slots(raw: &str) -> Option<FreeSlotsReport> {
-    let v: Value = serde_json::from_str(raw).ok()?;
-    let used = v.get("used")?.as_i64().filter(|n| (0..=99).contains(n))?;
-    let reported_at = v.get("reportedAt")?.as_i64().filter(|t| *t > 0)?;
-    Some(FreeSlotsReport {
-        used,
-        sb_installed: v.get("sbInstalled").and_then(|b| b.as_bool()).unwrap_or(false),
-        reported_at,
-    })
-}
-
-/// Latest report for one device; None = never reported (unknown,
-/// not zero).
-pub async fn free_slots_for(pool: &SqlitePool, udid: Option<&str>) -> Option<FreeSlotsReport> {
-    let key = free_slots_key(udid?)?;
-    parse_free_slots(&ops_get(pool, &key).await?)
-}
-
-/// All per-device reports keyed by normalized UDID (helper status
-/// lists every device; counts must stay attached to their device).
-pub async fn free_slots_all(
-    pool: &SqlitePool,
-) -> std::collections::HashMap<String, FreeSlotsReport> {
-    let rows = sqlx::query(
-        "SELECT key, value FROM ops_state WHERE key LIKE 'free_slots:%'",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-    rows.iter()
-        .filter_map(|row| {
-            let key: String = row.get("key");
-            let value: String = row.get("value");
-            let udid = key.strip_prefix("free_slots:")?.to_string();
-            Some((udid, parse_free_slots(&value)?))
-        })
-        .collect()
-}
-
-/// Wire shape shared by /status and /helper/api/status. Unknown
-/// stays explicit (used null + known false + reason); a reported
-/// count carries its receipt time so clients can show staleness
-/// instead of presenting an old count as current.
-pub fn free_slots_value(report: Option<&FreeSlotsReport>) -> Value {
-    match report {
-        Some(r) => json!({
-            "used": r.used,
-            "known": true,
-            "limit": 3,
-            "sbInstalled": r.sb_installed,
-            "reportedAt": r.reported_at,
-            "source": "helper",
-        }),
-        None => json!({
-            "used": Value::Null,
-            "known": false,
-            "limit": 3,
-            "reason": "小助手还没上报这台设备已装的侧载应用数（免费名额是设备侧事实），用数据线连电脑打开小助手检测一次后这里会显示真实值",
-        }),
-    }
 }
 
 /// Client-side refresh (/refresh-profiles) failures create no job row,
@@ -444,8 +365,8 @@ pub fn version_info() -> Value {
         // Protocol version for client compatibility gates:
         // bump on breaking API changes; clients below
         // minClientApiVersion must upgrade before the wizard.
-        "apiVersion": 1,
-        "minClientApiVersion": 1,
+        "apiVersion": API_VERSION,
+        "minClientApiVersion": MIN_CLIENT_API_VERSION,
         "gitSha": git_sha,
         "upgrade": {
             "preserveDataVolume": true,
@@ -630,23 +551,19 @@ mod tests {
     }
 
     #[test]
-    fn free_slots_value_known_and_unknown() {
-        let unknown = free_slots_value(None);
-        assert_eq!(unknown["used"], Value::Null);
-        assert_eq!(unknown["known"], json!(false));
-        let report = FreeSlotsReport { used: 2, sb_installed: true, reported_at: 123 };
-        let known = free_slots_value(Some(&report));
-        assert_eq!(known["used"], json!(2));
-        assert_eq!(known["known"], json!(true));
-        assert_eq!(known["reportedAt"], json!(123));
-        // Stored JSON round-trips; dirty rows read as unknown.
-        assert_eq!(
-            parse_free_slots(r#"{"used":3,"sbInstalled":false,"reportedAt":9}"#),
-            Some(FreeSlotsReport { used: 3, sb_installed: false, reported_at: 9 }));
-        assert_eq!(parse_free_slots(r#"{"used":-1,"reportedAt":9}"#), None);
-        assert_eq!(parse_free_slots("junk"), None);
-        assert!(free_slots_key("00008110-000A1B2C3D4E5F60").is_some());
-        assert!(free_slots_key("not-a-udid").is_none());
+    fn client_api_gate_cases() {
+        assert!(client_api_gate(None).is_none());
+        assert!(client_api_gate(Some("1")).is_none());
+        assert_eq!(client_api_gate(Some("0")).unwrap().0,
+                   "client_upgrade_required");
+        assert_eq!(client_api_gate(Some("2")).unwrap().0,
+                   "server_upgrade_required");
+        assert_eq!(client_api_gate(Some("x")).unwrap().0,
+                   "client_upgrade_required");
+        let v = version_info();
+        assert_eq!(v["apiVersion"], json!(API_VERSION));
+        assert_eq!(v["minClientApiVersion"],
+                   json!(MIN_CLIENT_API_VERSION));
     }
 
     #[test]
