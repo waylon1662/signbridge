@@ -432,11 +432,14 @@ fn management_host_allowed(host: Option<&str>) -> bool {
     let Some(name) = normalized_host_name(host) else {
         return false;
     };
+    // Ambient management trust is deliberately narrow. Do not trust
+    // arbitrary .local or .ts.net suffixes: an attacker-controlled
+    // mDNS/Tailscale-shaped name must not inherit the local bypass.
+    // Operators can explicitly allow their exact management hostname
+    // (or a deliberate wildcard) through SIGNBRIDGE_ALLOWED_HOSTS.
     if name.parse::<IpAddr>().is_ok()
         || name == "localhost"
         || name.ends_with(".localhost")
-        || name.ends_with(".local")
-        || name.ends_with(".ts.net")
     {
         return true;
     }
@@ -477,7 +480,11 @@ pub fn normalize_udid(raw: &str) -> Option<String> {
 
 fn trusted_proxies() -> &'static Vec<Cidr> {
     static LIST: OnceLock<Vec<Cidr>> = OnceLock::new();
-    LIST.get_or_init(|| parse_cidr_list("SIGNBRIDGE_TRUSTED_PROXIES", &["127.0.0.0/8", "::1/128"]))
+    // Empty by default: a loopback peer may be a direct local client
+    // or a local reverse proxy, and those cannot be distinguished
+    // without an authenticated forwarded-client address. Operators
+    // must explicitly declare proxy CIDRs in SIGNBRIDGE_TRUSTED_PROXIES.
+    LIST.get_or_init(|| parse_cidr_list("SIGNBRIDGE_TRUSTED_PROXIES", &[]))
 }
 
 fn management_cidrs() -> &'static Vec<Cidr> {
@@ -620,11 +627,13 @@ pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
             // Tailscale Serve forwards a tailnet IP (management);
             // the public proxy forwards a public IP (public).
             Some(client) => (in_any(management_cidrs(), client), client),
-            // No forwarded client: a direct local connection, unless
-            // other forwarded headers claim a proxy hop we cannot
-            // attribute — then fail closed to public.
+            // A peer explicitly configured as a proxy must provide
+            // a parseable X-Forwarded-For client address. Without it,
+            // fail closed to public. Direct local clients are handled
+            // by the peer_management branch below when loopback is not
+            // configured as a trusted proxy.
             None => (
-                !forwarded_present,
+                false,
                 peer.unwrap_or(IpAddr::from([127, 0, 0, 1])),
             ),
         }
@@ -2779,18 +2788,23 @@ mod tests {
         let mut h = headers(&[("host", "evil.example.com")]);
         normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
         assert!(is_public_request(&h));
-        // Management-shaped hosts keep the channel.
-        for host in [
-            "localhost:8443",
-            "100.101.102.103:8443",
-            "myhost.tail1234.ts.net",
-            "nas.local",
-            "[::1]:8443",
-        ] {
+        // Only loopback/IP/localhost names receive ambient management
+        // trust. Arbitrary mDNS and Tailscale-shaped suffixes must be
+        // explicitly allowlisted by the operator.
+        for host in ["localhost:8443", "100.101.102.103:8443", "[::1]:8443"] {
             let mut h = headers(&[("host", host)]);
             normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
             assert!(is_management_channel(&h), "host {host}");
         }
+        for host in ["nas.local", "myhost.tail1234.ts.net"] {
+            let mut h = headers(&[("host", host)]);
+            normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+            assert!(is_public_request(&h), "unlisted host {host}");
+        }
+        // Direct loopback without proxy headers remains management.
+        let mut direct = headers(&[("host", "localhost")]);
+        normalize_channel(&mut direct, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_management_channel(&direct));
         // Malformed host fails closed to public.
         let mut h = headers(&[("host", "bad host!")]);
         normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
