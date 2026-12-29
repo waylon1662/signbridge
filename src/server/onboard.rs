@@ -3537,6 +3537,15 @@ async fn sign_sb(
             "设备正在删除中，不能签名",
         );
     }
+    if let Ok(Some(account)) = crate::server::db::primary_account(&state.db).await {
+        if crate::server::db::deletion_claimed(&format!("account:{}", account.id)) {
+            return api_error(
+                StatusCode::CONFLICT,
+                "account_deleting",
+                "账号正在删除中，不能签名",
+            );
+        }
+    }
     let ipa_len = tokio::fs::metadata(&ipa_path).await.map(|m| m.len()).unwrap_or(0);
     let disk_reservation = match api::reserve_disk_bytes(
         &state,

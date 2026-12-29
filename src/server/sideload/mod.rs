@@ -260,7 +260,7 @@ async fn list_installed_bundle_ids_inner(
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
 
-    let mut instproxy = InstallationProxyClient::connect_rsd(handle, handshake)
+    let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
         .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
 
@@ -307,7 +307,7 @@ async fn uninstall_app_inner(
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
 
-    let mut instproxy = InstallationProxyClient::connect_rsd(handle, handshake)
+    let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
         .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
 
