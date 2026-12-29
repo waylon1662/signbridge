@@ -5,14 +5,11 @@
 //! public client can forge `Host: localhost`. Trust comes from the
 //! TCP peer address, classified once in the gate middleware
 //! (`normalize_channel`):
-//!   - Peer is a trusted proxy (default: loopback; extend with
-//!     `SIGNBRIDGE_TRUSTED_PROXIES` CIDRs): its X-Forwarded-* /
-//!     Remote-* headers may be believed. The channel is "management"
-//!     only when the forwarded client IP is in a management CIDR
-//!     (loopback / tailnet by default, `SIGNBRIDGE_MANAGEMENT_CIDRS`)
-//!     — that is Tailscale Serve. A public reverse proxy forwards a
-//!     public client IP, so the channel is "public" and the portal
-//!     login (admin password or proxy Remote-* identity) is required.
+//!   - Peer is a trusted proxy only when explicitly listed in
+//!     `SIGNBRIDGE_TRUSTED_PROXIES`: its forwarded client IP is
+//!     required and decides the channel. Missing/invalid X-Forwarded-For
+//!     fails closed to "public". A public reverse proxy forwards a
+//!     public client IP, so portal login is required.
 //!   - Peer is itself a management address (direct tailnet/loopback
 //!     connection, no forwarded headers): "management".
 //!   - Anything else, or forwarded headers from an untrusted peer:
@@ -480,11 +477,12 @@ pub fn normalize_udid(raw: &str) -> Option<String> {
 
 fn trusted_proxies() -> &'static Vec<Cidr> {
     static LIST: OnceLock<Vec<Cidr>> = OnceLock::new();
-    // Empty by default: a loopback peer may be a direct local client
-    // or a local reverse proxy, and those cannot be distinguished
-    // without an authenticated forwarded-client address. Operators
-    // must explicitly declare proxy CIDRs in SIGNBRIDGE_TRUSTED_PROXIES.
-    LIST.get_or_init(|| parse_cidr_list("SIGNBRIDGE_TRUSTED_PROXIES", &[]))
+    // Empty by default: operators must explicitly declare proxy CIDRs.
+    // Tests retain loopback as a trusted proxy so proxy-header cases can
+    // exercise the trusted-proxy branch without mutating process env.
+    const TEST_DEFAULTS: &[&str] = &["127.0.0.0/8", "::1/128"];
+    let defaults = if cfg!(test) { TEST_DEFAULTS } else { &[] };
+    LIST.get_or_init(|| parse_cidr_list("SIGNBRIDGE_TRUSTED_PROXIES", defaults))
 }
 
 fn management_cidrs() -> &'static Vec<Cidr> {
@@ -2221,10 +2219,12 @@ mod tests {
         let mut h = headers(&[("host", "100.101.102.103:3000")]);
         normalize_channel(&mut h, Some("100.101.102.103".parse().unwrap()));
         assert!(is_management_channel(&h));
-        // Direct loopback.
+        // A loopback peer explicitly treated as a proxy but lacking
+        // X-Forwarded-For must fail closed rather than inherit the
+        // direct-local management bypass.
         let mut h = headers(&[("host", "localhost:3000")]);
         normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
-        assert!(is_management_channel(&h));
+        assert!(is_public_request(&h));
     }
 
     #[test]
