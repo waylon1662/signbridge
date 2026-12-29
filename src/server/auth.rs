@@ -374,10 +374,10 @@ pub fn validate_env_cidrs() -> Result<(), String> {
     Ok(())
 }
 
-/// Host names allowed to use the ambient management channel in
-/// addition to IP literals, localhost, mDNS `.local` and Tailscale
-/// MagicDNS `.ts.net` names. Exact names or `*.suffix` wildcards,
-/// comma-separated in `SIGNBRIDGE_ALLOWED_HOSTS` (no ports).
+/// Additional host names allowed to use the ambient management
+/// channel. Exact names or `*.suffix` wildcards, comma-separated in
+/// `SIGNBRIDGE_ALLOWED_HOSTS` (no ports). No broad mDNS/Tailscale
+/// suffix is trusted implicitly.
 ///
 /// This is the DNS-rebinding fence: a public name that rebinds to
 /// loopback/a tailnet address arrives with a management peer IP and
