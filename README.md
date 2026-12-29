@@ -205,18 +205,20 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
   that bypass the login layer must strip client-supplied `Remote-*`,
   `X-Forwarded-User` and `X-Auth-Request-*` headers.
 - Channel classification is by peer IP (the forgeable Host header
-  is never trusted): loopback/tailnet direct or Tailscale Serve is
-  the management channel; a public reverse proxy forwarding a
-  public client IP is the public channel and requires portal
-  login. Declare a non-local proxy with `SIGNBRIDGE_TRUSTED_PROXIES`
-  (comma-separated CIDRs); override management ranges with
-  `SIGNBRIDGE_MANAGEMENT_CIDRS` (default loopback + tailnet).
-  Ambient management trust additionally requires an IP / localhost /
-  `.local` / `.ts.net` Host (DNS-rebinding fence: a public name
-  resolving to loopback/tailnet is downgraded to the public
-  channel); allowlist a custom domain with
-  `SIGNBRIDGE_ALLOWED_HOSTS` (comma-separated, `*.` wildcards, no
-  ports). Missing/invalid/all-zero `JAS_SECRET_KEY` refuses to start.
+  is never trusted): loopback/tailnet direct is the management
+  channel; a public reverse proxy forwarding a public client IP is
+  the public channel and requires portal login. Explicitly declare
+  every reverse proxy, including loopback Caddy/Nginx/Tailscale Serve,
+  with `SIGNBRIDGE_TRUSTED_PROXIES` (comma-separated CIDRs). A trusted
+  proxy must provide a parseable `X-Forwarded-For` client IP; missing
+  or invalid values fail closed to the public channel. Override
+  management ranges with `SIGNBRIDGE_MANAGEMENT_CIDRS` (default
+  loopback + tailnet). Ambient management trust additionally requires
+  an IP / localhost / `.localhost` Host. Arbitrary `.local` and
+  `.ts.net` names are not trusted by suffix; explicitly allowlist
+  management names with `SIGNBRIDGE_ALLOWED_HOSTS` (comma-separated,
+  `*.` wildcards, no ports). Missing/invalid/all-zero
+  `JAS_SECRET_KEY` refuses to start.
 - Backup: export/import from Settings or `/admin/backup` (admin
   password + export password, PBKDF2-encrypted, whitelisted
   contents, tokens excluded); import is staged and applied on
