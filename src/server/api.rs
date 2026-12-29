@@ -348,27 +348,13 @@ async fn dev_session_within(
     result.map_err(|e| portal_error("developer session", e))
 }
 
-pub(crate) fn pick_team(
-    teams: Vec<DeveloperTeam>,
-    preferred_id: Option<&str>,
-) -> Option<DeveloperTeam> {
-    sideload::pick_team(teams, preferred_id)
-}
-
-/// Like pick_team, but a stored preferred team that is no longer
-/// on the account is an error, not a silent fall-back to the
-/// first team: refresh/sign must never operate on (or cache
-/// under) a team the account did not select.
+/// SB-SRV-13 checked selection (see sideload::pick_team_checked):
+/// a vanished stored team is an error, never a silent fall-back.
 fn pick_team_checked(
     teams: Vec<DeveloperTeam>,
     preferred_id: Option<&str>,
 ) -> Option<DeveloperTeam> {
-    if let Some(id) = preferred_id {
-        if !teams.iter().any(|t| t.team_id == id) {
-            return None;
-        }
-    }
-    pick_team(teams, preferred_id)
+    sideload::pick_team_checked(teams, preferred_id).ok()
 }
 
 pub(crate) async fn fetch_team(
@@ -675,7 +661,9 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let device_auth = if device_udid.is_some() { "token" } else { "management" };
+    // SB-X-17: require_device_auth success always carries a UDID;
+    // the old "management" value was unreachable.
+    let device_auth = "token";
     // Throttled (1h) background cleanup also rides /status polling,
     // not only sign submissions; the periodic task covers idle.
     spawn_background_cleanup(&state);
@@ -718,6 +706,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
             "account": account_json, "team": team_json,
             "deviceAuth": device_auth,
             "deviceTokenRequired": true,
+            "mustChangePassword": crate::server::admin::must_change_password(),
             "sidebridge": sidebridge,
             "transport": transport,
             "version": ops::version_info(),
@@ -788,6 +777,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "loginProgress": login_progress,
         "deviceAuth": device_auth,
         "deviceTokenRequired": true,
+            "mustChangePassword": crate::server::admin::must_change_password(),
         "sidebridge": sidebridge,
         "transport": transport,
         "version": ops::version_info(),
@@ -2151,13 +2141,26 @@ pub(crate) async fn stream_file_response(
     path: PathBuf,
     filename: &str,
 ) -> Result<Response, Response> {
-    stream_file_response_range(path, filename, None).await
+    stream_file_response_range(path, filename, None, None).await
+}
+
+/// Strong-enough validator for resume consistency (SB-X-15):
+/// length + mtime nanos. A re-signed package replaces the file,
+/// changing at least one of them; If-Range mismatch then serves
+/// the full body instead of splicing two packages.
+fn file_etag(len: u64, modified: Option<std::time::SystemTime>) -> String {
+    let nanos = modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("\"{len:x}-{nanos:x}\"")
 }
 
 pub(crate) async fn stream_file_response_range(
     path: PathBuf,
     filename: &str,
     range_header: Option<&str>,
+    if_range: Option<&str>,
 ) -> Result<Response, Response> {
     let permit = download_semaphore().try_acquire().map_err(|_| {
         api_error(
@@ -2173,7 +2176,14 @@ pub(crate) async fn stream_file_response_range(
             "已签安装包已过期清理，请重新签名",
         )
     })?;
-    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let metadata = file.metadata().await.ok();
+    let len = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+    let etag = file_etag(len, metadata.and_then(|m| m.modified().ok()));
+    // If-Range present but not matching: ignore Range entirely.
+    let range_header = match if_range {
+        Some(v) if v.trim() != etag => None,
+        _ => range_header,
+    };
     let (start, end, partial) = match parse_range(range_header, len) {
         Some(Ok((start, end))) => (start, end, true),
         Some(Err(())) => {
@@ -2209,6 +2219,7 @@ pub(crate) async fn stream_file_response_range(
             ),
             (header::CONTENT_LENGTH, take_len.to_string()),
             (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::ETAG, etag),
         ],
         body,
     )
@@ -5915,6 +5926,19 @@ pub(crate) async fn sign_ipa_guarded(
     // local work (zip, info read, cache clear/commit copy) so it
     // never blocks other portal users behind disk I/O.
     drop(portal_guard.take());
+    // SB-SRV-20: own the extracted tree before zipping; delete it
+    // on every exit below via the guard.
+    let (signed_app_path, extracted_root) =
+        sideload::isolate_extracted_app(&signed_app_path);
+    struct ExtractedGuard(Option<PathBuf>);
+    impl Drop for ExtractedGuard {
+        fn drop(&mut self) {
+            if let Some(root) = self.0.take() {
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+    let _extracted_guard = ExtractedGuard(extracted_root);
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
@@ -6241,7 +6265,12 @@ async fn sign_cancel(
                     .into_response()
                 }
                 "cancelled" => {
+                    // SB-HIST-03: a retried cancel (e.g. after a
+                    // persist failure) must re-attempt directory
+                    // deletion; deletion still happens only after
+                    // the persist below succeeds.
                     cancel_applied = true;
+                    queued_dir_to_remove = Some(job.dir.clone());
                     Json(json!({
                         "jobId": job_id,
                         "status": "cancelled",
@@ -7234,6 +7263,16 @@ mod rev_repair_tests {
             .await
             .expect("detached work completes")
             .expect("completion signal");
+    }
+
+        #[test]
+    fn file_etag_changes_with_len_and_mtime() {
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(11);
+        assert_eq!(file_etag(5, Some(t0)), file_etag(5, Some(t0)));
+        assert_ne!(file_etag(5, Some(t0)), file_etag(6, Some(t0)));
+        assert_ne!(file_etag(5, Some(t0)), file_etag(5, Some(t1)));
+        assert!(file_etag(5, Some(t0)).starts_with('"'));
     }
 
     #[test]

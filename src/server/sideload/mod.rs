@@ -260,7 +260,7 @@ async fn list_installed_bundle_ids_inner(
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
 
-    let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
+    let mut instproxy = InstallationProxyClient::connect_rsd(handle, handshake)
         .await
         .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
 
@@ -307,7 +307,7 @@ async fn uninstall_app_inner(
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
 
-    let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
+    let mut instproxy = InstallationProxyClient::connect_rsd(handle, handshake)
         .await
         .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
 
@@ -655,9 +655,10 @@ fn validate_lockdown_pairing_inner(
 /// Storage prefix used to scope anisette state (and other sideload storage)
 /// to a single Apple ID. Stable across runs so the persisted anisette identity
 /// matches the one the cached SPD/GsIdmsToken was minted against.
-/// Unified team selection everywhere (API, wizard, scheduler,
-/// portal): the account's stored team when it still exists, else
-/// the first team. Never a bare `teams.next()` at call sites.
+/// Login-time team selection ONLY: re-login may legitimately fall
+/// back to the first team when the stored one vanished, and the
+/// result is persisted as the new selection. Every operational
+/// path must use pick_team_checked (SB-SRV-13).
 pub fn pick_team(
     teams: Vec<isideload::dev::teams::DeveloperTeam>,
     preferred_id: Option<&str>,
@@ -668,6 +669,59 @@ pub fn pick_team(
         }
     }
     teams.into_iter().next()
+}
+
+/// SB-SRV-13: a stored preferred team that is no longer on the
+/// account is an error, never a silent fall-back to the first
+/// team (install/refresh/revoke must not act on a team the
+/// account did not select). Only no-preference picks the first.
+pub fn pick_team_checked(
+    teams: Vec<isideload::dev::teams::DeveloperTeam>,
+    preferred_id: Option<&str>,
+) -> anyhow::Result<isideload::dev::teams::DeveloperTeam> {
+    if let Some(id) = preferred_id {
+        if !teams.iter().any(|t| t.team_id == id) {
+            return Err(anyhow::anyhow!(
+                "保存的团队已不在该 Apple ID 下，请重新登录选择团队"
+            ));
+        }
+    }
+    pick_team(teams, preferred_id)
+        .ok_or_else(|| anyhow::anyhow!("No developer team available"))
+}
+
+/// SB-SRV-20/SRV-09: isideload extracts to a deterministic
+/// `<name>_extracted` dir under temp_dir and never cleans it;
+/// same-name signs also share that dir. Rename the extracted
+/// root to a unique sibling before zipping so this job owns it,
+/// then the caller deletes the returned root after packaging
+/// (success or failure). Returns (app path to zip, cleanup root).
+/// If no `_extracted` ancestor exists or rename fails, returns
+/// the original path with no cleanup root (never deletes a dir
+/// we did not isolate).
+pub fn isolate_extracted_app(
+    signed_path: &Path,
+) -> (PathBuf, Option<PathBuf>) {
+    let Some(root) = signed_path.ancestors().find(|a| {
+        a.file_name()
+            .map(|n| n.to_string_lossy().ends_with("_extracted"))
+            .unwrap_or(false)
+    }) else {
+        return (signed_path.to_path_buf(), None);
+    };
+    let Some(parent) = root.parent() else {
+        return (signed_path.to_path_buf(), None);
+    };
+    let unique = parent.join(format!(
+        "{}.sb-{}",
+        root.file_name().unwrap_or_default().to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    if std::fs::rename(root, &unique).is_err() {
+        return (signed_path.to_path_buf(), None);
+    }
+    let suffix = signed_path.strip_prefix(root).unwrap_or(signed_path);
+    (unique.join(suffix), Some(unique))
 }
 
 pub fn account_storage_prefix(apple_id: &str) -> String {
@@ -1184,6 +1238,7 @@ pub fn create_ipa_file(app_path: &Path, out_path: &Path) -> anyhow::Result<u64> 
         let mut writer = std::io::BufWriter::new(file);
         write_ipa_zip(app_path, &mut writer)?;
         writer.flush()?;
+        writer.get_ref().sync_all()?;
         drop(writer);
         let len = std::fs::metadata(&tmp)?.len();
         std::fs::rename(&tmp, out_path)?;
@@ -1489,8 +1544,7 @@ pub async fn install_ipa(
                 .list_teams()
                 .await
                 .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
-            let team = pick_team(teams, preferred_team_id)
-                .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
+            let team = pick_team_checked(teams, preferred_team_id)?;
             sideloader
                 .get_dev_session()
                 .ensure_device_registered(
@@ -1517,6 +1571,24 @@ pub async fn install_ipa(
         .await?
     };
 
+    let (signed_path, extracted_root) = isolate_extracted_app(&signed_path);
+    let result = install_signed_app(
+        &signed_path, &mut handle, &mut handshake, progress_cb,
+    )
+    .await;
+    if let Some(root) = extracted_root {
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+    result
+}
+
+async fn install_signed_app(
+    signed_path: &Path,
+    handle: &mut tcp::handle::AdapterHandle,
+    handshake: &mut RsdHandshake,
+    progress_cb: impl Fn(u64, &'static str) + Send + 'static,
+) -> anyhow::Result<String> {
+    let signed_path = signed_path.to_path_buf();
     let real_bundle_id = {
         let p = signed_path.clone();
         tokio::task::spawn_blocking(move || read_bundle_id_from_app(&p))
@@ -1563,7 +1635,7 @@ pub async fn install_ipa(
 
     let upload_result = stage(15 * 60, "AFC upload + install", async {
         info!("Connecting AFC");
-        let mut afc = AfcClient::connect_rsd(&mut handle, &mut handshake)
+        let mut afc = AfcClient::connect_rsd(handle, handshake)
             .await
             .map_err(|e| anyhow::anyhow!("AFC connect failed: {e:?}"))?;
         afc.mk_dir("PublicStaging")
@@ -1603,7 +1675,7 @@ pub async fn install_ipa(
         drop(afc);
 
         info!("Connecting InstallationProxy");
-        let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
+        let mut instproxy = InstallationProxyClient::connect_rsd(handle, handshake)
             .await
             .map_err(|e| anyhow::anyhow!("InstallationProxy connect failed: {e:?}"))?;
         let mut opts = plist::Dictionary::new();
@@ -1666,8 +1738,7 @@ pub async fn refresh_provisioning_profile(
                 .list_teams()
                 .await
                 .map_err(|e| anyhow::anyhow!("list_teams failed: {e}"))?;
-            let team = pick_team(teams, preferred_team_id)
-                .ok_or_else(|| anyhow::anyhow!("No developer team available"))?;
+            let team = pick_team_checked(teams, preferred_team_id)?;
             let app_ids = dev_session
                 .list_app_ids(
                     &team,
@@ -1745,6 +1816,28 @@ mod identity_tests {
                 prev = Some(id);
             }
         }
+    }
+
+    #[test]
+    fn isolate_extracted_app_renames_and_maps_suffix() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-isolate-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app = base.join("Foo_extracted/Payload/Foo.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let (isolated, root) = isolate_extracted_app(&app);
+        let root = root.expect("cleanup root");
+        assert!(isolated.ends_with("Payload/Foo.app"));
+        assert!(isolated.is_dir());
+        assert!(!base.join("Foo_extracted").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        // No _extracted ancestor: untouched, no cleanup root.
+        let plain = base.join("Payload/Foo.app");
+        let (same, none) = isolate_extracted_app(&plain);
+        assert_eq!(same, plain);
+        assert!(none.is_none());
     }
 
     #[test]

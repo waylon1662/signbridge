@@ -757,8 +757,8 @@ pub async fn list_account_app_ids(account_id: String) -> Result<AppIdsResult, Se
     let teams = crate::server::auth::with_portal_timeout("获取开发者团队", crate::server::auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_teams())
         .await
         .map_err(ServerFnError::new)?;
-    let team = crate::server::sideload::pick_team(teams, row.team_id.as_deref())
-        .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
+    let team = crate::server::sideload::pick_team_checked(teams, row.team_id.as_deref())
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     let resp = crate::server::auth::with_portal_timeout(
         "列出 App ID",
@@ -1649,8 +1649,8 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
         .await
         .map_err(ServerFnError::new)?;
 
-    let team = crate::server::sideload::pick_team(teams, row.team_id.as_deref())
-        .ok_or_else(|| ServerFnError::new("此账号无开发者团队"))?;
+    let team = crate::server::sideload::pick_team_checked(teams, row.team_id.as_deref())
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     let certs = crate::server::auth::with_portal_timeout("列出证书", crate::server::auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_ios_certs(&team))
         .await

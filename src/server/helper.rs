@@ -366,6 +366,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         let name: String = row.get("name");
         seen.insert(udid.clone());
         devices.push(json!({
+            "udid": udid,
             "udidTail": auth::mask_tail(&udid),
             "name": name,
             "pairingTypes": pairing_types.get(&udid).cloned().unwrap_or_default(),
@@ -376,6 +377,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     pairing_only.sort();
     for udid in pairing_only {
         devices.push(json!({
+            "udid": udid,
             "udidTail": auth::mask_tail(udid),
             "name": format!("设备 {}", auth::mask_tail(udid)),
             "pairingTypes": pairing_types.get(udid).cloned().unwrap_or_default(),

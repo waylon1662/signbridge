@@ -25,7 +25,6 @@ services:
       # Optional: custom host names allowed ambient management trust
       # (default: IP/localhost/.local/.ts.net only, anti DNS-rebinding).
       # SIGNBRIDGE_ALLOWED_HOSTS: "sr.example.com"
-      JAS_REQUIRE_DEVICE_TOKEN: "1"
     volumes:
       # First start generates the portal admin password, prints it to
       # the container log exactly once (save it, then clear the log so

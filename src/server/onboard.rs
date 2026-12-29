@@ -4000,10 +4000,15 @@ async fn install_ipa(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string());
+    let if_range = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
     let resp = match api::stream_file_response_range(
         path,
         "SideBridge.ipa",
         range_header.as_deref(),
+        if_range.as_deref(),
     )
     .await
     {
