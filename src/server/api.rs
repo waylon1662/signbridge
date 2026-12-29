@@ -7272,6 +7272,65 @@ mod rev_repair_tests {
         assert!(file_etag(5, Some(t0)).starts_with('"'));
     }
 
+    #[tokio::test]
+    async fn refresh_detached_rollback_runs_after_caller_cancel() {
+        // REV-04 handler shape: work creates, fails, rolls back;
+        // caller disconnect during the create must not skip the
+        // rollback steps or their order.
+        let log = std::sync::Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let work_log = log.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let caller = run_detached(async move {
+            work_log.lock().unwrap().push("create");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            // Failure path: rollback both creations.
+            work_log.lock().unwrap().push("rollback-group");
+            work_log.lock().unwrap().push("rollback-appid");
+            let _ = tx.send(());
+            "rolled-back"
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(5), caller)
+                .await
+                .is_err(),
+            "caller cancelled"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("rollback completes")
+            .expect("signal");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["create", "rollback-group", "rollback-appid"]
+        );
+    }
+
+    #[test]
+    fn terminal_eviction_byte_cap_protect_and_nonterminal() {
+        // REV-08 selection: byte cap evicts oldest first, the
+        // protected just-finished job is skipped, running jobs
+        // never count toward the terminal caps.
+        let gb = 1024 * 1024 * 1024u64;
+        let jobs = vec![
+            ("old".to_string(), 1, "done", 3 * gb),
+            ("mid".to_string(), 2, "failed", 2 * gb),
+            ("new".to_string(), 3, "done", 2 * gb),
+            ("run".to_string(), 0, "running", 10 * gb),
+        ];
+        assert_eq!(
+            terminal_eviction_ids(&jobs, Some("new")),
+            vec!["old".to_string()]
+        );
+        // Protecting the oldest skips it and evicts the next.
+        assert_eq!(
+            terminal_eviction_ids(&jobs, Some("old")),
+            vec!["mid".to_string()]
+        );
+        // Under both caps: nothing evicted.
+        let small = vec![("a".to_string(), 1, "done", 10u64)];
+        assert!(terminal_eviction_ids(&small, None).is_empty());
+    }
+
     #[test]
     fn unknown_creation_reconciliation_outcomes() {
         let existing: std::collections::HashSet<&str> =

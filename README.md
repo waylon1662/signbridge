@@ -48,7 +48,12 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   `/login` 登录、`/admin/password` 改密（只存哈希，改完旧登录失效，日志里的初始
   密码也随之失效）；忘记密码删数据卷里 `admin-password.hash` 后重启重新生成，
   数据不动。
-  反代登录（Authelia）与管理通道（本机/Tailscale）仍可直接进。
+  反代登录（Authelia）与管理通道（本机/Tailscale）仍可直接进门户查看；
+  但破坏性操作（吊销证书、删账号/设备/应用、Apple 登录、重导入配对、
+  安装 IPA、改 Anisette 地址等）必须再用管理员密码登录，仅管理通道/
+  反代身份不够。Authelia/Caddy 部署须把门户域名写入
+  `SIGNBRIDGE_ALLOWED_HOSTS`，否则反代身份头会被剥离（防 DNS
+  rebinding 伪造 Remote-User）；Caddy 须转发 X-Forwarded-For。
 - BridgeHelper-桥助手凭证：输配对码核对后服务端发一个只查签名状态、下载已签包的
   凭证（`X-Helper-Token`，只存哈希、随会话过期），不能注册、发令牌或触发
   签名；安装链接用只能下载的 token，不是向导会话令牌。反代免登录路径
@@ -79,12 +84,14 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   trusted proxy 转发链的最后一跳，proto/host 只信反代明确写入的值。
 - Anisette 地址：hostname 必须解析且全部 A/AAAA 为公网地址（内网/
   loopback/link-local/metadata 解析结果会被拒绝，防 DNS rebinding）；
-  字面量私网 IP 允许（运维手填内网 anisette 的场景）。注意 HTTP 客户端
-  请求时还会再解析一次 DNS，校验只能收窄 TOCTOU 窗口、不能 pin IP。
+  字面量私网 IP 允许（运维手填内网 anisette 的场景）；`localhost`
+  必须全部解析为回环地址。服务端经本机带随机令牌路径的代理转发
+  Anisette 请求且不跟随重定向，连接时复验 DNS 答案。
 - 备份导入：暂存顺序为 IPA → 数据库 → `import-pending.json` marker
   （最后写，作为提交点）；重启应用前先把现数据备份到 `pre-import-<ts>/`，
   应用失败自动回滚并把坏包改名为 `import-failed-<ts>.db`，结果记
-  `import-result.json`。无 marker 的旧暂存按 legacy 方式应用。
+  `import-result.json`。无有效 marker 的暂存不应用；交换后崩溃会凭
+  marker 阶段与哈希核对实际结果。
 - 对齐接口：小助手 Apple 登录状态/2FA 用 `X-Login-Key` 请求头传
   loginKey（query `loginKey` 与 body 字段仍兼容）；`GET /status` 与
   小助手 status 带 `loginKey` + `loginProgress`
@@ -179,7 +186,14 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
   helper in again with the new password. Forgot it:
   delete `admin-password.hash` from the data volume and restart to
   regenerate; other data is untouched. Reverse-proxy login (Authelia)
-  and the management channel (localhost/Tailscale) still pass directly.
+  and the management channel (localhost/Tailscale) still pass directly
+  for viewing; destructive portal actions (revoke certs, delete
+  account/device/app, Apple login, pairing re-import, IPA install,
+  anisette URL change) additionally require the built-in admin login.
+  Authelia/Caddy deployments must list the portal host in
+  `SIGNBRIDGE_ALLOWED_HOSTS` or proxy identity headers are stripped
+  (DNS-rebinding Remote-User forgery fence); Caddy must forward
+  X-Forwarded-For.
 - Helper credential: after pairing-code verification the server issues a
   token (`X-Helper-Token`, hash-only, expires with the session) that may
   only poll sign state and download the signed package — it cannot register,
@@ -219,8 +233,10 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
 - Anisette URL: hostnames must resolve entirely to public A/AAAA
   (private/loopback/link-local/metadata results are rejected, anti
   DNS-rebinding); literal private IPs are allowed for operator-run
-  LAN anisette servers. The HTTP client re-resolves at request time,
-  so validation narrows but cannot eliminate the TOCTOU window.
+  LAN anisette servers; `localhost` must resolve loopback-only.
+  Requests go through a loopback proxy with a random token path,
+  redirects are never followed, and DNS answers are re-validated
+  at connect time.
 - Backup import staging order is IPA, then database, then the
   `import-pending.json` marker last as the commit point; applying on
   restart first backs up current data to `pre-import-<ts>/`, rolls
@@ -643,7 +659,7 @@ secret_key = ""   # 32-byte hex string
 
 [discovery]
 mdns_enabled = true
-mdns_interface = ""   # empty = all interfaces
+mdns_interface = ""   # empty = all; named = enable that interface (hint, not exclusive); enable failure stops browsing
 ```
 
 ### Environment variables

@@ -1492,6 +1492,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_terminal_jobs_count_cap_keeps_newest_1000() {
+        // REV-14 cap path: >1000 recent terminal rows (none old
+        // enough for the age prune) still bound the table.
+        let pool = migrated_pool().await;
+        let (_d, _a, app_id) = seed_app(&pool, "06").await;
+        let now = 1_800_000_000i64;
+        for i in 0..1005 {
+            sqlx::query(
+                "INSERT INTO jobs (id, app_id, kind, status, finished_at) \
+                 VALUES (?, ?, 'refresh', 'done', ?)",
+            )
+            .bind(format!("cap-{i:04}"))
+            .bind(&app_id)
+            .bind(now - 60)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let pruned = prune_terminal_jobs(&pool, now).await.unwrap();
+        assert_eq!(pruned, 5);
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining.len(), 1000);
+        assert_eq!(remaining.first().map(|s| s.as_str()), Some("cap-0005"));
+        assert_eq!(remaining.last().map(|s| s.as_str()), Some("cap-1004"));
+    }
+
+    #[tokio::test]
+    async fn delete_account_uses_current_identifier() {
+        // REV-11 account path: storage cleanup targets the
+        // account identity at delete time; another account's
+        // scoped rows survive.
+        let pool = migrated_pool().await;
+        let (_d, account_id, _app) = seed_app(&pool, "07").await;
+        let apple_id: String =
+            sqlx::query_scalar("SELECT apple_id FROM apple_accounts WHERE id = ?")
+                .bind(&account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mine = format!(
+            "{}/cert",
+            crate::server::sideload::account_storage_prefix(&apple_id)
+        );
+        let other = format!(
+            "{}/cert",
+            crate::server::sideload::account_storage_prefix("other@example.com")
+        );
+        for key in [&mine, &other] {
+            sqlx::query("INSERT INTO sideload_storage (key, value) VALUES (?, 'v')")
+                .bind(key)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        delete_account(&pool, &account_id, &[]).await.unwrap();
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM sideload_storage")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec![other]);
+    }
+
+    #[tokio::test]
     async fn delete_device_uses_current_identifier() {
         // REV-11: UDID-scoped cleanup must target the row's
         // identifier at delete time. Seed pairings for the current

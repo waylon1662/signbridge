@@ -2,7 +2,7 @@
 
 FROM rust:1.100.1-bookworm AS build
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --locked --version 0.3.13 cargo-leptos
+    && cargo install --locked --version 0.3.14 cargo-leptos
 WORKDIR /src
 COPY . .
 ENV SQLX_OFFLINE=true

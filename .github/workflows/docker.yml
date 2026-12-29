@@ -8,17 +8,37 @@ on:
 permissions:
   contents: read
   packages: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
-  build:
+  # CI-03: docker image must not publish from a red test suite.
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b
+      - run: cargo test --locked --features ssr --lib
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      # CI-03: a manual dispatch from a non-master ref must not
+      # overwrite :latest; it publishes only the SHA tag.
+      - if: github.ref == 'refs/heads/master'
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -26,4 +46,13 @@ jobs:
             GIT_SHA=${{ github.sha }}
           tags: |
             ghcr.io/waylon1662/jas-fork:latest
+            ghcr.io/waylon1662/jas-fork:${{ github.sha }}
+      - if: github.ref != 'refs/heads/master'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          tags: |
             ghcr.io/waylon1662/jas-fork:${{ github.sha }}
