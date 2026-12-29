@@ -50,6 +50,11 @@
   <p class="big-code" id="code">—</p>
   <p id="pairing-status">配对中：数据线连电脑运行小助手，手机点「信任此电脑」，小助手会生成 lockdown（直连）+ RPPairing（回环）两份配对并上传。</p>
   <p><button id="btn-new-code">重新生成配对码</button></p>
+  <p id="confirm-pairing-box" style="display:none">
+    双配对已传齐，但仅凭配对码登记、未经管理员确认，注册/令牌/签名会被拦。
+    核对设备 UDID 尾号无误后，管理员（本页需门户登录）点确认：
+    <button id="btn-confirm-pairing">确认这是我的设备</button>
+  </p>
   <details>
     <summary class="muted">没有小助手？手动上传已有配对文件</summary>
     <p><input type="text" id="manual-udid" placeholder="设备 UDID"></p>
@@ -204,6 +209,10 @@ async function refresh() {
   }
 
   const locked = !!state.udidTail;
+  const needConfirm = state.pairingVerified === false &&
+    (state.missingPairingTypes || []).length === 0 && !!state.udid;
+  document.getElementById('confirm-pairing-box').style.display =
+    needConfirm ? '' : 'none';
   const teamDone = ['team_registered', 'signing', 'signed'].includes(state.step);
   document.getElementById('btn-team').disabled = !locked || teamDone || !state.appleIdLoggedIn;
   if (teamDone) {
@@ -294,6 +303,18 @@ document.getElementById('manual-rppairing').addEventListener('change', (ev) => {
 });
 document.getElementById('btn-new-code').addEventListener('click', async () => {
   try { await newSession(); } catch (e) { setText('global-error', e.message, 'err'); }
+});
+document.getElementById('btn-confirm-pairing').addEventListener('click', async () => {
+  if (!state || !state.udid) return;
+  if (!confirm('确认设备 UDID 尾号 ' + (state.udidTail || '') + ' 是你的设备？确认后这台设备的配对登记生效。')) return;
+  try {
+    await api('/onboard/api/pairing/confirm', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
+      body: JSON.stringify({ confirm: true, udid: state.udid }),
+    });
+    refresh();
+  } catch (e) { setText('pairing-status', e.message, 'err'); }
 });
 document.getElementById('btn-team').addEventListener('click', async () => {
   try {

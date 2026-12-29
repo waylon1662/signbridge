@@ -189,6 +189,8 @@ struct Session {
     code_verified_at: Option<i64>,
     code_used_at: Option<i64>,
     signed_version: Option<String>,
+    signed_at: Option<i64>,
+    signed_sha256: Option<String>,
     sign_started_at: Option<i64>,
     helper_token_version: i64,
     install_token_version: i64,
@@ -198,7 +200,7 @@ struct Session {
 
 const SESSION_COLS: &str = "id, step, udid, device_name, bundle_id, \
      error, created_at, pairing_uploaded_at, code_verified_at, code_used_at, \
-     signed_version, sign_started_at, helper_token_version, install_token_version, \
+     signed_version, signed_at, signed_sha256, sign_started_at, helper_token_version, install_token_version, \
      pairing_authorization, pairing_authorized_udid";
 
 fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
@@ -214,6 +216,8 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Session {
         code_verified_at: row.get("code_verified_at"),
         code_used_at: row.get("code_used_at"),
         signed_version: row.try_get("signed_version").ok().flatten(),
+        signed_at: row.try_get("signed_at").ok().flatten(),
+        signed_sha256: row.try_get("signed_sha256").ok().flatten(),
         sign_started_at: row.try_get("sign_started_at").ok().flatten(),
         helper_token_version: row.try_get("helper_token_version").unwrap_or(1),
         install_token_version: row.try_get("install_token_version").unwrap_or(1),
@@ -1059,6 +1063,10 @@ async fn helper_state(State(state): State<AppState>, headers: HeaderMap) -> Resp
         "pairingComplete": batch.complete_verified(),
         "missingPairingTypes": batch.missing,
         "signed": session.step == "signed",
+        "signedAt": session.signed_at,
+        "version": session.signed_version,
+        "sha256": session.signed_sha256,
+        "generation": session.sign_started_at,
         "bundleId": session.bundle_id,
         "deviceName": session.device_name,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
@@ -1220,8 +1228,9 @@ async fn require_pairing_verified(state: &AppState, udid: &str) -> Result<(), Re
 /// Completeness of one wizard session's pairing batch. The dual
 /// flow generates both files per session; a batch is complete
 /// only when BOTH types were uploaded in this session
-/// (`updated_at >= session.created_at`, the same scoping the
-/// wizard state already uses for pairingTypes) and both are
+/// (rows carry the uploading session's id, migration 012;
+/// second-resolution timestamps are never used for batch
+/// membership) and both are
 /// verified. A historical file from an earlier pairing — e.g.
 /// the second type not yet re-uploaded during a recovery — does
 /// not complete the batch.
@@ -1256,17 +1265,23 @@ fn evaluate_pairing_batch(rows: &[(String, i64)]) -> PairingBatch {
     batch
 }
 
+/// Batch membership is exact session association (migration
+/// 012), never a timestamp window: a row uploaded by another
+/// session in the same second, or a historical row with NULL
+/// session_id, cannot complete this session's batch.
+const PAIRING_BATCH_SQL: &str = "SELECT pairing_type, verified FROM device_pairings \
+     WHERE udid = ? AND session_id = ? ORDER BY pairing_type";
+
 async fn pairing_batch_status(
     state: &AppState,
     session: &Session,
     udid: &str,
 ) -> Result<PairingBatch, Response> {
     let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT pairing_type, verified FROM device_pairings \
-         WHERE udid = ? AND updated_at >= ? ORDER BY pairing_type",
+        PAIRING_BATCH_SQL,
     )
     .bind(udid)
-    .bind(session.created_at)
+    .bind(&session.id)
     .fetch_all(&state.db)
     .await
     .map_err(|e| internal_error("pairing batch lookup", e))?;
@@ -1777,8 +1792,8 @@ async fn store_pairing(
             .map_err(|e| {
                 internal_error("pairing store", e)
             })?;
-            let existing_same: Option<(i64, i64)> = sqlx::query_as(
-                "SELECT updated_at, verified FROM device_pairings \
+            let existing_same: Option<(Option<String>, i64)> = sqlx::query_as(
+                "SELECT session_id, verified FROM device_pairings \
                  WHERE udid = ? AND pairing_type = ?",
             )
             .bind(&udid)
@@ -1849,12 +1864,21 @@ async fn store_pairing(
             // silently overwrite (code may have leaked after the real
             // upload). Device-token re-pairing and confirmed
             // administrator recovery still work.
+            // Trusted (administrator) same-session retry is the
+            // recovery path for a half-uploaded batch (IF-02):
+            // re-uploading both types in the same session must
+            // work. Code-only repeats stay blocked (leaked code).
             if fresh.code_used_at.is_some()
                 && token_udid != Some(udid.as_str())
                 && !recovered_known_device
+                && upload_auth.admin.is_none()
             {
-                if let Some((updated_at, _)) = existing_same {
-                    if updated_at >= fresh.created_at {
+                if let Some((existing_session, _)) = existing_same {
+                    // Exact session association, not a timestamp
+                    // window: an old row from the same second is
+                    // not this session's upload, and this
+                    // session's row is caught at any later time.
+                    if existing_session.as_deref() == Some(session.id.as_str()) {
                         return Err(api_error(
                             StatusCode::CONFLICT,
                             "pairing_already_uploaded",
@@ -1907,17 +1931,19 @@ async fn store_pairing(
             }
             sqlx::query(
                 "INSERT INTO device_pairings \
-                 (udid, pairing_type, pairing_blob, updated_at, verified) \
-                 VALUES (?, ?, ?, ?, ?) \
+                 (udid, pairing_type, pairing_blob, updated_at, verified, session_id) \
+                 VALUES (?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(udid, pairing_type) DO UPDATE SET \
                  pairing_blob = excluded.pairing_blob, \
-                 updated_at = excluded.updated_at, verified = excluded.verified",
+                 updated_at = excluded.updated_at, verified = excluded.verified, \
+                 session_id = excluded.session_id",
             )
             .bind(&udid)
             .bind(pairing_type)
             .bind(&enc_pairing)
             .bind(auth::now())
             .bind(trusted as i64)
+            .bind(&session.id)
             .execute(&mut *conn)
             .await
             .map_err(|e| internal_error("pairing store", e))?;
@@ -2024,11 +2050,10 @@ async fn store_pairing(
             // a partial recovery reports itself incomplete instead
             // of looking finished after the first file.
             let batch_rows: Vec<(String, i64)> = sqlx::query_as(
-                "SELECT pairing_type, verified FROM device_pairings \
-                 WHERE udid = ? AND updated_at >= ? ORDER BY pairing_type",
+                PAIRING_BATCH_SQL,
             )
             .bind(&udid)
-            .bind(fresh.created_at)
+            .bind(&session.id)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| internal_error("pairing batch in-tx lookup", e))?;
@@ -2398,11 +2423,10 @@ async fn confirm_pairing(
             // session uploaded, and both must be present. Zero /
             // partial batch rows never report verified.
             let batch_rows: Vec<(String, i64)> = sqlx::query_as(
-                "SELECT pairing_type, verified FROM device_pairings \
-                 WHERE udid = ? AND updated_at >= ? ORDER BY pairing_type",
+                PAIRING_BATCH_SQL,
             )
             .bind(&udid)
-            .bind(session.created_at)
+            .bind(&session.id)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| internal_error("confirm pairing batch lookup", e))?;
@@ -2419,10 +2443,10 @@ async fn confirm_pairing(
             }
             let updated = sqlx::query(
                 "UPDATE device_pairings SET verified = 1 \
-                 WHERE udid = ? AND verified = 0 AND updated_at >= ?",
+                 WHERE udid = ? AND verified = 0 AND session_id = ?",
             )
             .bind(&udid)
-            .bind(session.created_at)
+            .bind(&session.id)
             .execute(&mut *conn)
             .await
             .map_err(|e| internal_error("confirm pairing update", e))?;
@@ -2577,10 +2601,10 @@ async fn session_state(
         // both files arrived when only one was uploaded now.
         Some(udid) => match sqlx::query_scalar(
             "SELECT pairing_type FROM device_pairings \
-             WHERE udid = ? AND updated_at >= ? ORDER BY pairing_type",
+             WHERE udid = ? AND session_id = ? ORDER BY pairing_type",
         )
         .bind(udid)
-        .bind(session.created_at)
+        .bind(&session.id)
         .fetch_all(&state.db)
         .await
         {
@@ -2687,8 +2711,13 @@ async fn session_state(
         "sessionMissing": session_missing && account.is_some(),
         "appleId": apple_id,
         "deviceName": session.device_name,
+        "udid": session.udid,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
         "deviceTokenIssued": token_issued,
+        "signedAt": session.signed_at,
+        "version": session.signed_version,
+        "sha256": session.signed_sha256,
+        "generation": session.sign_started_at,
         "bundleId": session.bundle_id,
         "installToken": install_token,
         "error": session.error.as_deref().map(auth::redact_sensitive),
@@ -3025,11 +3054,10 @@ async fn issue_device_token_tx(
             ));
         }
         let batch_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT pairing_type, verified FROM device_pairings \
-             WHERE udid = ? AND updated_at >= ? ORDER BY pairing_type",
+            PAIRING_BATCH_SQL,
         )
         .bind(udid)
-        .bind(session.created_at)
+        .bind(&session.id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| internal_error("issue device token batch check", e))?;
@@ -3401,18 +3429,18 @@ async fn sign_sb(
          WHERE id = ? AND step IN ('team_registered', 'signed') AND udid = ? \
            AND EXISTS (SELECT 1 FROM device_pairings \
                        WHERE udid = ? AND pairing_type = 'lockdown' \
-                         AND verified = 1 AND updated_at >= ?) \
+                         AND verified = 1 AND session_id = ?) \
            AND EXISTS (SELECT 1 FROM device_pairings \
                        WHERE udid = ? AND pairing_type = 'rppairing' \
-                         AND verified = 1 AND updated_at >= ?)",
+                         AND verified = 1 AND session_id = ?)",
     )
     .bind(generation)
     .bind(&session.id)
     .bind(&udid)
     .bind(&udid)
-    .bind(session.created_at)
+    .bind(&session.id)
     .bind(&udid)
-    .bind(session.created_at)
+    .bind(&session.id)
     .execute(&state.db)
     .await;
     match claimed {
@@ -3526,6 +3554,13 @@ async fn run_sign_sb(
             let signed_version = sideload::read_ipa_info_file(&dir.join("signed.ipa"))
                 .ok()
                 .and_then(|info| info.version);
+            // Package identity recorded with completion (IF-05);
+            // hashing the attempt dir's file is exact because the
+            // promote rename moves these same bytes.
+            let signed_sha256 = tokio::fs::read(dir.join("signed.ipa"))
+                .await
+                .ok()
+                .map(|bytes| auth::hash_hex_bytes(&bytes));
             // Promote + record completion in one BEGIN IMMEDIATE
             // transaction guarded by the attempt generation: if a
             // recovery/retry superseded this runner, it neither
@@ -3563,13 +3598,14 @@ async fn run_sign_sb(
                     let updated = sqlx::query(
                         "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ?, \
                          signed_at = ?, install_downloads = 0, \
-                         install_last_download_at = NULL, signed_version = ?, \
+                         install_last_download_at = NULL, signed_version = ?, signed_sha256 = ?, \
                          install_token_version = ?, download_token_hash = ? \
                          WHERE id = ? AND step = 'signing' AND sign_started_at = ?",
                     )
                     .bind(&bundle_id)
                     .bind(auth::now())
                     .bind(&signed_version)
+                    .bind(&signed_sha256)
                     .bind(new_version)
                     .bind(auth::hash_hex(&new_install_token))
                     .bind(&session.id)
@@ -3983,6 +4019,116 @@ mod tests {
         let empty = evaluate_pairing_batch(&[]);
         assert!(!empty.complete_verified());
         assert_eq!(empty.missing.len(), 2);
+    }
+
+    /// Migration 012 batch scoping against a real migrated DB:
+    /// same-second rows from another session, historical NULL
+    /// rows, session switching, repeat upload and concurrent
+    /// uploads must never complete the wrong session's batch.
+    #[tokio::test]
+    async fn pairing_batch_scoped_by_session_id_not_timestamp() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        // Re-running migrations (restart / rollback-then-upgrade)
+        // is a no-op, not an error.
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let udid = "00008110-001A2B3C4D5E6F70";
+        let same_second = 1_800_000_000i64;
+        let insert = |pairing_type: &'static str,
+                      session: Option<&'static str>,
+                      updated_at: i64| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO device_pairings \
+                     (udid, pairing_type, pairing_blob, updated_at, verified, session_id) \
+                     VALUES (?, ?, X'01', ?, 1, ?) \
+                     ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+                     updated_at = excluded.updated_at, \
+                     session_id = excluded.session_id",
+                )
+                .bind(udid)
+                .bind(pairing_type)
+                .bind(updated_at)
+                .bind(session)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let batch = |session: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(String, i64)> = sqlx::query_as(PAIRING_BATCH_SQL)
+                    .bind(udid)
+                    .bind(session)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                evaluate_pairing_batch(&rows)
+            }
+        };
+
+        // Historical row (NULL session) + old session's row, both
+        // timestamped in the same second the new session starts:
+        // neither completes the new session's batch.
+        insert("lockdown", None, same_second).await;
+        insert("rppairing", Some("old-session"), same_second).await;
+        let b = batch("new-session").await;
+        assert!(!b.complete_verified());
+        assert_eq!(b.missing.len(), 2);
+
+        // New session uploads one type: still incomplete; the old
+        // session's other type (same second) does not fill in.
+        insert("lockdown", Some("new-session"), same_second).await;
+        let b = batch("new-session").await;
+        assert!(!b.complete_verified());
+        assert_eq!(b.missing, vec!["rppairing"]);
+
+        // Repeat upload of the same type in the same session
+        // stays a single batch row.
+        insert("lockdown", Some("new-session"), same_second + 5).await;
+        let b = batch("new-session").await;
+        assert_eq!(b.present, vec!["lockdown".to_string()]);
+
+        // Session switch: a third session sees none of it.
+        let b = batch("third-session").await;
+        assert_eq!(b.missing.len(), 2);
+
+        // Concurrent uploads of the second type by the owning
+        // session converge to one row and complete the batch;
+        // a concurrent foreign-session upload of the same type
+        // is serialized by the PK and whichever lands last owns
+        // the row — the batch then reflects exactly that owner,
+        // never a mix counted for both.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let pool = pool.clone();
+            handles.push(tokio::spawn(async move {
+                sqlx::query(
+                    "INSERT INTO device_pairings \
+                     (udid, pairing_type, pairing_blob, updated_at, verified, session_id) \
+                     VALUES (?, 'rppairing', X'01', ?, 1, 'new-session') \
+                     ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+                     session_id = excluded.session_id",
+                )
+                .bind(udid)
+                .bind(same_second)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(batch("new-session").await.complete_verified());
+        assert_eq!(batch("old-session").await.missing.len(), 2);
     }
 
     /// A superseded sign runner (older generation, or session no

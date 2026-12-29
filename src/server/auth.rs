@@ -211,8 +211,12 @@ fn redact_word(word: &str) -> String {
 }
 
 pub fn hash_hex(input: &str) -> String {
+    hash_hex_bytes(input.as_bytes())
+}
+
+pub fn hash_hex_bytes(input: &[u8]) -> String {
     let mut h = Sha256::new();
-    h.update(input.as_bytes());
+    h.update(input);
     hex::encode(h.finalize())
 }
 

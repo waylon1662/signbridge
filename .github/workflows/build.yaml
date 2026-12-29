@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for filter in rollback_budget rate_limit_once_per; do
+          for filter in rollback_budget rate_limit_once_per disk_ pairing_batch; do
             if ! out=$(cargo test --locked --features ssr --lib "$filter" -- --nocapture 2>&1); then
               echo "$out"
               exit 1
@@ -173,3 +173,34 @@ jobs:
           name: jas-${{ runner.os }}-${{ runner.arch }}
           path: dist
           if-no-files-found: error
+
+  # macOS ARM (arm64) supplement: GitHub-hosted arm64 macOS
+  # runners have repeatedly starved in queue and been cancelled
+  # without a runner (2026-12-27), so this job is non-gating
+  # (continue-on-error) and its real result is recorded in the
+  # run; it must not be read as a passed gate when cancelled.
+  # Promote into the build matrix once runners assign reliably.
+  build-macos-arm:
+    needs: test
+    runs-on: macos-26
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install cargo-leptos
+        uses: baptiste0928/cargo-install@8195d4f734a149db85385bb4102b42efcd373759
+        with:
+          crate: cargo-leptos
+          version: "0.3.14"
+          locked: "true"
+      - name: Fetch dependencies (locked)
+        run: cargo fetch --locked
+      - name: Build with leptos
+        run: cargo leptos build --release

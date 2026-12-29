@@ -1669,6 +1669,33 @@ fn disk_admission_ok(free: u64, reserved: u64, new_reserve: u64) -> bool {
         .saturating_add(new_reserve)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DiskReject {
+    /// Free space confirmed but below waterline + reservations.
+    Full,
+    /// Free space could not be confirmed (df failed / timed out /
+    /// unparsable). Admission must fail closed: an unknown disk
+    /// state must never bypass the waterline.
+    Unknown,
+}
+
+/// Check-and-reserve under the caller's lock (unit-tested,
+/// including concurrent callers sharing one reservation total).
+/// On any rejection the reservation total is left untouched, so
+/// failure paths cannot leak or double-count reservations.
+fn try_reserve_disk(
+    reserved_total: &mut u64,
+    free: Option<u64>,
+    reserve_bytes: u64,
+) -> Result<(), DiskReject> {
+    let free = free.ok_or(DiskReject::Unknown)?;
+    if !disk_admission_ok(free, *reserved_total, reserve_bytes) {
+        return Err(DiskReject::Full);
+    }
+    *reserved_total = reserved_total.saturating_add(reserve_bytes);
+    Ok(())
+}
+
 pub(crate) struct SignSlotGuard {
     who: String,
     disk_bytes: u64,
@@ -1730,27 +1757,33 @@ async fn reserve_sign_slot(
     .ok()
     .and_then(|joined| joined.ok())
     .flatten();
-    if let Some(free) = free {
+    {
         // Check-and-reserve atomically: the cached free figure is
         // shared, the reservation total is what serializes us.
+        // Fail closed when free space is unknown (df failed,
+        // timed out, or unparsable): never admit a sign job past
+        // an unconfirmed waterline, and add no reservation on
+        // the rejection path.
         let mut reserved = sign_disk_reserved()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if !disk_admission_ok(free, *reserved, reserve_bytes) {
-            return Err(api_error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "disk_full",
-                "服务器磁盘空间不足（预留后剩余不到 1GB），请管理员清理",
-            ));
+        match try_reserve_disk(&mut reserved, free, reserve_bytes) {
+            Ok(()) => {}
+            Err(DiskReject::Full) => {
+                return Err(api_error(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "disk_full",
+                    "服务器磁盘空间不足（预留后剩余不到 1GB），请管理员清理",
+                ));
+            }
+            Err(DiskReject::Unknown) => {
+                return Err(api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "disk_unknown",
+                    "暂时无法确认服务器磁盘空间，签名任务已拒绝，请稍后再试",
+                ));
+            }
         }
-        *reserved = reserved.saturating_add(reserve_bytes);
-    } else {
-        // Free space unknown (df failed/timed out): still account
-        // the reservation so later admissions see it.
-        let mut reserved = sign_disk_reserved()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        *reserved = reserved.saturating_add(reserve_bytes);
     }
     let who = udid.unwrap_or("management").to_string();
     // Count active jobs + reservations under both locks so two
@@ -4283,13 +4316,23 @@ async fn sign(
             // Profiles the client fetched via /refresh-profiles. Recorded for
             // reference; signing regenerates profiles server-side so the
             // embedded profile always matches the signing certificate.
-            "profiles" | "profile" => match read_field_capped(field, 1024 * 1024, upload_deadline).await {
+            // Reference-only field: oversize or invalid profiles
+            // are drained and ignored, never a reason to reject
+            // the sign (clients may send far more than the 1MiB
+            // archive cap; signing regenerates profiles anyway).
+            // The 64MiB drain bound still caps abuse.
+            "profiles" | "profile" => match read_field_capped(field, 64 * 1024 * 1024, upload_deadline).await {
                 Ok(bytes) => {
-                    if serde_json::from_slice::<Value>(&bytes).is_err() {
-                        let _ = tokio::fs::remove_dir_all(&dir).await;
-                        return bad_request("profiles field is not valid JSON");
+                    if bytes.len() <= 1024 * 1024
+                        && serde_json::from_slice::<Value>(&bytes).is_ok()
+                    {
+                        let _ = tokio::fs::write(dir.join("profiles.json"), &bytes).await;
+                    } else {
+                        warn!(
+                            "API sign profiles field ignored ({} bytes, oversize or invalid JSON)",
+                            bytes.len()
+                        );
                     }
-                    let _ = tokio::fs::write(dir.join("profiles.json"), &bytes).await;
                 }
                 Err(e) => {
                     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -6179,6 +6222,84 @@ mod audit_fix_tests {
         assert!(!disk_admission_ok(2 * gb, gb, gb));
         assert!(!disk_admission_ok(gb - 1, 0, 0));
         assert!(disk_admission_ok(gb, 0, 0));
+    }
+
+    #[test]
+    fn disk_unknown_free_space_rejects_without_reserving() {
+        // df failure / timeout / unparsable output all surface as
+        // None: admission must fail closed and leave the
+        // reservation total untouched (no leak, no bypass).
+        let gb = 1024 * 1024 * 1024;
+        let mut reserved = gb;
+        assert_eq!(
+            try_reserve_disk(&mut reserved, None, gb),
+            Err(DiskReject::Unknown)
+        );
+        assert_eq!(reserved, gb);
+        // Even a zero-byte reservation is refused while the disk
+        // state is unconfirmed.
+        assert_eq!(
+            try_reserve_disk(&mut reserved, None, 0),
+            Err(DiskReject::Unknown)
+        );
+        assert_eq!(reserved, gb);
+    }
+
+    #[test]
+    fn disk_full_rejects_without_reserving() {
+        let gb = 1024 * 1024 * 1024;
+        let mut reserved = 0;
+        // Free space below waterline + new reservation.
+        assert_eq!(
+            try_reserve_disk(&mut reserved, Some(2 * gb - 1), gb),
+            Err(DiskReject::Full)
+        );
+        assert_eq!(reserved, 0);
+        // Exactly enough succeeds and accounts the reservation.
+        assert_eq!(try_reserve_disk(&mut reserved, Some(2 * gb), gb), Ok(()));
+        assert_eq!(reserved, gb);
+        // The next admission sees the first reservation.
+        assert_eq!(
+            try_reserve_disk(&mut reserved, Some(2 * gb), 1),
+            Err(DiskReject::Full)
+        );
+        assert_eq!(reserved, gb);
+    }
+
+    #[test]
+    fn disk_concurrent_reservations_never_overshoot() {
+        // 16 concurrent admissions, room for exactly 4 x 1GB
+        // reservations above the waterline: exactly 4 succeed,
+        // the rest are refused, and the total never overshoots.
+        // Interleaved unknown-disk attempts never reserve.
+        let gb = 1024 * 1024 * 1024;
+        let total = std::sync::Arc::new(Mutex::new(0u64));
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let total = total.clone();
+            handles.push(std::thread::spawn(move || {
+                let free = if i % 4 == 3 { None } else { Some(5 * gb) };
+                let mut reserved = total.lock().unwrap();
+                try_reserve_disk(&mut reserved, free, gb)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| **r == Ok(())).count(), 4);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == Err(DiskReject::Unknown))
+                .count(),
+            4
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == Err(DiskReject::Full))
+                .count(),
+            8
+        );
+        assert_eq!(*total.lock().unwrap(), 4 * gb);
     }
 
     #[test]

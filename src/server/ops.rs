@@ -338,6 +338,11 @@ pub fn version_info() -> Value {
     json!({
         "name": "SignBridge",
         "version": env!("CARGO_PKG_VERSION"),
+        // Protocol version for client compatibility gates:
+        // bump on breaking API changes; clients below
+        // minClientApiVersion must upgrade before the wizard.
+        "apiVersion": 1,
+        "minClientApiVersion": 1,
         "gitSha": git_sha,
         "upgrade": {
             "preserveDataVolume": true,

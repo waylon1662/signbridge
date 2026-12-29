@@ -1480,11 +1480,11 @@ pub async fn reimport_pairing(
         // the stored pairing is trusted/verified (SB-X-01: this
         // path is retained alongside Helper recovery).
         sqlx::query(
-            "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at, verified) \
-             VALUES (?, 'rppairing', ?, ?, 1) \
+            "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at, verified, session_id) \
+             VALUES (?, 'rppairing', ?, ?, 1, NULL) \
              ON CONFLICT(udid, pairing_type) DO UPDATE SET \
              pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at, \
-             verified = 1",
+             verified = 1, session_id = NULL",
         )
         .bind(&device.udid)
         .bind(&enc_pairing)
