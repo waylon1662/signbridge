@@ -132,15 +132,14 @@ jobs:
           version: "0.3.14"
           locked: "true"
 
-      # cargo-leptos does not reliably forward --locked to the
-      # inner cargo invocations, so validate/fetch against the
-      # committed lockfile first: if Cargo.lock would need to
-      # change, this fails instead of building with drifted deps.
+      # Validate/fetch against the committed lockfile first, and
+      # pass --cargo-locked so the inner cargo invocations also
+      # fail instead of building with drifted deps.
       - name: Fetch dependencies (locked)
         run: cargo fetch --locked
 
       - name: Build with leptos
-        run: cargo leptos build --release
+        run: cargo leptos build --release --cargo-locked
 
       - name: Stage build artifacts
         shell: bash

@@ -421,11 +421,12 @@ fn normalized_host_name(host: &str) -> Option<String> {
 }
 
 fn management_host_allowed(host: Option<&str>) -> bool {
-    // No Host header: non-browser clients (HTTP/1.0, health checks)
-    // keep the peer-IP classification; browsers always send Host,
-    // and a rebinding browser request therefore always carries the
-    // attacker name checked here.
-    let Some(host) = host else { return true };
+    // No Host header: fail closed. Ambient management trust needs
+    // a management-shaped Host; a Host-less request (HTTP/1.0,
+    // health checks) is classified public and must use the portal
+    // login or its own credential. Exempt public endpoints such
+    // as /version (the container health check) are unaffected.
+    let Some(host) = host else { return false };
     let Some(name) = normalized_host_name(host) else {
         return false;
     };
@@ -2807,6 +2808,11 @@ mod tests {
         assert!(is_management_channel(&direct));
         // Malformed host fails closed to public.
         let mut h = headers(&[("host", "bad host!")]);
+        normalize_channel(&mut h, management_peer);
+        assert!(is_public_request(&h));
+        // No Host at all also fails closed (SRV-P3-3): a Host-less
+        // request from a management peer gets no ambient trust.
+        let mut h = headers(&[]);
         normalize_channel(&mut h, management_peer);
         assert!(is_public_request(&h));
     }

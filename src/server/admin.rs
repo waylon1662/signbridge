@@ -911,26 +911,35 @@ pub async fn gate(req: Request, next: Next) -> Response {
     let semaphore = SEMAPHORE
         .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(128)))
         .clone();
-    let Ok(_permit) = semaphore.try_acquire_owned() else {
-        return auth::api_error(
+    // Security headers are applied here, once, to EVERY response
+    // leaving the gate — including the early error returns below
+    // and gate_inner's 401/403/413/429/redirect paths, which
+    // previously went out without them.
+    let path = req.uri().path().to_string();
+    let mut resp = match semaphore.try_acquire_owned() {
+        Err(_) => auth::api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_busy",
             "服务器忙，请稍后再试",
-        );
-    };
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(30 * 60),
-        gate_inner(req, next),
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(_) => auth::api_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "request_timeout",
-            "请求超时",
         ),
-    }
+        Ok(_permit) => {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30 * 60),
+                gate_inner(req, next),
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(_) => auth::api_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "request_timeout",
+                    "请求超时",
+                ),
+            }
+        }
+    };
+    add_security_headers(&mut resp, &path);
+    resp
 }
 
 /// SB-SRV-04: destructive / trust-root server functions require
@@ -1556,6 +1565,23 @@ mod tests {
         headers.insert("sec-fetch-site", "none".parse().unwrap());
         headers.insert("sec-fetch-mode", "navigate".parse().unwrap());
         assert!(!sec_fetch_cross_site_subresource(&headers));
+    }
+
+    #[test]
+    fn gate_error_response_carries_security_headers() {
+        // The gate applies add_security_headers to every response,
+        // including early api_error returns (401/403/413/429/503/
+        // 504) that previously went out without them.
+        let mut resp = auth::api_error(
+            StatusCode::FORBIDDEN,
+            "csrf_check_failed",
+            "请求来源校验失败，请从门户页面操作",
+        );
+        add_security_headers(&mut resp, "/api/delete_device");
+        let headers = resp.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
     }
 
 }

@@ -17,13 +17,17 @@ services:
     environment:
       # Required, exactly 64 hex chars; missing/invalid/all-zero refuses to start.
       JAS_SECRET_KEY: ${JAS_SECRET_KEY:?generate one with `openssl rand -hex 32`}
-      # Optional: CIDRs of a non-local reverse proxy whose forwarded
-      # headers may be believed (default: loopback only).
+      # Optional: CIDRs of a reverse proxy (including a loopback
+      # Caddy/Nginx/Tailscale Serve) whose forwarded headers may be
+      # believed. Default: no proxy is trusted; declare it here.
       # SIGNBRIDGE_TRUSTED_PROXIES: "172.17.0.0/16"
       # Optional: management-channel CIDRs (default loopback + tailnet).
       # SIGNBRIDGE_MANAGEMENT_CIDRS: "127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48"
-      # Optional: custom host names allowed ambient management trust
-      # (default: IP/localhost/.local/.ts.net only, anti DNS-rebinding).
+      # Optional: custom host names allowed ambient management trust.
+      # Default: IP/localhost/.localhost Host only (anti DNS-rebinding);
+      # .local/.ts.net names are NOT trusted by suffix — list the exact
+      # mDNS/MagicDNS name here if you use one. Requests without a Host
+      # header never get ambient management trust.
       # SIGNBRIDGE_ALLOWED_HOSTS: "sr.example.com"
     volumes:
       # First start generates the portal admin password, prints it to
@@ -35,6 +39,10 @@ services:
       # JAS only ever writes inside its own data directory.
       - ./data:/var/lib/jas
     restart: unless-stopped
+    # Shutdown budget: HTTP drain is capped at 30s and the job
+    # drain at 25s in-process; give Docker 60s before SIGKILL so
+    # the bounded drain can actually finish (default is 10s).
+    stop_grace_period: 60s
     # Resource caps: signing is bursty but must not starve the host.
     # 2g cap (not a reservation): 512MB uploads + backup crypto
     # peaks do not fit in 1g.

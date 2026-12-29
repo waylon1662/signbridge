@@ -1,6 +1,8 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-FROM rust:1.100.1-bookworm AS build
+# Base images pinned by digest (tag kept for readability);
+# update tag and digest together.
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install --locked --version 0.3.14 cargo-leptos
 WORKDIR /src
@@ -10,12 +12,12 @@ ENV CARGO_BUILD_JOBS=8
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo leptos build --release \
+    cargo leptos build --release --cargo-locked \
     && mkdir /out \
     && cp target/release/jas /out/ \
     && cp -r target/site /out/
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG GIT_SHA=unknown
 ENV SIGNBRIDGE_GIT_SHA=$GIT_SHA
 RUN apt-get update \

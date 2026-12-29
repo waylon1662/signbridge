@@ -192,31 +192,51 @@ async fn main() {
         // (management vs public); Host headers are never trusted.
         // Graceful shutdown on SIGTERM/SIGINT: stop accepting and
         // let in-flight requests finish instead of being killed
-        // mid-sign / mid-upload by the container runtime.
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
-            {
-                let mut term = tokio::signal::unix::signal(
-                    tokio::signal::unix::SignalKind::terminate(),
-                )
-                .expect("SIGTERM handler");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+        // mid-sign / mid-upload by the container runtime. The
+        // drain is bounded (30s): axum's graceful shutdown waits
+        // for every connection, so one stuck/idle connection
+        // would otherwise hang shutdown until SIGKILL and the
+        // job drain below would never run. compose.yaml sets
+        // stop_grace_period 60s to cover 30s HTTP + 25s jobs.
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let serve = async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                #[cfg(unix)]
+                {
+                    let mut term = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    )
+                    .expect("SIGTERM handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
                 }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                info!("Shutdown signal received, draining connections");
+                let _ = shutdown_tx.send(true);
+            })
+            .await
+        };
+        tokio::pin!(serve);
+        tokio::select! {
+            result = &mut serve => result.unwrap(),
+            _ = async {
+                let _ = shutdown_rx.wait_for(|signalled| *signalled).await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            } => {
+                tracing::warn!(
+                    "Shutdown: connections still open after 30s grace, forcing exit"
+                );
             }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-            info!("Shutdown signal received, draining connections");
-        })
-        .await
-        .unwrap();
+        }
     }
 
     // HTTP drained; now stop the background tasks instead of

@@ -32,4 +32,4 @@ jobs:
       - name: Fetch dependencies (locked)
         run: cargo fetch --locked
       - name: Build with leptos
-        run: cargo leptos build --release
+        run: cargo leptos build --release --cargo-locked
