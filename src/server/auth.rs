@@ -2206,9 +2206,9 @@ mod tests {
     fn serve_and_direct_tailnet_are_management() {
         // Tailscale Serve via loopback proxy, tailnet client.
         let mut h = headers(&[
-            ("host", "box.tail1234.ts.net:8443"),
+            ("host", "100.101.102.103:8443"),
             ("x-forwarded-for", "100.101.102.103"),
-            ("x-forwarded-host", "box.tail1234.ts.net:8443"),
+            ("x-forwarded-host", "100.101.102.103:8443"),
             ("x-forwarded-proto", "https"),
         ]);
         normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
