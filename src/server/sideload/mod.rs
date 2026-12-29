@@ -1527,7 +1527,7 @@ pub async fn install_ipa(
     // dropped and the guard released. A timed-out sign may already
     // have revoked/created a certificate remotely — the scheduler
     // must surface the failure, not immediately re-sign blindly.
-    let signed_path = {
+    let isolated = {
         let _portal_guard = acquire_portal_lock().await?;
         stage(20 * 60, "sign app", async {
             let db_storage =
@@ -1574,12 +1574,18 @@ pub async fn install_ipa(
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("sign_app failed: {e}"))?;
-            Ok::<_, anyhow::Error>(signed_path)
+            // Isolate BEFORE the portal guard drops: extraction
+            // uses a deterministic same-name dir, so the rename
+            // must be atomic with sign_app under the portal lock.
+            // Isolating after releasing it let a concurrent
+            // same-name sign extract over (or rename away) this
+            // job's tree in the gap.
+            Ok::<_, anyhow::Error>(isolate_extracted_app(&signed_path))
         })
         .await?
     };
 
-    let (signed_path, extracted_root) = isolate_extracted_app(&signed_path);
+    let (signed_path, extracted_root) = isolated;
     let result = install_signed_app(
         &signed_path, &mut handle, &mut handshake, progress_cb,
     )

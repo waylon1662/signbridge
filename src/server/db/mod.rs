@@ -19,6 +19,10 @@ pub fn known_migrations() -> Vec<(i64, String)> {
         .collect()
 }
 
+/// Production pool bounds (SRV-N2, see create_pool).
+const POOL_MAX_CONNECTIONS: u32 = 10;
+const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
     let db_path = &cfg.storage.database_path;
     if let Some(parent) = std::path::Path::new(db_path).parent() {
@@ -37,7 +41,23 @@ pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
         // queue briefly instead of failing with SQLITE_BUSY.
         .busy_timeout(std::time::Duration::from_secs(5));
 
-    let pool = SqlitePool::connect_with(opts).await?;
+    // SRV-N2: explicit pool bounds instead of sqlx defaults
+    // (10 connections / 30s acquire). The connection count keeps
+    // the old default — WAL readers plus the single DbStorage
+    // worker and short BEGIN IMMEDIATE transactions never need
+    // more, and more writers only contend on SQLite's one write
+    // lock (busy_timeout above). The acquire timeout is cut to
+    // the DbStorage total budget (10s): a waiter that cannot get
+    // a connection in that long is behind wedged holders, and
+    // failing then beats silently queueing for 30s and blowing
+    // every caller's deadline anyway. All in-tree transactions
+    // are SQL-only and short, so no legitimate holder keeps a
+    // connection anywhere near this long.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(POOL_MAX_CONNECTIONS)
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+        .connect_with(opts)
+        .await?;
 
     sqlx::migrate!("./migrations").run(&pool).await?;
 
@@ -1335,13 +1355,19 @@ pub async fn update_job_status(
         .execute(pool)
         .await?;
     } else {
-        sqlx::query!(
-            "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
-            status,
-            error,
-            now,
-            id
+        // Terminal writes only land on a non-terminal row: a job
+        // already done/failed (stuck-reclaim, panic supervisor,
+        // enqueue failure racing completion) must not be
+        // overwritten by a late writer. Dynamic query, not
+        // query!, so the .sqlx offline metadata stays valid.
+        sqlx::query(
+            "UPDATE jobs SET status = ?, error = ?, finished_at = ? \
+             WHERE id = ? AND status IN ('queued', 'running')",
         )
+        .bind(status)
+        .bind(error)
+        .bind(now)
+        .bind(id)
         .execute(pool)
         .await?;
     }
@@ -1432,6 +1458,44 @@ mod tests {
         .await
         .unwrap();
         (device_id, account_id, app_id)
+    }
+
+    #[test]
+    fn production_pool_bounds_are_explicit_and_bounded() {
+        // SRV-N2 regression: the pool must not silently fall back
+        // to sqlx defaults (30s acquire) again. Acquire stays at
+        // or under the DbStorage 10s total budget; connections
+        // stay bounded but enough for WAL readers + worker.
+        assert!(POOL_ACQUIRE_TIMEOUT <= std::time::Duration::from_secs(10));
+        assert!((4..=16).contains(&POOL_MAX_CONNECTIONS));
+    }
+
+    #[tokio::test]
+    async fn terminal_job_status_is_not_overwritten() {
+        // Late writers (stuck reclaim / panic supervisor) must
+        // not resurrect or flip an already-terminal job.
+        let pool = migrated_pool().await;
+        let (_d, _a, app_id) = seed_app(&pool, "term").await;
+        sqlx::query(
+            "INSERT INTO jobs (id, app_id, kind, status) \
+             VALUES ('job-term', ?, 'refresh', 'running')",
+        )
+        .bind(&app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        update_job_status(&pool, "job-term", "done", None)
+            .await
+            .unwrap();
+        update_job_status(&pool, "job-term", "failed", Some("late"))
+            .await
+            .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM jobs WHERE id = 'job-term'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "done");
     }
 
     #[tokio::test]

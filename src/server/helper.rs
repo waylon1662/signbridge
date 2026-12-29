@@ -401,6 +401,11 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "loginKey": latest.as_ref().map(|l| l.key.clone()),
         "loginProgress": latest.as_ref().map(|l| apple_login::login_progress_json(&l.progress)),
         "devices": devices,
+        // freeSlotsUsed: explicitly unknown, never a fabricated
+        // count (see free_slots_unknown). Helper preflight reads
+        // null as Unknown and says so.
+        "freeSlotsUsed": Value::Null,
+        "freeSlots": free_slots_unknown(),
         "certCount": cert_count,
         "certLimit": cert_limit,
         "certError": cert_error,
@@ -412,6 +417,26 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "notices": notices["messages"].clone(),
     }))
     .into_response()
+}
+
+/// Free-account sideload slots (max 3 installed apps per
+/// device) are a DEVICE-side fact: they count every sideloaded
+/// app on that device, whoever signed/installed it. This server
+/// cannot know it — `apps` rows only record what this server
+/// installed (missing other tools' apps, counting ones deleted
+/// on-device), `appIdUsage` is the Apple-ID AppID quota (a
+/// different limit), and the helper status is account-global
+/// while slots are per-device. Reporting any of those numbers
+/// as freeSlotsUsed would mislead preflight into blocking or
+/// waving through wrongly, so the contract is explicit unknown
+/// until a device-side source (the helper, USB-connected during
+/// preflight) supplies a real per-device count.
+fn free_slots_unknown() -> Value {
+    json!({
+        "used": Value::Null,
+        "known": false,
+        "reason": "服务端无法得知设备上实际已装的侧载应用数（免费名额是设备侧事实），预检按未知处理",
+    })
 }
 
 /// Cert count/limit via the wizard's cert-status logic. A busy portal
@@ -879,6 +904,16 @@ async fn apple_login_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_slots_contract_is_explicit_unknown() {
+        // Never a number: helper preflight must stay Unknown
+        // rather than block/wave through on a fabricated count.
+        let v = free_slots_unknown();
+        assert_eq!(v["used"], Value::Null);
+        assert_eq!(v["known"], json!(false));
+        assert!(v["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    }
 
     #[tokio::test]
     async fn require_helper_admin_db_error_is_500_not_401() {

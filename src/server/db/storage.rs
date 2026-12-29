@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use base64::prelude::*;
@@ -75,14 +75,51 @@ fn value_digest(plain: &str) -> String {
 
 const ENC_PREFIX: &str = "enc:v1:";
 
-fn shared_cache(prefix: &str) -> Arc<Mutex<SharedCache>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<SharedCache>>>>> =
+/// SRV-N3: the registry holds Weak references, so a prefix's
+/// cache (values + versions + quarantine) is freed once the last
+/// DbStorage instance / queued write job / background retry
+/// holding it drops, instead of accumulating one entry per
+/// account ever seen for the process life. This cannot split
+/// the cache: while any holder is alive, upgrade() returns that
+/// same object to every caller (registration happens under the
+/// registry lock), and everything that must observe a mutation
+/// holds an Arc — write jobs and delete retries capture a clone,
+/// load() holds one across its query. State that must outlive
+/// all instances is durable anyway: values and revoked-key
+/// quarantine markers live in sideload_storage and load()
+/// re-derives both. Dead entries are pruned opportunistically
+/// on each lookup (account count is tiny).
+fn shared_cache_registry() -> &'static Mutex<HashMap<String, Weak<Mutex<SharedCache>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Weak<Mutex<SharedCache>>>>> =
         OnceLock::new();
-    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = registry.lock().unwrap_or_else(|p| p.into_inner());
-    map.entry(prefix.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(SharedCache::default())))
-        .clone()
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_cache(prefix: &str) -> Arc<Mutex<SharedCache>> {
+    let mut map = shared_cache_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(cache) = map.get(prefix).and_then(|weak| weak.upgrade()) {
+        return cache;
+    }
+    let cache = Arc::new(Mutex::new(SharedCache::default()));
+    map.insert(prefix.to_string(), Arc::downgrade(&cache));
+    cache
+}
+
+/// The live cache for `prefix`, if any instance currently holds
+/// one. Eviction paths use this instead of shared_cache() so
+/// evicting an account nobody has loaded does not resurrect a
+/// registry entry just to clear it; with no live holder there
+/// is nothing serving stale values, and the next load() reads
+/// the post-deletion DB truth.
+fn shared_cache_existing(prefix: &str) -> Option<Arc<Mutex<SharedCache>>> {
+    let mut map = shared_cache_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.get(prefix).and_then(|weak| weak.upgrade())
 }
 
 /// Drop the shared cache for a prefix (account deleted) so no
@@ -91,21 +128,28 @@ fn shared_cache(prefix: &str) -> Arc<Mutex<SharedCache>> {
 /// same transaction, and an unknown-digest entry must not block
 /// a future account reusing this prefix forever.
 pub fn evict_storage_cache(prefix: &str) {
-    let cache = shared_cache(prefix);
-    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    guard.generation += 1;
-    guard.values.clear();
-    guard.quarantined.clear();
+    // No live holder: nothing can serve the removed values and
+    // the next load() re-reads the DB; do not create an entry
+    // just to clear it (SRV-N3). A load in flight holds an Arc,
+    // so it is found here and its generation check discards the
+    // pre-deletion snapshot.
+    if let Some(cache) = shared_cache_existing(prefix) {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.generation += 1;
+        guard.values.clear();
+        guard.quarantined.clear();
+    }
 }
 
 /// Remove one scoped key from the shared cache (DB row already
 /// deleted by the caller).
 pub fn evict_storage_key(scoped_key: &str) {
     if let Some((prefix, _)) = scoped_key.split_once('/') {
-        let cache = shared_cache(prefix);
-        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        guard.bump(scoped_key);
-        guard.values.remove(scoped_key);
+        if let Some(cache) = shared_cache_existing(prefix) {
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.bump(scoped_key);
+            guard.values.remove(scoped_key);
+        }
     }
 }
 
@@ -2350,6 +2394,29 @@ mod tests {
         let (v3, _) = invalidate_if_current(&cache, "p/k", v2, g2);
         assert_eq!(v3, v2 + 1);
         assert!(!cache.lock().unwrap().values.contains_key("p/k"));
+    }
+
+    #[test]
+    fn shared_cache_registry_is_weak_and_prunes_dead_prefixes() {
+        // SRV-N3: while a holder lives, every lookup returns the
+        // same object (no split cache); once the last holder
+        // drops, the entry is pruned instead of accumulating for
+        // the process life, and eviction of an unloaded prefix
+        // creates nothing.
+        let prefix = unique_prefix("weakreg");
+        let first = shared_cache(&prefix);
+        let second = shared_cache(&prefix);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(shared_cache_existing(&prefix).is_some());
+        drop(first);
+        drop(second);
+        assert!(shared_cache_existing(&prefix).is_none());
+        evict_storage_cache(&prefix);
+        assert!(shared_cache_existing(&prefix).is_none());
+        // A fresh lookup after pruning starts clean (generation
+        // reset is safe: durable state is re-read by load()).
+        let fresh = shared_cache(&prefix);
+        assert_eq!(fresh.lock().unwrap().generation, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

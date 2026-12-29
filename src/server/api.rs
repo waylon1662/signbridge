@@ -5919,14 +5919,18 @@ pub(crate) async fn sign_ipa_guarded(
     .await
     .map_err(|e| format!("sign_app: {e}"))?;
 
+    // SB-SRV-20: own the extracted tree before zipping; delete it
+    // on every exit below via the guard. Isolate BEFORE releasing
+    // the portal lock: extraction uses a deterministic same-name
+    // dir, so rename must be atomic with sign_app under the lock
+    // or a concurrent same-name sign can extract over / rename
+    // away this job's tree in the gap.
+    let (signed_app_path, extracted_root) =
+        sideload::isolate_extracted_app(&signed_app_path);
     // Apple work is done: release the portal lock before all
     // local work (zip, info read, cache clear/commit copy) so it
     // never blocks other portal users behind disk I/O.
     drop(portal_guard.take());
-    // SB-SRV-20: own the extracted tree before zipping; delete it
-    // on every exit below via the guard.
-    let (signed_app_path, extracted_root) =
-        sideload::isolate_extracted_app(&signed_app_path);
     struct ExtractedGuard(Option<PathBuf>);
     impl Drop for ExtractedGuard {
         fn drop(&mut self) {

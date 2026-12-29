@@ -71,6 +71,18 @@ pub fn set_gate_state(state: AppState) {
 }
 
 const COOKIE_NAME: &str = "sb_admin";
+/// SRV-N4: on HTTPS deployments the session cookie uses the
+/// `__Host-` prefix, so a sibling subdomain cannot toss a
+/// same-name cookie onto the portal host (browsers reject
+/// `__Host-` cookies with a Domain attribute, and host-only
+/// cookies are never sent to other hosts). The prefix requires
+/// Secure + Path=/ + no Domain, all already true here; plain
+/// HTTP management deployments keep the unprefixed name because
+/// browsers would reject a Secure cookie there. Both names are
+/// accepted on read (migration + inconsistent X-Forwarded-Proto
+/// must not lock the admin out); a tossed unprefixed cookie is
+/// still just an invalid MAC and never authenticates.
+const COOKIE_NAME_HOST: &str = "__Host-sb_admin";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const HASH_ITERATIONS: u32 = 600_000;
 const LEGACY_HASH_ITERATIONS: u32 = 210_000;
@@ -473,11 +485,42 @@ fn session_mac(expiry: i64) -> String {
 
 fn make_cookie(headers: &HeaderMap) -> String {
     let expiry = auth::now() + SESSION_TTL_SECS;
-    let secure = if auth::is_https_request(headers) { "; Secure" } else { "" };
+    let https = auth::is_https_request(headers);
+    let name = if https { COOKIE_NAME_HOST } else { COOKIE_NAME };
+    let secure = if https { "; Secure" } else { "" };
     format!(
-        "{COOKIE_NAME}={expiry}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}",
+        "{name}={expiry}.{}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}",
         session_mac(expiry)
     )
+}
+
+/// Clear-cookie header for one name (logout / migration cleanup
+/// of the other name after a login sets the current one).
+fn clear_cookie(name: &str, headers: &HeaderMap) -> String {
+    let secure = if auth::is_https_request(headers) { "; Secure" } else { "" };
+    format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}")
+}
+
+/// Append the session cookie plus a clear for the other name, so
+/// a legacy/tossed unprefixed cookie does not linger next to the
+/// `__Host-` one (and vice versa on HTTP).
+fn append_session_cookie(resp: &mut Response, headers: &HeaderMap) {
+    if let Ok(value) = make_cookie(headers).parse() {
+        resp.headers_mut().append(header::SET_COOKIE, value);
+    }
+    let other = if auth::is_https_request(headers) {
+        COOKIE_NAME
+    } else {
+        COOKIE_NAME_HOST
+    };
+    if let Ok(value) = clear_cookie(other, headers).parse() {
+        resp.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+fn cookie_value<'a>(part: &'a str) -> Option<&'a str> {
+    part.strip_prefix(&format!("{COOKIE_NAME_HOST}="))
+        .or_else(|| part.strip_prefix(&format!("{COOKIE_NAME}=")))
 }
 
 fn cookie_valid(headers: &HeaderMap) -> bool {
@@ -486,7 +529,7 @@ fn cookie_valid(headers: &HeaderMap) -> bool {
     };
     for part in cookie.split(';') {
         let part = part.trim();
-        if let Some(value) = part.strip_prefix(&format!("{COOKIE_NAME}=")) {
+        if let Some(value) = cookie_value(part) {
             if let Some((expiry, mac)) = value.split_once('.') {
                 if let Ok(expiry) = expiry.parse::<i64>() {
                     if expiry > auth::now()
@@ -569,8 +612,7 @@ fn has_admin_credential(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|cookie| {
             cookie.split(';').any(|part| {
-                part.trim()
-                    .strip_prefix(&format!("{COOKIE_NAME}="))
+                cookie_value(part.trim())
                     .map(|value| !value.is_empty())
                     .unwrap_or(false)
             })
@@ -1198,9 +1240,7 @@ async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Respon
     // Shared IP bucket not cleared on success (see basic auth).
     let mut resp = Redirect::to(&post_login_target(form.next, must_change_password()))
         .into_response();
-    if let Ok(value) = make_cookie(&headers).parse() {
-        resp.headers_mut().insert(header::SET_COOKIE, value);
-    }
+    append_session_cookie(&mut resp, &headers);
     resp
 }
 
@@ -1212,12 +1252,11 @@ async fn logout(headers: HeaderMap) -> Response {
     if admin_logged_in(&headers).await || auth::portal_logged_in(&headers).await {
         bump_session_epoch();
     }
-    let secure = if auth::is_https_request(&headers) { "; Secure" } else { "" };
     let mut resp = Redirect::to("/login").into_response();
-    if let Ok(value) =
-        format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}").parse()
-    {
-        resp.headers_mut().insert(header::SET_COOKIE, value);
+    for name in [COOKIE_NAME, COOKIE_NAME_HOST] {
+        if let Ok(value) = clear_cookie(name, &headers).parse() {
+            resp.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
     resp
 }
@@ -1307,9 +1346,7 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
                  first-start log is now invalid (clearing that old log is still recommended)"
             );
             let mut resp = Redirect::to("/admin/password?error=done").into_response();
-            if let Ok(value) = make_cookie(&headers).parse() {
-                resp.headers_mut().insert(header::SET_COOKIE, value);
-            }
+            append_session_cookie(&mut resp, &headers);
             resp
         }
         Err(e) => {
@@ -1346,6 +1383,44 @@ mod tests {
         assert_eq!(server_fn_body_cap("/api/install_ipa"), Some(720 * 1024 * 1024));
         assert_eq!(server_fn_body_cap("/api/list_devices"), Some(1024 * 1024));
         assert_eq!(server_fn_body_cap("/status"), None);
+    }
+
+    #[test]
+    fn session_cookie_host_prefix_on_https_only() {
+        // SRV-N4: HTTPS gets __Host- + Secure + Path=/ and no
+        // Domain; plain HTTP keeps the legacy name (browsers
+        // reject Secure there). Both names validate on read so
+        // migration / proto inconsistency cannot lock admin out,
+        // and a tossed invalid cookie never authenticates.
+        let mut https = HeaderMap::new();
+        https.insert("x-sb-forwarded-proto", "https".parse().unwrap());
+        let cookie = make_cookie(&https);
+        assert!(cookie.starts_with("__Host-sb_admin="), "{cookie}");
+        assert!(cookie.contains("; Secure"), "{cookie}");
+        assert!(cookie.contains("; Path=/"), "{cookie}");
+        assert!(!cookie.contains("Domain="), "{cookie}");
+        let http = HeaderMap::new();
+        let cookie = make_cookie(&http);
+        assert!(cookie.starts_with("sb_admin="), "{cookie}");
+        assert!(!cookie.contains("Secure"), "{cookie}");
+        // A valid MAC under either name passes; tossed garbage
+        // under either name does not, and does not mask a valid
+        // cookie presented alongside it.
+        let expiry = auth::now() + 3600;
+        let mac = session_mac(expiry);
+        for presented in [
+            format!("__Host-sb_admin={expiry}.{mac}"),
+            format!("sb_admin={expiry}.{mac}"),
+            format!("sb_admin=1.deadbeef; __Host-sb_admin={expiry}.{mac}"),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, presented.parse().unwrap());
+            assert!(cookie_valid(&h));
+            assert!(has_admin_credential(&h));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, "sb_admin=9999999999.deadbeef".parse().unwrap());
+        assert!(!cookie_valid(&h));
     }
 
     #[test]

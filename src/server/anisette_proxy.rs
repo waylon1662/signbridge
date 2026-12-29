@@ -66,6 +66,24 @@ struct Upstream {
     /// not authorization (any local process/user could drive the
     /// proxy to the upstream with adi_pb-shaped bodies).
     token: String,
+    /// SRV-N7: live request count shared with the registry
+    /// entry; eviction never shuts down a listener with a
+    /// request in flight.
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// RAII in-flight marker for one proxied request (SRV-N7).
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl InFlightGuard {
+    fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter.clone())
+    }
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Parse a validated anisette base URL into proxy parts. The URL
@@ -249,16 +267,61 @@ fn build_client(
 struct ProxyEntry {
     port: u16,
     token: String,
+    /// Last-used sequence (SRV-N7): bumped on every provider
+    /// lookup and every proxied request, so eviction is LRU,
+    /// not insertion-order.
     seq: u64,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 /// P2-5 registry cap: distinct upstreams are operator-configured
-/// and tiny; beyond the cap the oldest listener is shut down
-/// instead of accumulating listeners for the process life.
+/// and tiny; beyond the cap idle listeners are shut down
+/// instead of accumulating for the process life. SRV-N7: a
+/// listener with a request in flight is never evicted — if all
+/// are busy the registry temporarily exceeds the cap (bounded
+/// by live providers) and the next insert prunes idle extras.
 const MAX_PROXIES: usize = 4;
 fn registry() -> &'static Mutex<HashMap<String, ProxyEntry>> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, ProxyEntry>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Mark `base` as just used (provider lookup or proxied
+/// request) so LRU eviction spares it.
+fn touch(base: &str) {
+    if let Some(entry) = registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(base)
+    {
+        entry.seq = next_seq();
+    }
+}
+
+/// Shut down least-recently-used IDLE listeners until at most
+/// `limit` remain. Busy listeners are skipped; if every entry
+/// is busy, nothing is evicted.
+fn prune_idle(map: &mut HashMap<String, ProxyEntry>, limit: usize) {
+    while map.len() > limit {
+        let victim = map
+            .iter()
+            .filter(|(_, e)| {
+                e.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            })
+            .min_by_key(|(_, e)| e.seq)
+            .map(|(k, _)| k.clone());
+        let Some(victim) = victim else { break };
+        if let Some(mut entry) = map.remove(&victim) {
+            if let Some(tx) = entry.shutdown.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 }
 
 /// Return the loopback base URL the anisette provider should use
@@ -269,16 +332,17 @@ fn registry() -> &'static Mutex<HashMap<String, ProxyEntry>> {
 /// endpoints.
 pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
     let base = auth::validate_anisette_url_resolved(upstream).await?;
-    if let Some(entry) = registry()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&base)
     {
-        return Ok(format!("http://127.0.0.1:{}/{}", entry.port, entry.token));
+        let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&base) {
+            entry.seq = next_seq();
+            return Ok(format!("http://127.0.0.1:{}/{}", entry.port, entry.token));
+        }
     }
     let (scheme, host, port, path_prefix, allow_loopback) = parse_upstream(&base)?;
     let client = build_client(&host, port, allow_loopback)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let state = Upstream {
         base: base.clone(),
         scheme,
@@ -288,6 +352,7 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
         allow_loopback,
         client,
         token: token.clone(),
+        in_flight: in_flight.clone(),
     };
     let app = Router::new()
         .route("/{token}/v3/client_info", get(client_info))
@@ -304,33 +369,23 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     {
         let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = map.get(&base) {
+        if let Some(existing) = map.get_mut(&base) {
+            existing.seq = next_seq();
             return Ok(format!(
                 "http://127.0.0.1:{}/{}",
                 existing.port, existing.token
             ));
         }
-        // Cap: shut down the oldest listener(s) beyond MAX_PROXIES.
-        while map.len() >= MAX_PROXIES {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, e)| e.seq)
-                .map(|(k, _)| k.clone());
-            let Some(oldest) = oldest else { break };
-            if let Some(mut entry) = map.remove(&oldest) {
-                if let Some(tx) = entry.shutdown.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Cap: shut down LRU idle listener(s) to make room;
+        // busy ones survive even past the cap (SRV-N7).
+        prune_idle(&mut map, MAX_PROXIES - 1);
         map.insert(
             base.clone(),
             ProxyEntry {
                 port: local_port,
                 token: token.clone(),
-                seq,
+                seq: next_seq(),
+                in_flight,
                 shutdown: Some(shutdown_tx),
             },
         );
@@ -456,6 +511,8 @@ async fn client_info(
     if !token_ok(&upstream, &token) {
         return token_refused();
     }
+    let _in_flight = InFlightGuard::new(&upstream.in_flight);
+    touch(&upstream.base);
     forward(&upstream, reqwest::Method::GET, "/v3/client_info", None).await
 }
 
@@ -467,6 +524,8 @@ async fn get_headers(
     if !token_ok(&upstream, &token) {
         return token_refused();
     }
+    let _in_flight = InFlightGuard::new(&upstream.in_flight);
+    touch(&upstream.base);
     if body.len() > MAX_BODY_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -494,9 +553,15 @@ async fn provisioning_session(
     if !token_ok(&upstream, &token) {
         return token_refused();
     }
+    touch(&upstream.base);
+    let in_flight = InFlightGuard::new(&upstream.in_flight);
     ws.max_message_size(MAX_BODY_BYTES)
         .max_frame_size(MAX_BODY_BYTES)
-        .on_upgrade(move |socket| pump_provisioning(socket, upstream))
+        .on_upgrade(move |socket| async move {
+            // Guard lives for the whole provisioning session.
+            let _in_flight = in_flight;
+            pump_provisioning(socket, upstream).await
+        })
 }
 
 /// Connect the upstream provisioning WebSocket by dialing a
@@ -668,6 +733,37 @@ mod tests {
         let (_, host, port, _, _) = parse_upstream("https://[2001:db8::1]:8443").unwrap();
         assert_eq!((host.as_str(), port), ("2001:db8::1", 8443));
         assert!(parse_upstream("https://ani.example.com/?x=1").is_err());
+    }
+
+    #[test]
+    fn prune_idle_evicts_lru_idle_never_busy() {
+        // SRV-N7: oldest entry is busy (provider mid-login), so
+        // the next-oldest idle one goes; when all are busy,
+        // nothing is evicted even past the cap.
+        let entry = |seq: u64, busy: bool| ProxyEntry {
+            port: 0,
+            token: String::new(),
+            seq,
+            in_flight: Arc::new(AtomicUsize::new(if busy { 1 } else { 0 })),
+            shutdown: None,
+        };
+        let mut map: HashMap<String, ProxyEntry> = [
+            ("a".to_string(), entry(1, true)),
+            ("b".to_string(), entry(2, false)),
+            ("c".to_string(), entry(3, false)),
+            ("d".to_string(), entry(4, false)),
+        ]
+        .into_iter()
+        .collect();
+        prune_idle(&mut map, 3);
+        assert!(map.contains_key("a"), "busy listener must survive");
+        assert!(!map.contains_key("b"), "LRU idle listener evicted");
+        assert_eq!(map.len(), 3);
+        for e in map.values() {
+            e.in_flight.store(1, Ordering::SeqCst);
+        }
+        prune_idle(&mut map, 1);
+        assert_eq!(map.len(), 3, "all busy: cap exceeded, none evicted");
     }
 
     #[tokio::test]

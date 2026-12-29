@@ -18,18 +18,101 @@ pub fn active_jobs() -> usize {
     ACTIVE_JOBS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-struct ActiveJobGuard;
+/// Live job ids (refcounted), authoritative for the stuck-job
+/// reclaim below: single-instance lock means every 'running'
+/// row is owned by this process, so a job whose execute_job is
+/// still alive — in an attempt, in retry backoff, or waiting to
+/// re-acquire a worker permit — must never be reclaimed as
+/// stuck, however old last_attempt_at looks. The 65-minute
+/// heuristic alone could mislabel exactly that job (60-minute
+/// attempt timeout + backoff + permit queue > 5-minute margin).
+fn live_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static LIVE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    > = std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn job_is_live(job_id: &str) -> bool {
+    live_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(job_id)
+}
+
+struct ActiveJobGuard {
+    job_id: String,
+}
 
 impl ActiveJobGuard {
-    fn new() -> Self {
+    fn new(job_id: &str) -> Self {
         ACTIVE_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self
+        *live_jobs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(job_id.to_string())
+            .or_insert(0) += 1;
+        Self {
+            job_id: job_id.to_string(),
+        }
     }
 }
 
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         ACTIVE_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut map = live_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = map.get_mut(&self.job_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.job_id);
+            }
+        }
+    }
+}
+
+/// Reclaim 'running' jobs with no live worker past the
+/// per-attempt ceiling. Candidates are re-checked per row
+/// (status + age + not live) at update time, so a job that
+/// started a new attempt or finished meanwhile is untouched.
+async fn reclaim_stuck_jobs(state: &AppState) {
+    let cutoff = chrono::Utc::now().timestamp() - 65 * 60;
+    let candidates: Vec<String> = match sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE status = 'running' \
+           AND COALESCE(last_attempt_at, started_at, 0) < ?",
+    )
+    .bind(cutoff)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!("Scheduler: stuck-job reclaim failed: {e}");
+            return;
+        }
+    };
+    let mut reclaimed = 0u64;
+    for job_id in candidates {
+        if job_is_live(&job_id) {
+            continue;
+        }
+        match sqlx::query(
+            "UPDATE jobs SET status = 'failed', \
+             error = '任务超时未结束（进程内监督回收），请重试' \
+             WHERE id = ? AND status = 'running' \
+               AND COALESCE(last_attempt_at, started_at, 0) < ?",
+        )
+        .bind(&job_id)
+        .bind(cutoff)
+        .execute(&state.db)
+        .await
+        {
+            Ok(r) => reclaimed += r.rows_affected(),
+            Err(e) => warn!("Scheduler: stuck-job reclaim failed: {e}"),
+        }
+    }
+    if reclaimed > 0 {
+        warn!("Scheduler: reclaimed {reclaimed} stuck running job(s)");
     }
 }
 
@@ -62,24 +145,10 @@ async fn check_and_enqueue(state: &AppState) {
     // SB-SRV-16: a job stuck 'running' past the per-attempt
     // ceiling (60min + margin) with no live worker (panic /
     // terminal-write failure) is failed in-process instead of
-    // waiting for a restart. Single-instance lock makes this
-    // safe: no other process owns these rows.
-    match sqlx::query(
-        "UPDATE jobs SET status = 'failed', \
-         error = '任务超时未结束（进程内监督回收），请重试' \
-         WHERE status = 'running' \
-           AND COALESCE(last_attempt_at, started_at, 0) < ?",
-    )
-    .bind(chrono::Utc::now().timestamp() - 65 * 60)
-    .execute(&state.db)
-    .await
-    {
-        Ok(r) if r.rows_affected() > 0 => {
-            warn!("Scheduler: reclaimed {} stuck running job(s)", r.rows_affected())
-        }
-        Ok(_) => {}
-        Err(e) => warn!("Scheduler: stuck-job reclaim failed: {e}"),
-    }
+    // waiting for a restart. Live execute_job ids are exempt
+    // (see live_jobs), so the time heuristic can no longer
+    // mislabel a job in retry backoff / permit queue.
+    reclaim_stuck_jobs(state).await;
     let window = state.config.scheduler.refresh_window_days;
     let apps = match db::apps_needing_refresh(&state.db, window).await {
         Ok(a) => a,
@@ -443,7 +512,7 @@ async fn execute_job(
     mut permit: tokio::sync::OwnedSemaphorePermit,
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
-    let _active_guard = ActiveJobGuard::new();
+    let _active_guard = ActiveJobGuard::new(&req.job_id);
     // Hold the disk reservation for the whole execution
     // (including retry backoff); released when this returns.
     let _disk_reservation = req.disk_reservation.clone();
@@ -750,4 +819,25 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_job_guard_registers_and_releases() {
+        // Stuck reclaim must exempt a job whose execute_job is
+        // alive (attempt / backoff / permit queue), however old
+        // last_attempt_at looks.
+        let id = format!("live-test-{}", std::process::id());
+        assert!(!job_is_live(&id));
+        let guard = ActiveJobGuard::new(&id);
+        assert!(job_is_live(&id));
+        let guard2 = ActiveJobGuard::new(&id);
+        drop(guard);
+        assert!(job_is_live(&id), "refcounted: second holder remains");
+        drop(guard2);
+        assert!(!job_is_live(&id));
+    }
 }
