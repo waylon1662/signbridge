@@ -446,9 +446,19 @@ mod tests {
     use super::*;
 
     async fn test_storage(prefix: &str) -> (SqlitePool, DbStorage) {
+        // File DB (not :memory: with one connection): store()
+        // blocks the test thread while the storage worker runs
+        // SQL on its own runtime, so the pool needs a connection
+        // the worker can actually acquire.
+        let path = std::env::temp_dir().join(format!(
+            "sb-storage-test-{}-{}.db",
+            std::process::id(),
+            prefix
+        ));
+        let _ = std::fs::remove_file(&path);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+            .max_connections(4)
+            .connect(&format!("sqlite://{}?mode=rwc", path.display()))
             .await
             .unwrap();
         sqlx::query(
