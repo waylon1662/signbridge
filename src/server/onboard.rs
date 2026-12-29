@@ -62,8 +62,8 @@ use tracing::{info, warn};
 
 use crate::server::{api, auth, helper, sideload, state::AppState};
 
-const SESSION_TTL_SECS: i64 = 2 * 3600;
-const PAIRING_UPLOAD_WINDOW_SECS: i64 = 15 * 60;
+pub(crate) const SESSION_TTL_SECS: i64 = 2 * 3600;
+pub(crate) const PAIRING_UPLOAD_WINDOW_SECS: i64 = 15 * 60;
 const PAIRING_MAX_BYTES: usize = 1024 * 1024;
 /// The wizard is a dual-mode flow: the helper generates BOTH
 /// pairing files (lockdown = direct, rppairing = loopback) in one
@@ -261,10 +261,27 @@ fn install_token_label(version: i64) -> String {
 /// that never reported back) return to team_registered so the user
 /// can retry instead of being locked out forever.
 pub async fn recover_signing_sessions(state: &AppState) {
+    recover_signing_sessions_inner(state, false).await
+}
+
+/// Startup variant (SB-SRV-11): this process just started under the
+/// single-instance lock, so no signing runner of ours can be alive;
+/// every 'signing' session is a restart leftover and returns to
+/// team_registered immediately instead of locking the wizard for
+/// 30 minutes. Runtime callers keep the 30-minute stuck bound.
+pub async fn recover_signing_sessions_on_startup(state: &AppState) {
+    recover_signing_sessions_inner(state, true).await
+}
+
+fn signing_recovery_cutoff(startup: bool, now: i64) -> i64 {
+    if startup { i64::MAX } else { (now - 30 * 60) * 1_000_000 }
+}
+
+async fn recover_signing_sessions_inner(state: &AppState, startup: bool) {
     // sign_started_at is a scaled generation (now * 1e6 + random
     // suffix, REV-01); legacy second-resolution rows are below
     // any scaled cutoff and recover immediately after upgrade.
-    let cutoff = (auth::now() - 30 * 60) * 1_000_000;
+    let cutoff = signing_recovery_cutoff(startup, auth::now());
     match sqlx::query(
         "UPDATE onboard_sessions SET step = 'team_registered', \
          error = '签名中断（服务器重启或超时），请重新签名' \
@@ -579,6 +596,8 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
         "pairingUploadPath": "/device/pairing",
         "expiresInSecs": SESSION_TTL_SECS,
         "pairingWindowSecs": PAIRING_UPLOAD_WINDOW_SECS,
+        "pairingCodeExpiresAt": created.expires_at - SESSION_TTL_SECS + PAIRING_UPLOAD_WINDOW_SECS,
+        "expiresAt": created.expires_at,
     }))
     .into_response()
 }
@@ -882,6 +901,35 @@ async fn helper_revoke(State(state): State<AppState>, headers: HeaderMap) -> Res
 /// install + writing the pairing files into Documents). It cannot
 /// register the team, issue device tokens, or trigger signing — those
 /// stay in the portal-logged-in wizard.
+//
+// Global pairing-code failure budget (SB-SRV-05): per-IP limits do
+// not stop distributed guessing of a 6-digit code. Failures across
+// all IPs share one bucket; successes never clear it (an attacker
+// must not reset the budget with their own correct code). 100
+// failures / 10 min tolerates normal mistyping by a household.
+const CODE_GLOBAL_FAILURE_MAX: usize = 100;
+const CODE_GLOBAL_FAILURE_WINDOW_SECS: i64 = 600;
+fn code_global_budget_ok() -> bool {
+    auth::rate_limit_check(
+        "code-global-failures",
+        CODE_GLOBAL_FAILURE_MAX,
+        CODE_GLOBAL_FAILURE_WINDOW_SECS,
+    )
+}
+fn record_code_failure() {
+    auth::rate_limit_record_window(
+        "code-global-failures",
+        CODE_GLOBAL_FAILURE_WINDOW_SECS,
+    );
+}
+fn code_global_rate_limited() -> Response {
+    api_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "配对码失败次数太多（全局保护），10 分钟后重新生成配对码再试",
+    )
+}
+
 async fn code_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -892,6 +940,9 @@ async fn code_verify(
     // clear it on success: clearing would let an attacker spend
     // their own correct code to reset the budget for guessing
     // someone else's 6-digit code.
+    if !code_global_budget_ok() {
+        return code_global_rate_limited();
+    }
     let bucket = format!("code:{}", auth::client_ip(&headers));
     if !auth::rate_limit_reserve(&bucket, 20, 600) {
         return api_error(
@@ -909,6 +960,7 @@ async fn code_verify(
     if req.code.trim().len() != 6
         || !req.code.trim().bytes().all(|b| b.is_ascii_digit())
     {
+        record_code_failure();
         return api_error(
             StatusCode::UNAUTHORIZED,
             "onboard_code_mismatch",
@@ -918,6 +970,7 @@ async fn code_verify(
     let session = match load_session_by_code(&state, &req.code).await {
         Ok(Some(session)) => session,
         Ok(None) => {
+            record_code_failure();
             return api_error(
                 StatusCode::UNAUTHORIZED,
                 "onboard_code_mismatch",
@@ -1070,6 +1123,8 @@ async fn helper_state(State(state): State<AppState>, headers: HeaderMap) -> Resp
         "version": session.signed_version,
         "sha256": session.signed_sha256,
         "generation": session.sign_started_at,
+        "signGeneration": session.sign_started_at,
+        "signStartedAt": session.sign_started_at.map(|g| if g > 1_000_000_000_000 { g / 1_000_000 } else { g }),
         "bundleId": session.bundle_id,
         "deviceName": session.device_name,
         "udidTail": session.udid.as_ref().map(|u| auth::mask_tail(u)),
@@ -1154,6 +1209,12 @@ struct PairingUploadAuth {
     admin: Option<PairingAdmin>,
     recover_confirmed: bool,
     recover_udid: Option<String>,
+    /// IF-08: Helper's live-ownership claim header. The server
+    /// cannot verify it (device is not reachable from here), so it
+    /// is recorded in the audit detail as a claim, never trusted
+    /// as authorization — admin credential + confirmation remain
+    /// the gate for recovery overwrites.
+    ownership_claimed: bool,
 }
 
 /// Resolve the administrator credential on a pairing upload.
@@ -1357,6 +1418,11 @@ async fn pairing_session(
         admin,
         recover_confirmed,
         recover_udid,
+        ownership_claimed: headers
+            .get("x-device-ownership-verified")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
     };
     let ip = auth::client_ip(headers);
     let code = headers
@@ -1444,6 +1510,7 @@ async fn pairing_session(
         .await
         .map_err(|e| internal_error("pairing code cross-check", e))?;
         if ok.is_none() {
+            record_code_failure();
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "onboard_code_mismatch",
@@ -1457,6 +1524,9 @@ async fn pairing_session(
     }
 
     // No session token: the one-time code itself is the credential.
+    if !code_global_budget_ok() {
+        return Err(code_global_rate_limited());
+    }
     let bucket = format!("code:{ip}");
     if !auth::rate_limit_reserve(&bucket, 20, 600) {
         return Err(api_error(
@@ -1468,6 +1538,7 @@ async fn pairing_session(
     let session = match load_session_by_code(state, &code).await? {
         Some(session) => session,
         None => {
+            record_code_failure();
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "onboard_code_mismatch",
@@ -2097,9 +2168,10 @@ async fn store_pairing(
                 "authorization={authorization} known_verified={known_verified} \
                  known_any={known_any} revoked_device_tokens={revoked_tokens} \
                  revoked_other_sessions={revoked_sessions} \
-                 batch_complete={} missing={}",
+                 batch_complete={} missing={} ownership_claimed={}",
                 batch.complete_verified(),
-                batch.missing.join(",")
+                batch.missing.join(","),
+                upload_auth.ownership_claimed
             ))
             .execute(&mut *conn)
             .await
@@ -2724,6 +2796,8 @@ async fn session_state(
         "version": session.signed_version,
         "sha256": session.signed_sha256,
         "generation": session.sign_started_at,
+        "signGeneration": session.sign_started_at,
+        "signStartedAt": session.sign_started_at.map(|g| if g > 1_000_000_000_000 { g / 1_000_000 } else { g }),
         "bundleId": session.bundle_id,
         "installToken": install_token,
         "error": session.error.as_deref().map(auth::redact_sensitive),
@@ -2734,6 +2808,29 @@ async fn session_state(
 // ---------------------------------------------------------------------------
 // Team registration (independent step) + device token issuance
 // ---------------------------------------------------------------------------
+
+/// SB-SRV-10: account snapshot taken before the portal-lock wait
+/// may be stale (admin switched/logged out while queued). Reload
+/// after acquiring the lock and refuse to act on a changed account.
+async fn reload_account_unchanged(
+    state: &AppState,
+    snapshot_id: &str,
+    snapshot_team: Option<&str>,
+) -> Result<(crate::server::db::AccountRow, Vec<u8>), Response> {
+    match api::first_account(state).await {
+        Ok(Some((row, spd)))
+            if row.id == snapshot_id && row.team_id.as_deref() == snapshot_team =>
+        {
+            Ok((row, spd))
+        }
+        Ok(_) => Err(api_error(
+            StatusCode::CONFLICT,
+            "account_changed",
+            "排队期间 Apple 账号已变化，请重试这一步",
+        )),
+        Err(resp) => Err(resp),
+    }
+}
 
 async fn register_team(
     State(state): State<AppState>,
@@ -2843,6 +2940,11 @@ async fn register_team(
     if let Err(resp) = require_pairing_complete(&state, &fresh, &udid).await {
         return resp;
     }
+    let (row, encrypted_spd) =
+        match reload_account_unchanged(&state, &row.id, row.team_id.as_deref()).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     // External calls under the portal lock get a hard deadline:
     // a silent Apple/anisette peer must not wedge the queue.
     let mut dev_session = match tokio::time::timeout(
@@ -3244,6 +3346,9 @@ pub(crate) async fn cert_status_value_forced(
         Ok(guard) => guard,
         Err(_) => return Err(auth::portal_busy_response()),
     };
+    // SB-SRV-10: do not cache cert status under a stale account.
+    let (row, encrypted_spd) =
+        reload_account_unchanged(state, &row.id, row.team_id.as_deref()).await?;
     let mut dev_session = match tokio::time::timeout(
         auth::PORTAL_EXTERNAL_TIMEOUT_LONG,
         api::dev_session(state, &row, &encrypted_spd),
@@ -3610,7 +3715,7 @@ async fn run_sign_sb(
                         .derive_token(&install_token_label(new_version), &session.id);
                     let updated = sqlx::query(
                         "UPDATE onboard_sessions SET step = 'signed', error = NULL, bundle_id = ?, \
-                         signed_at = ?, install_downloads = 0, \
+                         signed_at = ?, install_downloads = 0, install_resume_count = 0, \
                          install_last_download_at = NULL, signed_version = ?, signed_sha256 = ?, \
                          install_token_version = ?, download_token_hash = ? \
                          WHERE id = ? AND step = 'signing' AND sign_started_at = ?",
@@ -3930,13 +4035,30 @@ async fn install_ipa(
             !matches!(last, Some(t) if auth::now() - t < INSTALL_RESUME_WINDOW_SECS)
         }
     };
-    if !counts
-        && !auth::rate_limit_ok(
-            &format!("install-resume:{}", session.id),
-            INSTALL_RESUME_MAX,
-            INSTALL_RESUME_WINDOW_SECS,
+    // Resume count is persisted (migration 014): the in-memory
+    // limiter reset on restart, reopening the free-download
+    // channel every reboot. Atomic increment under the cap and
+    // inside the counted-download window.
+    let resume_over_cap = if counts {
+        false
+    } else {
+        match sqlx::query(
+            "UPDATE onboard_sessions SET install_resume_count = install_resume_count + 1 \
+             WHERE id = ? AND install_resume_count < ? \
+               AND install_last_download_at IS NOT NULL \
+               AND install_last_download_at > ?",
         )
-    {
+        .bind(&session.id)
+        .bind(INSTALL_RESUME_MAX as i64)
+        .bind(auth::now() - INSTALL_RESUME_WINDOW_SECS)
+        .execute(&state.db)
+        .await
+        {
+            Ok(r) => r.rows_affected() == 0,
+            Err(e) => return internal_error("install resume count", e),
+        }
+    };
+    if resume_over_cap {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "install_resume_rate_limited",
@@ -3946,7 +4068,7 @@ async fn install_ipa(
     if counts {
         let counted = sqlx::query(
             "UPDATE onboard_sessions SET install_downloads = install_downloads + 1, \
-             install_last_download_at = ? \
+             install_resume_count = 0, install_last_download_at = ? \
              WHERE id = ? AND install_downloads < ?",
         )
         .bind(auth::now())
@@ -3987,6 +4109,17 @@ mod tests {
     /// (fast fail) is revoked by a known-device recovery that
     /// commits first; the in-transaction recheck by hash then
     /// finds no live row and must refuse the trusted overwrite.
+    #[test]
+    fn signing_recovery_startup_immediate_runtime_bounded() {
+        // SB-SRV-11: startup recovers every signing session;
+        // runtime keeps the 30-minute stuck bound.
+        assert_eq!(signing_recovery_cutoff(true, 1_700_000_000), i64::MAX);
+        assert_eq!(
+            signing_recovery_cutoff(false, 1_700_000_000),
+            (1_700_000_000 - 1800) * 1_000_000
+        );
+    }
+
     #[test]
     fn old_device_token_revoked_by_recovery_fails_in_tx_recheck() {
         let udid = "00008110-001A2B3C4D5E6F70";

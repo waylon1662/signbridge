@@ -329,7 +329,7 @@ document.getElementById('btn-token').addEventListener('click', async () => {
     try {
       r = await api('/onboard/api/device-token', { method: 'POST' });
     } catch (e) {
-      if (!String(e.message).includes('已有令牌')) throw e;
+      if (e.code !== 'token_already_issued') throw e;
       if (!confirm('这台设备已有令牌，重新生成会让旧令牌失效，确定继续？')) return;
       r = await api('/onboard/api/device-token', {
         method: 'POST',

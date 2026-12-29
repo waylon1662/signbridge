@@ -491,6 +491,7 @@ async fn onboard_session(State(state): State<AppState>, headers: HeaderMap) -> R
         "code": created.code,
         "helperToken": helper_token,
         "expiresAt": created.expires_at,
+        "pairingCodeExpiresAt": created.expires_at - onboard::SESSION_TTL_SECS + onboard::PAIRING_UPLOAD_WINDOW_SECS,
     }))
     .into_response()
 }

@@ -1952,6 +1952,13 @@ pub fn rate_limit_record(key: &str) {
     rate_limit_record_at(key, RATE_LIMIT_LONGEST_WINDOW_SECS, now());
 }
 
+/// Record one attempt retained for `window_secs` (SB-SRV-05 global
+/// pairing-code failure budget: check with rate_limit_check, record
+/// failures only, never clear on success).
+pub fn rate_limit_record_window(key: &str, window_secs: i64) {
+    rate_limit_record_at(key, window_secs, now());
+}
+
 fn rate_limit_record_at(key: &str, window_secs: i64, now_ts: i64) {
     if window_secs <= 0 {
         return;

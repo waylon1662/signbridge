@@ -117,7 +117,7 @@ async fn main() {
 
     let app_state = AppState::new(pool, config.clone(), key, job_tx, anisette_url);
     jas::server::admin::set_gate_state(app_state.clone());
-    jas::server::onboard::recover_signing_sessions(&app_state).await;
+    jas::server::onboard::recover_signing_sessions_on_startup(&app_state).await;
     // Reload persisted sign jobs and resume queued/running ones;
     // must run before orphan cleanup so restored dirs are known.
     jas::server::api::init_sign_jobs(&app_state).await;
