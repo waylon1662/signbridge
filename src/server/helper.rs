@@ -9,6 +9,8 @@
 //!   POST /helper/api/backup/ack       {lastBackupAt}「我已备份」
 //!   POST /helper/api/settings/transport {transport: auto|direct|loopback}
 //!                                     下发传输模式，手机读 /status 生效
+//!   POST /helper/api/free-slots       {udid, used, sbInstalled}
+//!                                     设备侧采集的免费名额真值上报
 //!   POST /helper/api/onboard/sessions -> {sessionToken, code,
 //!                                         helperToken, expiresAt}
 //!   POST /helper/api/apple-login      {appleId, password}
@@ -75,6 +77,7 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/status", get(status))
         .route("/helper/api/backup/ack", post(backup_ack))
         .route("/helper/api/settings/transport", post(set_transport))
+        .route("/helper/api/free-slots", post(report_free_slots))
         .route("/helper/api/device-token/revoke", post(revoke_device_token))
         .route("/helper/api/onboard/sessions", post(onboard_session))
         .route("/helper/api/apple-login", post(apple_login_begin))
@@ -359,28 +362,37 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
             )
         }
     };
+    let free_slots = ops::free_slots_all(&state.db).await;
     let mut devices: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &device_rows {
         let udid: String = row.get("udid");
         let name: String = row.get("name");
         seen.insert(udid.clone());
+        let report = auth::normalize_udid(&udid)
+            .and_then(|u| free_slots.get(&u));
         devices.push(json!({
             "udid": udid,
             "udidTail": auth::mask_tail(&udid),
             "name": name,
             "pairingTypes": pairing_types.get(&udid).cloned().unwrap_or_default(),
+            "freeSlotsUsed": report.map(|r| json!(r.used)).unwrap_or(Value::Null),
+            "freeSlots": ops::free_slots_value(report),
         }));
     }
     let mut pairing_only: Vec<&String> =
         pairing_types.keys().filter(|u| !seen.contains(*u)).collect();
     pairing_only.sort();
     for udid in pairing_only {
+        let report = auth::normalize_udid(udid)
+            .and_then(|u| free_slots.get(&u));
         devices.push(json!({
             "udid": udid,
             "udidTail": auth::mask_tail(udid),
             "name": format!("设备 {}", auth::mask_tail(udid)),
             "pairingTypes": pairing_types.get(udid).cloned().unwrap_or_default(),
+            "freeSlotsUsed": report.map(|r| json!(r.used)).unwrap_or(Value::Null),
+            "freeSlots": ops::free_slots_value(report),
         }));
     }
 
@@ -401,11 +413,13 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "loginKey": latest.as_ref().map(|l| l.key.clone()),
         "loginProgress": latest.as_ref().map(|l| apple_login::login_progress_json(&l.progress)),
         "devices": devices,
-        // freeSlotsUsed: explicitly unknown, never a fabricated
-        // count (see free_slots_unknown). Helper preflight reads
-        // null as Unknown and says so.
-        "freeSlotsUsed": Value::Null,
-        "freeSlots": free_slots_unknown(),
+        // freeSlotsUsed is per-device (helper-reported, see
+        // devices[].freeSlots). The top-level mirror is only set
+        // when exactly one device is listed and it has a report,
+        // so a count is never attributed to the wrong device;
+        // otherwise explicit unknown, never fabricated.
+        "freeSlotsUsed": top_free_slots_used(&devices),
+        "freeSlots": top_free_slots(&devices),
         "certCount": cert_count,
         "certLimit": cert_limit,
         "certError": cert_error,
@@ -421,22 +435,81 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
 /// Free-account sideload slots (max 3 installed apps per
 /// device) are a DEVICE-side fact: they count every sideloaded
-/// app on that device, whoever signed/installed it. This server
-/// cannot know it — `apps` rows only record what this server
-/// installed (missing other tools' apps, counting ones deleted
-/// on-device), `appIdUsage` is the Apple-ID AppID quota (a
-/// different limit), and the helper status is account-global
-/// while slots are per-device. Reporting any of those numbers
-/// as freeSlotsUsed would mislead preflight into blocking or
-/// waving through wrongly, so the contract is explicit unknown
-/// until a device-side source (the helper, USB-connected during
-/// preflight) supplies a real per-device count.
-fn free_slots_unknown() -> Value {
+/// app on that device, whoever signed/installed it. The server
+/// cannot derive it — `apps` rows only record what this server
+/// installed, `appIdUsage` is the Apple-ID AppID quota (a
+/// different limit). BridgeHelper collects the real count on
+/// the USB-connected device (InstallationProxy, development-
+/// signed apps) and reports it per UDID via
+/// POST /helper/api/free-slots; until then the contract stays
+/// explicit unknown (used null + known false).
+fn top_free_slots(devices: &[Value]) -> Value {
+    if devices.len() == 1 {
+        if let Some(v) = devices[0].get("freeSlots") {
+            return v.clone();
+        }
+    }
     json!({
         "used": Value::Null,
         "known": false,
-        "reason": "服务端无法得知设备上实际已装的侧载应用数（免费名额是设备侧事实），预检按未知处理",
+        "limit": 3,
+        "reason": "免费名额按设备上报，看 devices 里对应设备的 freeSlots；小助手检测设备后会上报真实值",
     })
+}
+
+fn top_free_slots_used(devices: &[Value]) -> Value {
+    if devices.len() == 1 {
+        if let Some(v) = devices[0].get("freeSlotsUsed") {
+            return v.clone();
+        }
+    }
+    Value::Null
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FreeSlotsRequest {
+    udid: String,
+    used: i64,
+    #[serde(default)]
+    sb_installed: bool,
+}
+
+/// Helper-reported device-side free-slot count. Admin-token
+/// gated like every helper write; the UDID must be well-formed
+/// and the count sane, receipt time is server-stamped.
+async fn report_free_slots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let token_id = match require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if !auth::rate_limit_ok(&format!("free-slots:helper:{token_id}"), 60, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "上报太频繁，稍后再试",
+        );
+    }
+    let req: FreeSlotsRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if !(0..=99).contains(&req.used) {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "已用名额数值不对");
+    }
+    match ops::record_free_slots(&state.db, &req.udid, req.used, req.sb_installed).await {
+        Ok(report) => Json(json!({
+            "ok": true,
+            "freeSlotsUsed": report.used,
+            "freeSlots": ops::free_slots_value(Some(&report)),
+        }))
+        .into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "bad_request", e),
+    }
 }
 
 /// Cert count/limit via the wizard's cert-status logic. A busy portal
@@ -906,13 +979,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn free_slots_contract_is_explicit_unknown() {
-        // Never a number: helper preflight must stay Unknown
-        // rather than block/wave through on a fabricated count.
-        let v = free_slots_unknown();
-        assert_eq!(v["used"], Value::Null);
-        assert_eq!(v["known"], json!(false));
-        assert!(v["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    fn free_slots_top_level_never_misattributes() {
+        // No device / several devices: explicit unknown, never a
+        // number borrowed from another device.
+        for devices in [vec![], vec![
+            json!({"freeSlotsUsed": 3, "freeSlots": {"used": 3, "known": true}}),
+            json!({"freeSlotsUsed": 0, "freeSlots": {"used": 0, "known": true}}),
+        ]] {
+            assert_eq!(top_free_slots_used(&devices), Value::Null);
+            assert_eq!(top_free_slots(&devices)["known"], json!(false));
+        }
+        // Exactly one device with a report: mirror it.
+        let one = vec![json!({
+            "freeSlotsUsed": 2,
+            "freeSlots": {"used": 2, "known": true, "reportedAt": 7},
+        })];
+        assert_eq!(top_free_slots_used(&one), json!(2));
+        assert_eq!(top_free_slots(&one)["used"], json!(2));
+        // One device, never reported: stays unknown.
+        let unreported = vec![json!({
+            "freeSlotsUsed": Value::Null,
+            "freeSlots": ops::free_slots_value(None),
+        })];
+        assert_eq!(top_free_slots_used(&unreported), Value::Null);
+        assert_eq!(top_free_slots(&unreported)["known"], json!(false));
     }
 
     #[tokio::test]

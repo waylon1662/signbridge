@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for filter in rollback_budget rate_limit_once_per disk_ pairing_batch rate_limit_reserve_pair rate_limit_attempt_and_once dns_rebinding refresh_detached unknown_creation terminal_retained sign_job_delete portal_reserve insert_job_refused prune_terminal delete_device_uses require_helper_admin_db_error migration_prefix old_schema_backup instance_lock db_storage_write anisette_proxy db_storage_queued db_storage_postcheck db_storage_lost db_storage_undo db_storage_evict db_storage_superseded db_storage_concurrent sign_job_tombstone sign_job_retry allowed_hosts_parse cidr_parse delete_entry_points claim_device_deletion insert_job_cleanup concurrent_insert_job disk_reservation_integration parse_upstream resolve_validated; do
+          for filter in rollback_budget rate_limit_once_per disk_ pairing_batch rate_limit_reserve_pair rate_limit_attempt_and_once dns_rebinding refresh_detached unknown_creation terminal_retained sign_job_delete portal_reserve insert_job_refused prune_terminal delete_device_uses require_helper_admin_db_error migration_prefix old_schema_backup instance_lock db_storage_write anisette_proxy db_storage_queued db_storage_postcheck db_storage_lost db_storage_undo db_storage_evict db_storage_superseded db_storage_concurrent sign_job_tombstone sign_job_retry allowed_hosts_parse cidr_parse free_slots delete_entry_points claim_device_deletion insert_job_cleanup concurrent_insert_job disk_reservation_integration parse_upstream resolve_validated; do
             if ! out=$(cargo test --locked --features ssr --lib "$filter" -- --nocapture 2>&1); then
               echo "$out"
               exit 1

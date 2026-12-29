@@ -673,6 +673,9 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let sidebridge = sidebridge_status(&state, device_udid.as_deref()).await;
     // 小助手下发的传输模式，手机端读此字段生效；未设过为 null。
     let transport = ops::transport_mode_for(&state.db, device_udid.as_deref()).await;
+    // Helper-reported free-slot count for THIS device (device
+    // token identifies it); explicit unknown until reported.
+    let free_slots = ops::free_slots_for(&state.db, device_udid.as_deref()).await;
     let account = match first_account(&state).await {
         Ok(a) => a,
         Err(resp) => return resp,
@@ -712,6 +715,8 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
             "mustChangePassword": crate::server::admin::must_change_password(),
             "sidebridge": sidebridge,
             "transport": transport,
+            "freeSlotsUsed": free_slots.as_ref().map(|r| json!(r.used)).unwrap_or(Value::Null),
+            "freeSlots": ops::free_slots_value(free_slots.as_ref()),
             "version": ops::version_info(),
             "appIdUsage": notices["appIdUsage"].clone(),
             "backup": notices["backup"].clone(),
@@ -783,6 +788,8 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
             "mustChangePassword": crate::server::admin::must_change_password(),
         "sidebridge": sidebridge,
         "transport": transport,
+        "freeSlotsUsed": free_slots.as_ref().map(|r| json!(r.used)).unwrap_or(Value::Null),
+        "freeSlots": ops::free_slots_value(free_slots.as_ref()),
         "version": ops::version_info(),
         "appIdUsage": notices["appIdUsage"].clone(),
         "backup": notices["backup"].clone(),
