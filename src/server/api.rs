@@ -3913,6 +3913,29 @@ pub fn cleanup_orphan_dirs(state: &AppState) {
         .values()
         .map(|j| j.dir.clone())
         .collect();
+    // REV-09: sign-cache trash dirs left by a crash between
+    // rename and async delete are aged out like other orphans.
+    if let Ok(entries) = std::fs::read_dir(PathBuf::from(&state.config.storage.ipa_dir)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("sign-cache.trash-") {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| now.duration_since(t).map(|d| d.as_secs() > 3600).unwrap_or(false))
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
     for (subdir, max_age_secs) in [
         ("sign-jobs", 24 * 3600u64),
         ("onboard", 48 * 3600),
@@ -4125,6 +4148,30 @@ async fn read_field_capped(
     }
 }
 
+/// RAII cleanup for an upload job directory (REV-03): client
+/// disconnect / handler future drop must not leave an orphan
+/// directory whose byte reservation was already released.
+/// Disarmed once the job is persisted and owns the directory.
+struct JobDirGuard {
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl Drop for JobDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let dir = self.dir.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::fs::remove_dir_all(dir).await;
+                });
+            } else {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+}
+
 async fn sign(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4163,6 +4210,7 @@ async fn sign(
             format!("create job dir: {e}"),
         );
     }
+    let mut dir_guard = JobDirGuard { dir: dir.clone(), armed: true };
 
     let mut ipa_path: Option<PathBuf> = None;
     let mut confirm_cert_risk = false;
@@ -4445,6 +4493,7 @@ async fn sign(
                 );
             }
             enforce_terminal_job_cap(Some(&job_id)).await;
+            dir_guard.armed = false;
             return (
                 StatusCode::ACCEPTED,
                 Json(json!({ "jobId": job_id, "status": "done", "cached": true })),
@@ -4529,6 +4578,7 @@ async fn sign(
     // Reservation now belongs to the queued job; it releases at
     // the job's terminal transition, not when this handler returns.
     slot.disarm_disk();
+    dir_guard.armed = false;
     info!("API sign job {} queued", auth::mask_tail(&job_id));
     tokio::spawn(run_sign_job(
         state,
@@ -5395,7 +5445,10 @@ fn get_job(job_id: &str) -> Option<SignJob> {
 /// job stays invisible (404, not 403).
 fn job_visible_to(job_udid: Option<&str>, caller_udid: Option<&str>) -> bool {
     match job_udid {
-        None => true,
+        // REV-17: legacy/restored management jobs (no UDID) are
+        // visible only to management callers, never to an
+        // arbitrary device token that guesses the UUID.
+        None => caller_udid.is_none(),
         Some(owner) => caller_udid == Some(owner),
     }
 }
@@ -6187,7 +6240,7 @@ mod audit_fix_tests {
     fn management_jobs_visible_own_jobs_visible_others_hidden() {
         // Management (udid-less) jobs: queryable/downloadable/
         // cancellable by an authenticated caller.
-        assert!(job_visible_to(None, Some("UDID-A")));
+        assert!(!job_visible_to(None, Some("UDID-A")));
         assert!(job_visible_to(None, None));
         // Own job visible, another device's hidden.
         assert!(job_visible_to(Some("UDID-A"), Some("UDID-A")));

@@ -261,7 +261,10 @@ fn install_token_label(version: i64) -> String {
 /// that never reported back) return to team_registered so the user
 /// can retry instead of being locked out forever.
 pub async fn recover_signing_sessions(state: &AppState) {
-    let cutoff = auth::now() - 30 * 60;
+    // sign_started_at is a scaled generation (now * 1e6 + random
+    // suffix, REV-01); legacy second-resolution rows are below
+    // any scaled cutoff and recover immediately after upgrade.
+    let cutoff = (auth::now() - 30 * 60) * 1_000_000;
     match sqlx::query(
         "UPDATE onboard_sessions SET step = 'team_registered', \
          error = '签名中断（服务器重启或超时），请重新签名' \
@@ -1677,6 +1680,16 @@ async fn store_pairing(
                 ));
             };
             let fresh = row_to_session(&row);
+            // REV-10: pairing window rechecked in-tx with the
+            // fresh row; the pre-tx snapshot check can be crossed
+            // while waiting on token issue / DB write lock.
+            if auth::now() - fresh.created_at > PAIRING_UPLOAD_WINDOW_SECS {
+                return Err(api_error(
+                    StatusCode::GONE,
+                    "pairing_window_expired",
+                    "配对文件上传已超时（15 分钟），请重新生成配对码",
+                ));
+            }
             let advance = matches!(
                 fresh.step.as_str(),
                 "created"
@@ -3422,11 +3435,17 @@ async fn sign_sb(
     // (stuck-signing recovery + retry, or a recovery regress)
     // cannot overwrite the newer attempt. The batch EXISTS
     // clauses re-check complete+verified atomically with the claim.
-    let generation = auth::now();
+    // Generation must be unique per attempt, not second-resolution
+    // time: same-second retry would share the attempt directory
+    // and CAS identity with the previous runner (REV-01). Scaled
+    // epoch keeps stuck-signing recovery ordering meaningful.
+    let generation = auth::now() * 1_000_000
+        + (uuid::Uuid::new_v4().as_u128() % 1_000_000) as i64;
     let claimed = sqlx::query(
         "UPDATE onboard_sessions SET step = 'signing', error = NULL, \
          sign_started_at = ? \
          WHERE id = ? AND step IN ('team_registered', 'signed') AND udid = ? \
+           AND expires_at > ? \
            AND EXISTS (SELECT 1 FROM device_pairings \
                        WHERE udid = ? AND pairing_type = 'lockdown' \
                          AND verified = 1 AND session_id = ?) \
@@ -3437,6 +3456,7 @@ async fn sign_sb(
     .bind(generation)
     .bind(&session.id)
     .bind(&udid)
+    .bind(auth::now())
     .bind(&udid)
     .bind(&session.id)
     .bind(&udid)
@@ -3517,7 +3537,7 @@ async fn run_sign_sb(
     // own attempt directory and can never clobber the package a
     // newer attempt promoted to signed.ipa.
     let base_dir = session_dir(&state, &session.id);
-    let dir = base_dir.join(format!("attempt-{generation}"));
+    let dir = base_dir.join(format!("attempt-{}", uuid::Uuid::new_v4()));
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         let message = format!("创建目录失败：{e}");
         set_step_after_sign_failure(&state, &session.id, generation, Some(&message)).await;
