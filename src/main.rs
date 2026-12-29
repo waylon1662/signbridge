@@ -70,9 +70,14 @@ async fn main() {
 
     info!("JAS starting");
 
-    // Illegal CIDR env entries are fatal at startup, not silently
-    // dropped (a typo must not quietly widen/narrow trust).
-    jas::server::auth::validate_env_cidrs();
+    // Illegal CIDR/allowed-host env entries are a clear config
+    // error at startup (exit 2, like a bad config file), not a
+    // panic and not silently dropped (a typo must not quietly
+    // widen/narrow trust). Empty entries are tolerated.
+    if let Err(e) = jas::server::auth::validate_env_cidrs() {
+        eprintln!("SignBridge 配置错误：{e}");
+        std::process::exit(2);
+    }
 
     // Built-in portal admin password: first start generates a long
     // random one, stores only its hash in the data volume, and
@@ -228,6 +233,11 @@ async fn main() {
         jas::server::scheduler::active_jobs()
             + jas::server::api::active_sign_jobs()
             + jas::server::api::active_refresh_jobs()
+            // REV-15: sign-job persist/delete retries are work too;
+            // exiting under a delete retry left the row behind
+            // (the tombstone covers restart, the drain gives the
+            // retry its bounded chance first).
+            + jas::server::api::active_sign_job_retries()
     };
     let drain_deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(25);

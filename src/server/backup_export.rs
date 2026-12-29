@@ -367,6 +367,20 @@ async fn strip_tokens(pool: &sqlx::SqlitePool) -> Result<(), String> {
             return Err("sign_jobs 未清理干净，备份中止".to_string());
         }
     }
+    // Delete-intent tombstones name jobs that are not in the
+    // backup either; strip them with the jobs they refer to.
+    let has_tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sign_job_tombstones'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("校验令牌清理失败，备份中止：{e}"))?;
+    if has_tombstones > 0 {
+        sqlx::query("DELETE FROM sign_job_tombstones")
+            .execute(pool)
+            .await
+            .map_err(|e| format!("清理签名任务墓碑失败，备份中止：{e}"))?;
+    }
     for (label, stmt) in [
         ("device_tokens", "SELECT COUNT(*) FROM device_tokens"),
         (

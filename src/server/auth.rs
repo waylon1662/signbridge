@@ -286,28 +286,89 @@ impl Cidr {
     }
 }
 
+/// Parse a comma-separated CIDR env value. Empty entries (a
+/// trailing comma, `a,,b`) are skipped — they are operator
+/// punctuation, not a trust decision. A non-empty invalid entry is
+/// an error, never a panic and never silently dropped (dropping a
+/// typo'd CIDR would quietly change who counts as
+/// management/proxy): startup validation surfaces it as a clear
+/// config error, and the lazy getters fail closed on it.
+fn parse_cidr_entries(env: &str, raw: &str) -> Result<Vec<Cidr>, String> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        if entry.trim().is_empty() {
+            continue;
+        }
+        match Cidr::parse(entry) {
+            Some(cidr) => out.push(cidr),
+            None => return Err(format!("{env} 含不合法 CIDR {entry:?}，请修正后重启")),
+        }
+    }
+    Ok(out)
+}
+
 fn parse_cidr_list(env: &str, defaults: &[&str]) -> Vec<Cidr> {
     match std::env::var(env) {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .split(',')
-            .map(|entry| {
-                Cidr::parse(entry).unwrap_or_else(|| {
-                    // Fail fast: silently dropping a typo'd CIDR would
-                    // quietly change who counts as management/proxy.
-                    panic!("{env} 含不合法 CIDR {entry:?}，请修正后重启")
-                })
-            })
-            .collect(),
+        Ok(raw) if !raw.trim().is_empty() => match parse_cidr_entries(env, &raw) {
+            Ok(list) => list,
+            Err(e) => {
+                // Startup validation normally rejects this before
+                // serving; if reached lazily, fail closed (trust
+                // nobody) instead of panicking mid-request or
+                // falling back to defaults the operator replaced.
+                tracing::error!("{e}；已按不信任任何地址处理");
+                Vec::new()
+            }
+        },
         _ => defaults.iter().filter_map(|d| Cidr::parse(d)).collect(),
     }
 }
 
-/// Force CIDR env parsing at startup so an invalid value fails the
-/// boot instead of the first request.
-pub fn validate_env_cidrs() {
+/// Parse `SIGNBRIDGE_ALLOWED_HOSTS`: empty entries skipped (see
+/// `parse_cidr_entries`), invalid non-empty entries are an error.
+fn parse_allowed_hosts(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let host = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        let bare = host.strip_prefix("*.").unwrap_or(&host);
+        if bare.is_empty()
+            || host.contains(':')
+            || host.contains(char::is_whitespace)
+            || !valid_host(bare)
+        {
+            return Err(format!(
+                "SIGNBRIDGE_ALLOWED_HOSTS 含不合法主机名 {entry:?}，请修正后重启"
+            ));
+        }
+        out.push(host);
+    }
+    Ok(out)
+}
+
+/// Validate the trust-related env lists at startup so an invalid
+/// value is a clear boot-time config error instead of a panic or a
+/// surprise on the first request. Empty entries are fine.
+pub fn validate_env_cidrs() -> Result<(), String> {
+    for env in ["SIGNBRIDGE_TRUSTED_PROXIES", "SIGNBRIDGE_MANAGEMENT_CIDRS"] {
+        if let Ok(raw) = std::env::var(env) {
+            if !raw.trim().is_empty() {
+                parse_cidr_entries(env, &raw)?;
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("SIGNBRIDGE_ALLOWED_HOSTS") {
+        if !raw.trim().is_empty() {
+            parse_allowed_hosts(&raw)?;
+        }
+    }
+    // Prime the lazy lists so first-request behaviour matches.
     let _ = trusted_proxies();
     let _ = management_cidrs();
     let _ = allowed_management_hosts();
+    Ok(())
 }
 
 /// Host names allowed to use the ambient management channel in
@@ -324,27 +385,18 @@ pub fn validate_env_cidrs() {
 /// allowlists the name here.
 fn allowed_management_hosts() -> &'static Vec<String> {
     static LIST: OnceLock<Vec<String>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        match std::env::var("SIGNBRIDGE_ALLOWED_HOSTS") {
-            Ok(raw) if !raw.trim().is_empty() => raw
-                .split(',')
-                .map(|entry| {
-                    let host = entry.trim().trim_end_matches('.').to_ascii_lowercase();
-                    let bare = host.strip_prefix("*.").unwrap_or(&host);
-                    if bare.is_empty()
-                        || host.contains(':')
-                        || host.contains(char::is_whitespace)
-                        || !valid_host(bare)
-                    {
-                        panic!(
-                            "SIGNBRIDGE_ALLOWED_HOSTS 含不合法主机名 {entry:?}，请修正后重启"
-                        );
-                    }
-                    host
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
+    LIST.get_or_init(|| match std::env::var("SIGNBRIDGE_ALLOWED_HOSTS") {
+        Ok(raw) if !raw.trim().is_empty() => match parse_allowed_hosts(&raw) {
+            Ok(list) => list,
+            Err(e) => {
+                // Startup validation normally rejects this before
+                // serving; lazily, fail closed (allow no extra
+                // host) instead of panicking mid-request.
+                tracing::error!("{e}；已按不放行任何额外主机名处理");
+                Vec::new()
+            }
+        },
+        _ => Vec::new(),
     })
 }
 
@@ -841,6 +893,31 @@ pub fn validate_device_ip(raw: &str) -> Result<IpAddr, String> {
 
 /// Addresses a server-side fetch must never reach, whatever name
 /// resolved to them.
+/// True when a DNS answer for an anisette hostname points at
+/// private/loopback/CGNAT/ULA/metadata/blocked space (rebinding
+/// SSRF). Shared by URL validation and the anisette proxy's
+/// connect-time resolver, so the address checked is the address
+/// dialed.
+pub(crate) fn anisette_resolved_ip_forbidden(ip: IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    let private = match ip {
+        // is_private() misses CGNAT 100.64.0.0/10 — the tailnet
+        // range — so a hostname resolving there reached tailnet
+        // devices despite the SSRF guard.
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    private
+        || ip_is_blocked(ip)
+        || METADATA_IPS
+            .iter()
+            .any(|m| m.parse::<IpAddr>().map(normalize_ip).ok() == Some(ip))
+}
+
 fn ip_is_blocked(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => {
@@ -893,23 +970,7 @@ pub async fn validate_anisette_url_resolved(raw: &str) -> Result<String, String>
         return Err("Anisette 地址域名无解析结果".into());
     }
     for ip in &addrs {
-        let private = match ip {
-            // is_private() misses CGNAT 100.64.0.0/10 — the
-            // tailnet range — so a hostname resolving there
-            // reached tailnet devices despite the SSRF guard.
-            IpAddr::V4(v4) => {
-                v4.is_private()
-                    || v4.is_loopback()
-                    || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
-            }
-            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-        };
-        if private
-            || ip_is_blocked(*ip)
-            || METADATA_IPS
-                .iter()
-                .any(|m| m.parse::<IpAddr>().map(normalize_ip).ok() == Some(*ip))
-        {
+        if anisette_resolved_ip_forbidden(*ip) {
             return Err(format!(
                 "Anisette 地址域名解析到内网/元数据地址（{ip}），拒绝使用"
             ));
@@ -2441,6 +2502,108 @@ mod tests {
         let d = format!("{uniq}:d");
         assert!(!rate_limit_reserve_pair(&d, 0, 600, &c, 1, 600));
         assert!(rate_limit_check(&d, 1, 600));
+    }
+
+    #[test]
+    fn allowed_hosts_parse_tolerates_empty_entries() {
+        // Trailing comma / doubled commas / blank entries used to
+        // panic the process; they are punctuation, not hosts.
+        assert_eq!(
+            parse_allowed_hosts("example.com,").unwrap(),
+            vec!["example.com"]
+        );
+        assert_eq!(
+            parse_allowed_hosts(" , *.Example.COM. ,, other.test ,").unwrap(),
+            vec!["*.example.com", "other.test"]
+        );
+        assert_eq!(parse_allowed_hosts(",,,").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_allowed_hosts("").unwrap(), Vec::<String>::new());
+        // A genuinely invalid entry is a clear error, not a panic
+        // and not silently dropped.
+        assert!(parse_allowed_hosts("example.com,bad host!").is_err());
+        assert!(parse_allowed_hosts("example.com:8080").is_err());
+        assert!(parse_allowed_hosts("*.").is_err());
+    }
+
+    #[test]
+    fn cidr_parse_tolerates_empty_entries() {
+        assert_eq!(
+            parse_cidr_entries("X", "127.0.0.0/8,").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            parse_cidr_entries("X", " , 10.0.0.0/8 ,, ::1/128 ").unwrap().len(),
+            2
+        );
+        assert_eq!(parse_cidr_entries("X", ",,,").unwrap().len(), 0);
+        assert!(parse_cidr_entries("X", "10.0.0.0/8,not-a-cidr").is_err());
+        assert!(parse_cidr_entries("X", "10.0.0.0/99").is_err());
+    }
+
+    #[test]
+    fn rate_limit_reserve_pair_capacity_rejection_consumes_neither() {
+        // Drive the in-memory core with a tiny capacity: a shard
+        // with no room for BOTH new buckets must reject without
+        // consuming either (the old sequential reserve consumed
+        // the first bucket, then failed on capacity).
+        let now_ts = 1_800_000_000i64;
+        let mut shards: Vec<ShardMap> =
+            (0..RATE_LIMIT_SHARDS).map(|_| HashMap::new()).collect();
+        // Two keys in the same shard need two slots there.
+        let a = "pair-capacity-a".to_string();
+        let mut b = String::new();
+        for i in 0..10_000 {
+            let candidate = format!("pair-capacity-b-{i}");
+            if shard_index(&candidate) == shard_index(&a) {
+                b = candidate;
+                break;
+            }
+        }
+        assert!(!b.is_empty());
+        let mut maps: Vec<&mut ShardMap> = shards.iter_mut().collect();
+        // Capacity 1 < 2 needed in that shard: reject, write nothing.
+        assert!(!rate_limit_reserve_pair_in(
+            &mut maps, &a, 5, 600, &b, 5, 600, now_ts, 1
+        ));
+        assert!(maps.iter().all(|m| m.is_empty()));
+        // Capacity 2 admits both exactly once.
+        assert!(rate_limit_reserve_pair_in(
+            &mut maps, &a, 5, 600, &b, 5, 600, now_ts, 2
+        ));
+        assert_eq!(maps[shard_index(&a)][&a].stamps.len(), 1);
+        assert_eq!(maps[shard_index(&b)][&b].stamps.len(), 1);
+    }
+
+    #[test]
+    fn rate_limit_reserve_pair_concurrent_never_overshoots() {
+        // Many threads racing the same pair: exactly `max`
+        // admissions total, and both buckets end with exactly
+        // `max` stamps (no half-consumed pair under contention).
+        let uniq = format!("test-pair-conc-{}-{}", std::process::id(), now());
+        let a = format!("{uniq}:a");
+        let b = format!("{uniq}:b");
+        let max = 10usize;
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let (a, b, admitted) = (a.clone(), b.clone(), admitted.clone());
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    if rate_limit_reserve_pair(&a, max, 600, &b, max, 600) {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), max);
+        for key in [&a, &b] {
+            let (_, shard) = shard_for(key);
+            let map = shard.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(map[key].stamps.len(), max, "bucket {key}");
+        }
     }
 
     #[test]

@@ -825,7 +825,13 @@ pub async fn build_anisette_provider_with_identity(
     identity: Option<&LoginIdentity>,
     crypto: &Crypto,
 ) -> anyhow::Result<RemoteV3AnisetteProvider> {
-    crate::server::auth::validate_anisette_url_resolved(anisette_url)
+    // Point the provider at our loopback redirect-guard proxy
+    // instead of the upstream directly: isideload's client follows
+    // redirects by default, so a malicious/compromised anisette
+    // server could bounce /v3/get_headers (adi_pb included) into
+    // internal services. The proxy validates the URL, refuses
+    // redirects, and re-validates DNS at connect time.
+    let proxied_url = crate::server::anisette_proxy::proxied_anisette_url(anisette_url)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     let prefix = account_storage_prefix(apple_id);
@@ -833,7 +839,7 @@ pub async fn build_anisette_provider_with_identity(
         .await
         .map_err(|e| anyhow::anyhow!("Anisette storage load failed: {e}"))?;
 
-    let provider = RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage), "0".to_string())
+    let provider = RemoteV3AnisetteProvider::new(&proxied_url, Box::new(storage), "0".to_string())
         .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))?;
     Ok(match identity {
         Some(id) => provider.set_client_info_override(Some(

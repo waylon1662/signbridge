@@ -2216,6 +2216,7 @@ dependencies = [
  "chrono",
  "console_error_panic_hook",
  "futures-core",
+ "futures-util",
  "hex",
  "idevice",
  "isideload",
@@ -2227,6 +2228,7 @@ dependencies = [
  "mdns-sd",
  "plist",
  "rand 0.8.6",
+ "reqwest",
  "rootcause",
  "rustls",
  "serde",
@@ -2235,6 +2237,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "toml 0.8.23",
  "tracing",
@@ -2242,6 +2245,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "web-sys",
+ "webpki-roots 1.0.11",
  "zip 2.4.2",
 ]
 

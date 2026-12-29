@@ -171,13 +171,116 @@ impl DbStorage {
         format!("{}/{}", self.prefix, key)
     }
 
-    /// Synchronous DB write via the shared blocking pool, bounded by
-    /// a timeout instead of an unbounded thread join.
+    fn store_inner(
+        &self,
+        key: &str,
+        value: &str,
+        timeout: Duration,
+    ) -> Result<(), rootcause::Report> {
+        let scoped = self.scoped_key(key);
+        // Write through first: a failed DB write must not leave the
+        // cache claiming a value that was never persisted.
+        let result = self.write_through(&scoped, Some(value), timeout)?;
+        match result.outcome {
+            WriteOutcome::Applied(true) => {}
+            WriteOutcome::Applied(false) | WriteOutcome::Skipped => {
+                // Superseded/evicted while queued or executing: the
+                // value was NOT persisted (or was undone). Reporting
+                // success would let provisioning continue on state a
+                // delete already removed.
+                return Err(rootcause::report!(
+                    "DbStorage store superseded by a newer delete/evict"
+                ));
+            }
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.version_of(&scoped) == result.version
+            && cache.generation == result.generation
+        {
+            cache.values.insert(scoped, value.to_string());
+            return Ok(());
+        }
+        // Version/generation moved after the write's post-check
+        // (e.g. account deletion evicted + direct-SQL-deleted the
+        // row while this store was finishing). Success is only
+        // truthful if the row still holds exactly this write.
+        drop(cache);
+        match self.read_raw(&scoped) {
+            Ok(raw) if raw.as_deref() == result.encoded.as_deref() => Ok(()),
+            _ => Err(rootcause::report!(
+                "DbStorage store superseded by a newer delete/evict"
+            )),
+        }
+    }
+
+    fn delete_inner(
+        &self,
+        key: &str,
+        timeout: Duration,
+    ) -> Result<bool, rootcause::Report> {
+        let scoped = self.scoped_key(key);
+        let cache_had = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.values.contains_key(&scoped)
+        };
+        let result = self.write_through(&scoped, None, timeout)?;
+        let existed = match result.outcome {
+            WriteOutcome::Applied(existed) => existed || cache_had,
+            WriteOutcome::Skipped => {
+                // Superseded before executing: success only if the
+                // row is actually gone (the newer mutation removed
+                // it); a surviving row means this delete did NOT
+                // happen and must not report Ok(false) as if the
+                // secret were gone.
+                match self.read_raw(&scoped) {
+                    Ok(None) => return Ok(true),
+                    _ => {
+                        return Err(rootcause::report!(
+                            "DbStorage delete superseded; value still present"
+                        ))
+                    }
+                }
+            }
+        };
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.version_of(&scoped) == result.version
+            && cache.generation == result.generation
+        {
+            cache.values.remove(&scoped);
+            return Ok(existed);
+        }
+        // Moved after the post-check: verify the end state before
+        // claiming the delete happened.
+        drop(cache);
+        match self.read_raw(&scoped) {
+            Ok(None) => Ok(existed),
+            _ => Err(rootcause::report!(
+                "DbStorage delete superseded; value still present"
+            )),
+        }
+    }
+
+    /// Synchronous DB write via the shared blocking pool, bounded
+    /// by a timeout instead of an unbounded thread join.
+    ///
+    /// Timeout semantics (the caller must never be told "failed"
+    /// while the value sits readable in the DB, nor "ok" for a
+    /// write that never landed): on timeout the version is bumped
+    /// (a still-queued job will skip; a job mid-SQL undoes itself
+    /// at its post-check), then a reconcile job queued FIFO behind
+    /// the write reads the DB truth. If the write did land (reply
+    /// lost after the post-check), the caller gets success with
+    /// the cache backfilled; if it did not, the caller gets the
+    /// error and no readable residue remains. Only if reconcile
+    /// itself cannot run in time does this fall back to a
+    /// background conditional cleanup (store) / delete retry,
+    /// with the error saying the outcome was unknown.
     fn write_through(
         &self,
         key: &str,
         value: Option<&str>,
-    ) -> Result<(bool, u64, u64), rootcause::Report> {
+        timeout: Duration,
+    ) -> Result<WriteResult, rootcause::Report> {
         let encoded = value.map(|v| encode_value(&self.crypto, key, v));
         // Bump first: any older queued job for this key is now
         // stale and will skip its SQL when it finally runs.
@@ -185,38 +288,147 @@ impl DbStorage {
             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump(key)
         };
-        let done = match run_blocking(
+        let outcome = run_blocking(
             self.pool.clone(),
             key.to_string(),
-            encoded,
+            encoded.clone(),
             self.cache.clone(),
             version,
             generation,
-        ) {
-            Ok(done) => done,
-            Err(e) => {
-                // Uncertain outcome (timeout / queue full): the
-                // queued job may not have run yet. Bump the version
-                // so it can never land after this error was
-                // reported, and evict the cached value so the next
-                // retrieve re-reads the DB truth instead of serving
-                // a value whose persistence is unknown. A job
-                // already executing its SQL cannot be cancelled;
-                // its post-write recheck (run_blocking) undoes it
-                // when it observes this version bump.
+            timeout,
+        );
+        match outcome {
+            Ok(outcome) => Ok(WriteResult {
+                outcome,
+                version,
+                generation,
+                encoded,
+            }),
+            Err(BlockingError::NotQueued) => {
+                // The job never queued, so nothing can land later.
                 let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                 guard.bump(key);
                 guard.values.remove(key);
-                return Err(e);
+                Err(rootcause::report!(
+                    "DbStorage blocking pool unavailable or full"
+                ))
             }
-        };
-        Ok((done, version, generation))
+            Err(BlockingError::Failed(message)) => {
+                let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                guard.bump(key);
+                guard.values.remove(key);
+                drop(guard);
+                if message.starts_with(UNDO_FAILED_MARKER) {
+                    // The superseded store's undo exhausted its
+                    // retries; schedule the conditional cleanup in
+                    // the background so no readable residue stays.
+                    if let Some(enc) = &encoded {
+                        schedule_conditional_undo(
+                            self.pool.clone(),
+                            key.to_string(),
+                            enc.clone(),
+                        );
+                    }
+                    return Err(rootcause::report!(
+                        "DbStorage store superseded and undo failed; background cleanup scheduled"
+                    ));
+                }
+                Err(rootcause::report!("DbStorage operation failed: {message}"))
+            }
+            Err(BlockingError::TimedOut) => {
+                // Invalidate first: queued job skips, mid-SQL job
+                // undoes at post-check. Evict cache so retrieve
+                // re-reads DB truth meanwhile.
+                let (bumped_version, bumped_generation) = {
+                    let mut guard =
+                        self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                    let bumped = guard.bump(key);
+                    guard.values.remove(key);
+                    bumped
+                };
+                // Reconcile FIFO behind the write job: by the time
+                // it runs, the write has fully finished (landed,
+                // skipped, or undone), so its read is the truth.
+                let reconcile = run_blocking_query(
+                    self.pool.clone(),
+                    timeout,
+                    {
+                        let key = key.to_string();
+                        move |pool| async move {
+                            sqlx::query_scalar::<_, String>(
+                                "SELECT value FROM sideload_storage WHERE key = ?",
+                            )
+                            .bind(&key)
+                            .fetch_optional(&pool)
+                            .await
+                            .map_err(|e| format!("sqlx: {e}"))
+                        }
+                    },
+                );
+                match reconcile {
+                    Ok(raw) => {
+                        let landed = match &encoded {
+                            // Store: exactly this write is present
+                            // (encoded values carry a random nonce,
+                            // so equality means our write).
+                            Some(enc) => raw.as_deref() == Some(enc.as_str()),
+                            // Delete: row absent = delete achieved.
+                            None => raw.is_none(),
+                        };
+                        if landed {
+                            if let Some(plain) = value {
+                                let mut guard = self
+                                    .cache
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if guard.version_of(key) == bumped_version
+                                    && guard.generation == bumped_generation
+                                {
+                                    guard
+                                        .values
+                                        .insert(key.to_string(), plain.to_string());
+                                }
+                            }
+                            Ok(WriteResult {
+                                outcome: WriteOutcome::Applied(true),
+                                version: bumped_version,
+                                generation: bumped_generation,
+                                encoded,
+                            })
+                        } else {
+                            Err(rootcause::report!(
+                                "DbStorage operation timed out and did not persist"
+                            ))
+                        }
+                    }
+                    Err(_) => {
+                        // Worker wedged past both waits: hand the
+                        // end-state enforcement to a background
+                        // retry and report the unknown outcome
+                        // explicitly instead of a clean failure.
+                        match &encoded {
+                            Some(enc) => schedule_conditional_undo(
+                                self.pool.clone(),
+                                key.to_string(),
+                                enc.clone(),
+                            ),
+                            None => schedule_delete_retry(
+                                self.pool.clone(),
+                                key.to_string(),
+                            ),
+                        }
+                        Err(rootcause::report!(
+                            "DbStorage operation timed out; outcome unknown, background reconciliation scheduled"
+                        ))
+                    }
+                }
+            }
+        }
     }
 
-    fn read_through(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
-        let pool = self.pool.clone();
+    fn read_raw(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
         let key_owned = key.to_string();
-        let raw = run_blocking_query(pool, move |pool| async move {
+        run_blocking_query(self.pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
             sqlx::query_scalar::<_, String>(
                 "SELECT value FROM sideload_storage WHERE key = ?",
             )
@@ -224,88 +436,261 @@ impl DbStorage {
             .fetch_optional(&pool)
             .await
             .map_err(|e| format!("sqlx: {e}"))
-        })?;
+        })
+        .map_err(|e| rootcause::report!("DbStorage read failed: {}", e.describe()))
+    }
+
+    fn read_through(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
+        let raw = self.read_raw(key)?;
         Ok(raw.and_then(|v| decode_value(&self.crypto, key, &v)))
     }
 }
 
-type BlockingJob = Box<dyn FnOnce() + Send>;
+const BLOCKING_TIMEOUT: Duration = Duration::from_secs(10);
+const UNDO_FAILED_MARKER: &str = "sb-undo-failed:";
 
-fn blocking_sender() -> &'static std::sync::mpsc::SyncSender<BlockingJob> {
-    static SENDER: OnceLock<std::sync::mpsc::SyncSender<BlockingJob>> = OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteOutcome {
+    /// SQL executed; payload is rows-affected > 0 (store: written,
+    /// delete: a row existed).
+    Applied(bool),
+    /// Superseded/evicted before or during execution; a store was
+    /// skipped or undone, a delete was skipped.
+    Skipped,
+}
+
+struct WriteResult {
+    outcome: WriteOutcome,
+    version: u64,
+    generation: u64,
+    encoded: Option<String>,
+}
+
+#[derive(Debug)]
+enum BlockingError {
+    /// Queue full/unavailable: the job definitely never ran.
+    NotQueued,
+    /// No reply within the timeout: the job may still run or may
+    /// have landed; caller must reconcile.
+    TimedOut,
+    /// The job ran and reported a definite failure.
+    Failed(String),
+}
+
+impl BlockingError {
+    fn describe(&self) -> String {
+        match self {
+            BlockingError::NotQueued => "blocking pool unavailable or full".into(),
+            BlockingError::TimedOut => "operation timed out".into(),
+            BlockingError::Failed(m) => m.clone(),
+        }
+    }
+}
+
+/// Background conditional cleanup of one exact encoded value
+/// (delete only while the row still holds it, so a newer value is
+/// never removed). Retries enqueue + SQL bounded; logs if it
+/// ultimately cannot run.
+fn schedule_conditional_undo(pool: SqlitePool, key: String, encoded: String) {
+    std::thread::spawn(move || {
+        for attempt in 0..30u32 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let key = key.clone();
+            let encoded = encoded.clone();
+            let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
+                sqlx::query(
+                    "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
+                )
+                .bind(&key)
+                .bind(&encoded)
+                .execute(&pool)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("sqlx: {e}"))
+            });
+            if result.is_ok() {
+                return;
+            }
+        }
+        tracing::error!(
+            "DbStorage background undo for {} gave up; a superseded value may remain",
+            crate::server::auth::mask_tail(&key)
+        );
+    });
+}
+
+/// Background delete retry for a delete whose outcome timed out
+/// twice: reaching the deleted end state late is the fail-safe
+/// direction for secret material, and the caller was told the
+/// outcome was unknown.
+fn schedule_delete_retry(pool: SqlitePool, key: String) {
+    std::thread::spawn(move || {
+        for attempt in 0..30u32 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let key = key.clone();
+            let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
+                sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
+                    .bind(&key)
+                    .execute(&pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("sqlx: {e}"))
+            });
+            if result.is_ok() {
+                return;
+            }
+        }
+        tracing::error!(
+            "DbStorage background delete for {} gave up",
+            crate::server::auth::mask_tail(&key)
+        );
+    });
+}
+
+type BlockingJob =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+fn blocking_sender() -> &'static tokio::sync::mpsc::Sender<BlockingJob> {
+    static SENDER: OnceLock<tokio::sync::mpsc::Sender<BlockingJob>> = OnceLock::new();
     SENDER.get_or_init(|| {
         // Bounded: a stuck worker must not accumulate an
         // unbounded queue of jobs holding secret values.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<BlockingJob>(64);
-        let rx = Arc::new(Mutex::new(rx));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<BlockingJob>(64);
         // One worker: FIFO order means a later delete always
-        // runs after (and beats) an earlier store.
-        for i in 0..1 {
-            let rx = rx.clone();
-            std::thread::Builder::new()
-                .name(format!("sb-storage-{i}"))
-                .spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(e) => {
-                            tracing::error!("storage worker runtime failed: {e}");
-                            return;
-                        }
-                    };
-                    loop {
-                        let job = {
-                            let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.recv()
-                        };
-                        match job {
-                            Ok(job) => {
-                                // Jobs block_on internally via the
-                                // runtime handle passed through TLS.
-                                RUNTIME.with(|cell| {
-                                    *cell.borrow_mut() = Some(rt.handle().clone())
-                                });
-                                job();
-                            }
-                            Err(_) => break,
+        // runs after (and beats) an earlier store. The worker
+        // runtime drives the loop itself (instead of block_on per
+        // job from a blocking recv): sqlx spawns connection-return
+        // tasks on the runtime that checked the connection out,
+        // and those tasks must run between jobs or the pool
+        // exhausts after max_connections writes and every later
+        // store wedges on acquire.
+        std::thread::Builder::new()
+            .name("sb-storage-0".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        tracing::error!("storage worker runtime failed: {e}");
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    while let Some(job) = rx.recv().await {
+                        // A panicking job must not kill the sole
+                        // storage worker: every later store/delete
+                        // would time out.
+                        if futures_util::FutureExt::catch_unwind(
+                            std::panic::AssertUnwindSafe(job),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tracing::error!(
+                                "storage worker job panicked; worker continues"
+                            );
                         }
                     }
-                })
-                .expect("spawn storage worker");
-        }
+                });
+            })
+            .expect("spawn storage worker");
         tx
     })
 }
 
-thread_local! {
-    static RUNTIME: std::cell::RefCell<Option<tokio::runtime::Handle>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn run_blocking_query<T, F, Fut>(pool: SqlitePool, f: F) -> Result<T, rootcause::Report>
+fn run_blocking_query<T, F, Fut>(
+    pool: SqlitePool,
+    timeout: Duration,
+    f: F,
+) -> Result<T, BlockingError>
 where
     T: Send + 'static,
     F: FnOnce(SqlitePool) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
 {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<T, String>>();
-    let job: BlockingJob = Box::new(move || {
-        let handle = RUNTIME.with(|cell| cell.borrow().clone());
-        let result = match handle {
-            Some(handle) => handle.block_on(f(pool)),
-            None => Err("storage worker has no runtime".to_string()),
-        };
+    let job: BlockingJob = Box::pin(async move {
+        let result = f(pool).await;
         let _ = reply_tx.send(result);
     });
     blocking_sender()
         .try_send(job)
-        .map_err(|_| rootcause::report!("DbStorage blocking pool unavailable or full"))?;
-    match reply_rx.recv_timeout(Duration::from_secs(10)) {
+        .map_err(|_| BlockingError::NotQueued)?;
+    match reply_rx.recv_timeout(timeout) {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(rootcause::report!("DbStorage operation failed: {e}")),
-        Err(_) => Err(rootcause::report!("DbStorage operation timed out")),
+        Ok(Err(e)) => Err(BlockingError::Failed(e)),
+        Err(_) => Err(BlockingError::TimedOut),
+    }
+}
+
+/// Test-only fault injection: deterministic delay points inside
+/// the write job and forced undo failures, so timeout/supersede
+/// windows are exercised without flaky sleeps racing real SQL.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DelayPoint {
+        /// After the write SQL, before the post-write recheck.
+        AfterSql,
+        /// After the post-write recheck passes, before replying.
+        AfterPostCheck,
+    }
+
+    static DELAY: Mutex<Option<(DelayPoint, Duration)>> = Mutex::new(None);
+    static UNDO_FAILURES: AtomicUsize = AtomicUsize::new(0);
+    /// Serializes hook-using tests: hooks are process-global and
+    /// the storage worker is shared.
+    pub static HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+    pub fn set_delay(point: DelayPoint, delay: Duration) {
+        *DELAY.lock().unwrap_or_else(|p| p.into_inner()) = Some((point, delay));
+    }
+
+    pub fn maybe_delay(point: DelayPoint) {
+        let delay = {
+            let mut guard = DELAY.lock().unwrap_or_else(|p| p.into_inner());
+            match *guard {
+                Some((p, d)) if p == point => {
+                    *guard = None;
+                    Some(d)
+                }
+                _ => None,
+            }
+        };
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
+
+    pub fn set_undo_failures(n: usize) {
+        UNDO_FAILURES.store(n, Ordering::SeqCst);
+    }
+
+    pub fn undo_should_fail() -> bool {
+        UNDO_FAILURES
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                if n > 0 {
+                    Some(n - 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+
+    pub fn clear() {
+        *DELAY.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        UNDO_FAILURES.store(0, Ordering::SeqCst);
     }
 }
 
@@ -316,15 +701,16 @@ fn run_blocking(
     cache: Arc<Mutex<SharedCache>>,
     version: u64,
     generation: u64,
-) -> Result<bool, rootcause::Report> {
-    run_blocking_query(pool, move |pool| async move {
+    timeout: Duration,
+) -> Result<WriteOutcome, BlockingError> {
+    run_blocking_query(pool, timeout, move |pool| async move {
         {
             let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
             if guard.generation != generation || guard.version_of(&key) != version {
                 // Superseded (or evicted) while queued: skip SQL
                 // so a timed-out store cannot resurrect a token
                 // a newer delete already removed.
-                return Ok(false);
+                return Ok(WriteOutcome::Skipped);
             }
         }
         let written_value = value.clone();
@@ -346,6 +732,8 @@ fn run_blocking(
                 .map(|r| r.rows_affected() > 0)
         }
         .map_err(|e| format!("sqlx: {e}"))?;
+        #[cfg(test)]
+        test_hooks::maybe_delay(test_hooks::DelayPoint::AfterSql);
         // Post-write recheck: the pre-write check and the SQL are
         // not atomic against a direct-SQL delete + cache evict
         // (account deletion) or a timeout invalidation landing in
@@ -360,42 +748,53 @@ fn run_blocking(
         };
         if superseded {
             if let Some(v) = written_value {
-                let _ = sqlx::query(
-                    "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
-                )
-                .bind(&key)
-                .bind(&v)
-                .execute(&pool)
-                .await;
+                // Undo with bounded retries; failure is reported
+                // (marker) so the caller schedules background
+                // conditional cleanup instead of the residue being
+                // silently ignored.
+                let mut last_err = String::new();
+                let mut undone = false;
+                for attempt in 0..3u32 {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(
+                            50 * u64::from(attempt),
+                        ));
+                    }
+                    #[cfg(test)]
+                    if test_hooks::undo_should_fail() {
+                        last_err = "injected undo failure".to_string();
+                        continue;
+                    }
+                    match sqlx::query(
+                        "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
+                    )
+                    .bind(&key)
+                    .bind(&v)
+                    .execute(&pool)
+                    .await
+                    {
+                        Ok(_) => {
+                            undone = true;
+                            break;
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                if !undone {
+                    return Err(format!("{UNDO_FAILED_MARKER}{last_err}"));
+                }
             }
-            return Ok(false);
+            return Ok(WriteOutcome::Skipped);
         }
-        Ok(result)
+        #[cfg(test)]
+        test_hooks::maybe_delay(test_hooks::DelayPoint::AfterPostCheck);
+        Ok(WriteOutcome::Applied(result))
     })
 }
 
 impl SideloadingStorage for DbStorage {
     fn store(&self, key: &str, value: &str) -> Result<(), rootcause::Report> {
-        let scoped = self.scoped_key(key);
-        // Write through first: a failed DB write must not leave the
-        // cache claiming a value that was never persisted.
-        let (done, version, generation) = self.write_through(&scoped, Some(value))?;
-        if !done {
-            // Superseded/evicted while queued or executing: the
-            // value was NOT persisted (or was undone). Reporting
-            // success would let provisioning continue on state a
-            // delete already removed.
-            return Err(rootcause::report!(
-                "DbStorage store superseded by a newer delete/evict"
-            ));
-        }
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        // Generation too: an evict during the write must not be
-        // undone by this cache backfill.
-        if cache.version_of(&scoped) == version && cache.generation == generation {
-            cache.values.insert(scoped, value.to_string());
-        }
-        Ok(())
+        self.store_inner(key, value, BLOCKING_TIMEOUT)
     }
 
     fn retrieve(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
@@ -429,15 +828,7 @@ impl SideloadingStorage for DbStorage {
     }
 
     fn delete(&self, key: &str) -> Result<bool, rootcause::Report> {
-        let scoped = self.scoped_key(key);
-        let (existed_in_db, version, generation) = self.write_through(&scoped, None)?;
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = if cache.version_of(&scoped) == version && cache.generation == generation {
-            cache.values.remove(&scoped).is_some()
-        } else {
-            false
-        };
-        Ok(removed || existed_in_db)
+        self.delete_inner(key, BLOCKING_TIMEOUT)
     }
 }
 
@@ -456,10 +847,17 @@ mod tests {
             prefix
         ));
         let _ = std::fs::remove_file(&path);
-        let url = format!("sqlite://{}?mode=rwc", path.display());
+        // WAL + busy timeout like the production pool
+        // (db::create_pool): concurrent store/delete/evict must
+        // queue briefly, not wedge on journal-mode locking.
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(4)
-            .connect(&url)
+            .connect_with(opts.clone())
             .await
             .unwrap();
         sqlx::query(
@@ -474,7 +872,8 @@ mod tests {
         // not promptly reusable by this runtime's pool.
         let storage_pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(8)
-            .connect(&url)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_with(opts)
             .await
             .unwrap();
         let storage = DbStorage::load(storage_pool, prefix, &crypto)
@@ -489,6 +888,12 @@ mod tests {
     // would deadlock against itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn db_storage_write_semantics() {
+        // Serialize with hook tests: the shared worker + global
+        // fault-injection hooks must not leak across tests.
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
         let prefix = format!("testprefix{}", std::process::id());
         let (pool, storage) = test_storage(&prefix).await;
         // Store is write-through: DB holds ciphertext, retrieve
@@ -526,5 +931,301 @@ mod tests {
             .unwrap();
         evict_storage_cache(&prefix);
         assert_eq!(storage.retrieve("xcode").unwrap(), None);
+    }
+
+    fn unique_prefix(tag: &str) -> String {
+        format!("{tag}{}", uuid::Uuid::new_v4().simple())
+    }
+
+    async fn db_count(pool: &SqlitePool, prefix: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sideload_storage WHERE key LIKE ?")
+            .bind(format!("{prefix}/%"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Occupy the single storage worker until released, so the
+    /// next job deterministically stays queued.
+    fn occupy_worker() -> tokio::sync::oneshot::Sender<()> {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        blocking_sender()
+            .try_send(Box::pin(async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            }))
+            .unwrap();
+        started_rx.recv().unwrap();
+        release_tx
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_queued_store_timeout_leaves_no_residue() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("qtimeout");
+        let (pool, storage) = test_storage(&prefix).await;
+        let release = occupy_worker();
+        // Store queues behind the occupied worker and times out;
+        // reconcile queues behind the store. Releasing the worker
+        // lets the store observe its invalidation and skip, then
+        // reconcile confirms nothing persisted.
+        let storage2 = DbStorage {
+            prefix: storage.prefix.clone(),
+            pool: storage.pool.clone(),
+            crypto: storage.crypto.clone(),
+            cache: storage.cache.clone(),
+        };
+        let handle = std::thread::spawn(move || {
+            storage2.store_inner("k", "secret", Duration::from_millis(300))
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        drop(release);
+        let result = handle.join().unwrap();
+        assert!(result.is_err(), "timed-out queued store must fail");
+        assert_eq!(db_count(&pool, &prefix).await, 0, "no readable residue");
+        assert_eq!(storage.retrieve("k").unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_postcheck_timeout_undoes_write() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("postcheck");
+        let (pool, storage) = test_storage(&prefix).await;
+        // SQL lands, then the job pauses before its post-check;
+        // the caller times out and invalidates, so the post-check
+        // must undo the landed write.
+        test_hooks::set_delay(
+            test_hooks::DelayPoint::AfterSql,
+            Duration::from_millis(700),
+        );
+        let result = storage.store_inner("k", "secret", Duration::from_millis(250));
+        assert!(result.is_err(), "caller was told it failed");
+        // Undo (in-job or background) removes the residue.
+        for _ in 0..50 {
+            if db_count(&pool, &prefix).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(db_count(&pool, &prefix).await, 0, "no readable residue");
+        assert_eq!(storage.retrieve("k").unwrap(), None);
+        test_hooks::clear();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_lost_reply_reports_persisted() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("lostreply");
+        let (pool, storage) = test_storage(&prefix).await;
+        // Write + post-check complete, reply delayed past the
+        // caller timeout: reconcile must report the truth —
+        // persisted — instead of a false failure with a readable
+        // value left behind.
+        test_hooks::set_delay(
+            test_hooks::DelayPoint::AfterPostCheck,
+            Duration::from_millis(500),
+        );
+        let result = storage.store_inner("k", "secret", Duration::from_millis(400));
+        assert!(result.is_ok(), "landed write reports success: {result:?}");
+        assert_eq!(db_count(&pool, &prefix).await, 1);
+        assert_eq!(storage.retrieve("k").unwrap().as_deref(), Some("secret"));
+        test_hooks::clear();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_undo_retries_then_background_cleanup() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("undoretry");
+        let (pool, storage) = test_storage(&prefix).await;
+        // Undo fails twice, succeeds on the in-job retry.
+        test_hooks::set_undo_failures(2);
+        test_hooks::set_delay(
+            test_hooks::DelayPoint::AfterSql,
+            Duration::from_millis(700),
+        );
+        let result = storage.store_inner("k", "secret", Duration::from_millis(250));
+        assert!(result.is_err());
+        for _ in 0..50 {
+            if db_count(&pool, &prefix).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(db_count(&pool, &prefix).await, 0, "undo retry cleaned up");
+
+        // Undo fails past all in-job retries: the failure is
+        // reported (not ignored) and background conditional
+        // cleanup removes the residue.
+        test_hooks::set_undo_failures(10);
+        test_hooks::set_delay(
+            test_hooks::DelayPoint::AfterSql,
+            Duration::from_millis(700),
+        );
+        let result = storage.store_inner("k2", "secret2", Duration::from_millis(250));
+        assert!(result.is_err());
+        for _ in 0..80 {
+            if db_count(&pool, &prefix).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            db_count(&pool, &prefix).await,
+            0,
+            "background cleanup removed residue"
+        );
+        test_hooks::clear();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_evict_after_write_is_not_false_success() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("evictafter");
+        let (pool, storage) = test_storage(&prefix).await;
+        // Store passes its post-check, then account deletion
+        // evicts + direct-SQL-deletes before store() returns:
+        // reporting Ok would be a false success.
+        test_hooks::set_delay(
+            test_hooks::DelayPoint::AfterPostCheck,
+            Duration::from_millis(600),
+        );
+        let storage2 = DbStorage {
+            prefix: storage.prefix.clone(),
+            pool: storage.pool.clone(),
+            crypto: storage.crypto.clone(),
+            cache: storage.cache.clone(),
+        };
+        let handle = std::thread::spawn(move || {
+            storage2.store_inner("k", "secret", Duration::from_secs(5))
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sqlx::query("DELETE FROM sideload_storage WHERE key LIKE ?")
+            .bind(format!("{prefix}/%"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        evict_storage_cache(&prefix);
+        let result = handle.join().unwrap();
+        assert!(result.is_err(), "evicted store must not report success");
+        assert_eq!(storage.retrieve("k").unwrap(), None);
+        test_hooks::clear();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_superseded_delete_reports_error_row_intact() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("delsuper");
+        let (pool, storage) = test_storage(&prefix).await;
+        storage.store("k", "secret").unwrap();
+        // Queue the delete behind an occupied worker, supersede it
+        // via evict (version bump), then release: the delete job
+        // skips its SQL, and delete() must report the failure
+        // instead of Ok(false) while the secret remains.
+        let release = occupy_worker();
+        let storage2 = DbStorage {
+            prefix: storage.prefix.clone(),
+            pool: storage.pool.clone(),
+            crypto: storage.crypto.clone(),
+            cache: storage.cache.clone(),
+        };
+        let handle = std::thread::spawn(move || {
+            storage2.delete_inner("k", Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        evict_storage_key(&format!("{prefix}/k"));
+        drop(release);
+        let result = handle.join().unwrap();
+        assert!(result.is_err(), "superseded delete must not report success");
+        assert_eq!(db_count(&pool, &prefix).await, 1, "row intact");
+        // A fresh delete now really removes it.
+        assert!(storage.delete("k").unwrap());
+        assert_eq!(db_count(&pool, &prefix).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_many_sequential_stores() {
+        // Serialize with hook tests: the shared worker + global
+        // fault-injection hooks must not leak across tests.
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("seqmany");
+        let (_pool, storage) = test_storage(&prefix).await;
+        for i in 0..40 {
+            storage.store("k", &format!("v{i}")).unwrap();
+        }
+        assert_eq!(storage.retrieve("k").unwrap().as_deref(), Some("v39"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_concurrent_store_delete_evict_consistent() {
+        // Serialize with hook tests: the shared worker + global
+        // fault-injection hooks must not leak across tests.
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("conc");
+        let (pool, storage) = test_storage(&prefix).await;
+        let storage = Arc::new(storage);
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let storage = storage.clone();
+            let prefix = prefix.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..15 {
+                    match (t + i) % 3 {
+                        0 => {
+                            let _ = storage.store("k", &format!("v{t}-{i}"));
+                        }
+                        1 => {
+                            let _ = storage.delete("k");
+                        }
+                        _ => evict_storage_cache(&prefix),
+                    }
+                }
+            }));
+        }
+        // Join off-runtime: blocking a runtime worker starves the
+        // sqlx pool tasks the storage worker's cross-runtime
+        // connection returns depend on.
+        tokio::task::spawn_blocking(move || {
+            for h in handles {
+                h.join().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        // Final state is consistent: cache/retrieve agree with DB.
+        let retrieved = storage.retrieve("k").unwrap();
+        let count = db_count(&pool, &prefix).await;
+        assert_eq!(
+            retrieved.is_some(),
+            count == 1,
+            "retrieve {retrieved:?} vs db count {count}"
+        );
+        if let Some(value) = retrieved {
+            assert!(value.starts_with('v'));
+        }
     }
 }

@@ -258,6 +258,39 @@ pub(crate) async fn first_account(state: &AppState) -> Result<Option<(AccountRow
     }
 }
 
+/// Re-read one account by id and verify it is still the same
+/// identity (REV-06): a caller that queued for the portal lock
+/// with a snapshot row must not proceed on a stale session after
+/// the account was deleted (claim already released) or replaced
+/// while it waited. Returns the fresh row + session blob, or
+/// `None` when the account is gone or its identity changed.
+pub(crate) async fn account_still_current(
+    state: &AppState,
+    id: &str,
+    apple_id: &str,
+) -> Option<(AccountRow, Vec<u8>)> {
+    let row = sqlx::query(
+        "SELECT id, apple_id, team_id, team_name, session_blob \
+         FROM apple_accounts WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()??;
+    use sqlx::Row;
+    let fresh = AccountRow {
+        id: row.get("id"),
+        apple_id: row.get("apple_id"),
+        team_id: row.get("team_id"),
+        team_name: row.get("team_name"),
+    };
+    if fresh.apple_id != apple_id {
+        return None;
+    }
+    let spd: Vec<u8> = row.get("session_blob");
+    Some((fresh, spd))
+}
+
 /// Primary account row regardless of session blob presence, so a
 /// stored account whose session is missing is reported as existing
 /// (sessionMissing) instead of vanishing into "not logged in".
@@ -1946,6 +1979,22 @@ async fn sign_admission_still_valid(state: &AppState, udid: Option<&str>) -> boo
     .unwrap_or(false)
 }
 
+/// Revoke a just-admitted sign job whose post-insert admission
+/// recheck failed (REV-06): drop the in-memory job, delete any
+/// persisted row (tombstoned, so a restart cannot resume it), and
+/// remove its directory. Used by every admission path — cache-hit
+/// and resign-sb previously checked only before inserting, so a
+/// deletion completing during the insert/persist window still got
+/// a signed package or a queued job for a gone device.
+async fn revoke_admitted_sign_job(job_id: &str, dir: &PathBuf) {
+    sign_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(job_id);
+    delete_persisted_sign_jobs(&[job_id.to_string()]).await;
+    let _ = tokio::fs::remove_dir_all(dir).await;
+}
+
 fn device_deleted_response() -> Response {
     api_error(
         StatusCode::CONFLICT,
@@ -2517,7 +2566,7 @@ async fn refresh_profiles_inner(
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let Some((row, encrypted_spd)) = account else {
+    let Some((mut row, _stale_spd)) = account else {
         return not_logged_in();
     };
 
@@ -2560,6 +2609,19 @@ async fn refresh_profiles_inner(
     let _portal_guard = match acquire_portal_lock().await {
         Ok(guard) => guard,
         Err(_) => return auth::portal_busy_response(),
+    };
+    // REV-06: the account snapshot predates the portal-queue wait.
+    // A deletion that completed while this refresh queued has
+    // already released its claim, so the claim check below cannot
+    // see it — re-read the account under the lock and refuse (or
+    // adopt the fresh row/session) before serving cache or
+    // touching Apple with a deleted account's session.
+    let encrypted_spd = match account_still_current(&state, &row.id, &row.apple_id).await {
+        Some((fresh_row, fresh_spd)) => {
+            row = fresh_row;
+            fresh_spd
+        }
+        None => return device_deleted_response(),
     };
     // SB-SRV-03 / P1-B1 total bound for the whole refresh segment:
     // every Apple call below (session, team, list, create, groups,
@@ -3584,6 +3646,36 @@ async fn persist_sign_job_inner(job_id: &str, allow_terminal_overwrite: bool) ->
     };
     let Some(job) = job else { return false };
     let terminal = is_terminal_status(job.status);
+    // REV-15: a tombstoned job was deleted/purged; a racing
+    // persist must never re-insert its row (it would resume on
+    // restart). Fail closed if the tombstone check itself errors.
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sign_job_tombstones WHERE id = ?",
+    )
+    .bind(job_id)
+    .fetch_one(&db)
+    .await
+    {
+        Ok(0) => {}
+        Ok(_) => {
+            warn!(
+                "API sign job {} persist refused: job is tombstoned (deleted)",
+                auth::mask_tail(job_id)
+            );
+            return false;
+        }
+        Err(e) => {
+            warn!(
+                "API sign job {} tombstone check failed: {e}",
+                auth::mask_tail(job_id)
+            );
+            drop(_persist_guard);
+            if terminal {
+                spawn_persist_retry(job_id.to_string());
+            }
+            return false;
+        }
+    }
     let error = sanitize_job_error(job.error.clone()).map(|e| e.to_string());
     let guard_clause = if allow_terminal_overwrite {
         ""
@@ -3641,51 +3733,132 @@ async fn persist_sign_job_inner(job_id: &str, allow_terminal_overwrite: bool) ->
     }
 }
 
+/// Background sign-job retry loops (terminal persist + row
+/// delete) currently running. The shutdown drain waits on this:
+/// exiting under a delete retry used to leave the row to
+/// resurrect on restart (the tombstone now covers that too, but
+/// the drain should still give the retry its bounded chance).
+static SIGN_JOB_RETRY_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn active_sign_job_retries() -> usize {
+    SIGN_JOB_RETRY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// RAII dedup guard for one retry loop: removes the job id from
+/// the dedup set and decrements the drain counter on drop —
+/// including when the loop panics, which previously leaked the id
+/// in the set forever and silently disabled all future retries
+/// for that job.
+struct RetryGuard {
+    set: &'static Mutex<std::collections::HashSet<String>>,
+    job_id: String,
+}
+
+impl Drop for RetryGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.job_id);
+        SIGN_JOB_RETRY_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn claim_retry(
+    set: &'static Mutex<std::collections::HashSet<String>>,
+    job_id: &str,
+) -> Option<RetryGuard> {
+    let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+    if !guard.insert(job_id.to_string()) {
+        return None;
+    }
+    SIGN_JOB_RETRY_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(RetryGuard {
+        set,
+        job_id: job_id.to_string(),
+    })
+}
+
+fn persist_retry_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SET: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn delete_retry_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SET: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryOutcome {
+    Done,
+    Retry,
+    Abandon,
+}
+
+/// Bounded retry loop shared by persist/delete retries. The guard
+/// is owned by the loop future, so completion, abandonment and
+/// panic all release the dedup slot and the drain counter.
+async fn run_retry_loop<F, Fut>(
+    _guard: RetryGuard,
+    interval: std::time::Duration,
+    max_attempts: u32,
+    mut attempt: F,
+) where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = RetryOutcome>,
+{
+    for n in 1..=max_attempts {
+        tokio::time::sleep(interval).await;
+        match attempt(n).await {
+            RetryOutcome::Done | RetryOutcome::Abandon => return,
+            RetryOutcome::Retry => {}
+        }
+    }
+}
+
 /// Bounded background retry for a terminal job whose persist
 /// failed; one retry loop per job at a time. Each attempt
 /// re-snapshots under the persist lock, so it always writes the
 /// newest state and the SQL terminal guard still applies.
 fn spawn_persist_retry(job_id: String) {
-    static RETRYING: OnceLock<Mutex<std::collections::HashSet<String>>> =
-        OnceLock::new();
-    let retrying = RETRYING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    {
-        let mut set = retrying.lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(job_id.clone()) {
-            return;
-        }
-    }
-    tokio::spawn(async move {
-        for attempt in 1..=60u32 {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let still_terminal = sign_jobs()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&job_id)
-                .map(|job| is_terminal_status(job.status))
-                .unwrap_or(false);
-            if !still_terminal {
-                break;
+    let Some(guard) = claim_retry(persist_retry_set(), &job_id) else {
+        return;
+    };
+    tokio::spawn(run_retry_loop(
+        guard,
+        std::time::Duration::from_secs(5),
+        60,
+        move |attempt| {
+            let job_id = job_id.clone();
+            async move {
+                let still_terminal = sign_jobs()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&job_id)
+                    .map(|job| is_terminal_status(job.status))
+                    .unwrap_or(false);
+                if !still_terminal {
+                    return RetryOutcome::Abandon;
+                }
+                if persist_sign_job(&job_id).await {
+                    info!(
+                        "API sign job {} terminal persist recovered on retry {attempt}",
+                        auth::mask_tail(&job_id)
+                    );
+                    return RetryOutcome::Done;
+                }
+                if attempt == 60 {
+                    warn!(
+                        "API sign job {} terminal persist still failing after {attempt} retries; DB row may resume it after restart",
+                        auth::mask_tail(&job_id)
+                    );
+                }
+                RetryOutcome::Retry
             }
-            if persist_sign_job(&job_id).await {
-                info!(
-                    "API sign job {} terminal persist recovered on retry {attempt}",
-                    auth::mask_tail(&job_id)
-                );
-                break;
-            }
-            if attempt == 60 {
-                warn!(
-                    "API sign job {} terminal persist still failing after {attempt} retries; DB row may resume it after restart",
-                    auth::mask_tail(&job_id)
-                );
-            }
-        }
-        retrying
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&job_id);
-    });
+        },
+    ));
 }
 
 async fn delete_persisted_sign_jobs(ids: &[String]) {
@@ -3693,12 +3866,19 @@ async fn delete_persisted_sign_jobs(ids: &[String]) {
     let failed = delete_persisted_sign_jobs_once(&db, ids).await;
     // REV-15: a failed delete used to be log-only; the row then
     // resurrected the job on restart (a queued row could even
-    // resume signing). Retry in the background, bounded.
+    // resume signing). The tombstone written before the delete
+    // makes the intent durable across restarts, and the bounded
+    // background retry (tracked by the shutdown drain) finishes
+    // the delete in this process when it can.
     for id in failed {
         spawn_delete_retry(id);
     }
 }
 
+/// One delete pass: record the tombstone first, then delete the
+/// row, then clear the tombstone. Any step failing reports the id
+/// for retry; a surviving tombstone makes startup delete the row
+/// instead of resuming it, and blocks racing persists meanwhile.
 async fn delete_persisted_sign_jobs_once(
     db: &sqlx::SqlitePool,
     ids: &[String],
@@ -3708,11 +3888,27 @@ async fn delete_persisted_sign_jobs_once(
     let _persist_guard = sign_job_persist_lock().lock().await;
     let mut failed = Vec::new();
     for id in ids {
-        if let Err(e) = sqlx::query("DELETE FROM sign_jobs WHERE id = ?")
+        let step = async {
+            sqlx::query(
+                "INSERT OR IGNORE INTO sign_job_tombstones (id, deleted_at) \
+                 VALUES (?, ?)",
+            )
             .bind(id)
+            .bind(auth::now())
             .execute(db)
-            .await
-        {
+            .await?;
+            sqlx::query("DELETE FROM sign_jobs WHERE id = ?")
+                .bind(id)
+                .execute(db)
+                .await?;
+            sqlx::query("DELETE FROM sign_job_tombstones WHERE id = ?")
+                .bind(id)
+                .execute(db)
+                .await?;
+            Ok::<(), sqlx::Error>(())
+        }
+        .await;
+        if let Err(e) = step {
             warn!("API sign job {} delete failed: {e}", auth::mask_tail(id));
             failed.push(id.clone());
         }
@@ -3720,45 +3916,63 @@ async fn delete_persisted_sign_jobs_once(
     failed
 }
 
+/// Startup recovery for durable delete intent (REV-15): remove
+/// every tombstoned sign-job row before restore/resume reads the
+/// table, so a job deleted before a crash/restart never resumes.
+/// Runs before serving under the single-instance lock, so clearing
+/// the fulfilled tombstones cannot race a persist. Errors are
+/// fatal to restore (caller must not resume anything) rather than
+/// risk resurrecting a deleted queued job.
+async fn apply_sign_job_tombstones(db: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
+    let removed = sqlx::query(
+        "DELETE FROM sign_jobs WHERE id IN (SELECT id FROM sign_job_tombstones)",
+    )
+    .execute(db)
+    .await?
+    .rows_affected();
+    sqlx::query("DELETE FROM sign_job_tombstones")
+        .execute(db)
+        .await?;
+    Ok(removed)
+}
+
 /// Bounded background retry for a sign-job row delete (REV-15),
 /// one loop per job id. The job is already gone from memory, so
 /// no persist can re-insert it; deleting by id is idempotent.
 fn spawn_delete_retry(job_id: String) {
-    static RETRYING: OnceLock<Mutex<std::collections::HashSet<String>>> =
-        OnceLock::new();
-    let retrying = RETRYING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    {
-        let mut set = retrying.lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(job_id.clone()) {
-            return;
-        }
-    }
-    tokio::spawn(async move {
-        for attempt in 1..=60u32 {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            let Some(db) = sign_job_db() else { break };
-            if delete_persisted_sign_jobs_once(&db, std::slice::from_ref(&job_id))
-                .await
-                .is_empty()
-            {
-                info!(
-                    "API sign job {} row delete recovered on retry {attempt}",
-                    auth::mask_tail(&job_id)
-                );
-                break;
+    let Some(guard) = claim_retry(delete_retry_set(), &job_id) else {
+        return;
+    };
+    tokio::spawn(run_retry_loop(
+        guard,
+        std::time::Duration::from_secs(5),
+        60,
+        move |attempt| {
+            let job_id = job_id.clone();
+            async move {
+                let Some(db) = sign_job_db() else {
+                    return RetryOutcome::Abandon;
+                };
+                if delete_persisted_sign_jobs_once(&db, std::slice::from_ref(&job_id))
+                    .await
+                    .is_empty()
+                {
+                    info!(
+                        "API sign job {} row delete recovered on retry {attempt}",
+                        auth::mask_tail(&job_id)
+                    );
+                    return RetryOutcome::Done;
+                }
+                if attempt == 60 {
+                    warn!(
+                        "API sign job {} row delete still failing after {attempt} retries; tombstone will remove it at next startup",
+                        auth::mask_tail(&job_id)
+                    );
+                }
+                RetryOutcome::Retry
             }
-            if attempt == 60 {
-                warn!(
-                    "API sign job {} row delete still failing after {attempt} retries; row may resurrect the job after restart",
-                    auth::mask_tail(&job_id)
-                );
-            }
-        }
-        retrying
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&job_id);
-    });
+        },
+    ));
 }
 
 async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) -> bool {
@@ -3780,6 +3994,21 @@ async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) -> boo
 pub async fn init_sign_jobs(state: &AppState) {
     let _ = SIGN_JOB_STATE.set(state.clone());
     use sqlx::Row;
+    // REV-15: durable delete intent first. A tombstoned row was
+    // deleted/purged before the previous process died; removing
+    // it here means restore/resume below can never resurrect it
+    // (a queued row would otherwise resume signing). If this
+    // cannot be applied, restore nothing rather than guess.
+    match apply_sign_job_tombstones(&state.db).await {
+        Ok(removed) if removed > 0 => {
+            info!("Removed {removed} tombstoned sign job(s) at startup");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!("Sign job tombstone recovery failed: {e}; skipping job restore");
+            return;
+        }
+    }
     // Bound the restore: a tampered/imported table must not load
     // (or resume) unbounded jobs into memory. Keep the newest
     // 4096 rows; older dirs age out via orphan cleanup.
@@ -4883,7 +5112,7 @@ async fn sign(
                         created_at: chrono::Utc::now().timestamp(),
                         dir: dir.clone(),
                         kind: "upload",
-                        udid,
+                        udid: udid.clone(),
                         confirm_cert_risk,
                         cancel_requested: false,
                         cache_key: cache_key.clone(),
@@ -4894,6 +5123,14 @@ async fn sign(
                         reservation_released: true,
                     },
                 );
+            }
+            // Post-insert recheck (REV-06): a deletion completing
+            // during the cache copy/insert must revoke this
+            // terminal-at-birth job instead of handing back a
+            // signed package for a gone device.
+            if !sign_admission_still_valid(&state, udid.as_deref()).await {
+                revoke_admitted_sign_job(&job_id, &dir).await;
+                return device_deleted_response();
             }
             if !persist_sign_job(&job_id).await {
                 sign_jobs()
@@ -4906,6 +5143,13 @@ async fn sign(
                     "internal",
                     "签名任务落库失败，请重试",
                 );
+            }
+            // And again after persist: deletion may have completed
+            // (claim released, token revoked) while the row was
+            // being written; purge may already have run past us.
+            if !sign_admission_still_valid(&state, udid.as_deref()).await {
+                revoke_admitted_sign_job(&job_id, &dir).await;
+                return device_deleted_response();
             }
             enforce_terminal_job_cap(Some(&job_id)).await;
             dir_guard.armed = false;
@@ -5001,6 +5245,15 @@ async fn sign(
             "internal",
             "签名任务落库失败，请重试",
         );
+    }
+    if !sign_admission_still_valid(
+        &state,
+        get_job(&job_id).and_then(|j| j.udid).as_deref(),
+    )
+    .await
+    {
+        revoke_admitted_sign_job(&job_id, &dir).await;
+        return device_deleted_response();
     }
     // Reservation now belongs to the queued job; it releases at
     // the job's terminal transition, not when this handler returns.
@@ -6237,7 +6490,7 @@ async fn resign_sb(
                 created_at: chrono::Utc::now().timestamp(),
                 dir: dir.clone(),
                 kind: "sidebridge",
-                udid,
+                udid: udid.clone(),
                 // resign-sb already required confirmCertRisk=true above.
                 confirm_cert_risk: true,
                 cancel_requested: false,
@@ -6246,6 +6499,14 @@ async fn resign_sb(
                 reservation_released: false,
             },
         );
+    }
+    // Post-insert recheck (REV-06): resign-sb previously checked
+    // admission only before inserting, so a deletion completing
+    // during the snapshot copy/insert still queued a self-resign
+    // for a gone device.
+    if !sign_admission_still_valid(&state, udid.as_deref()).await {
+        revoke_admitted_sign_job(&job_id, &dir).await;
+        return device_deleted_response();
     }
     if !persist_sign_job(&job_id).await {
         sign_jobs()
@@ -6258,6 +6519,10 @@ async fn resign_sb(
             "internal",
             "签名任务落库失败，请重试",
         );
+    }
+    if !sign_admission_still_valid(&state, udid.as_deref()).await {
+        revoke_admitted_sign_job(&job_id, &dir).await;
+        return device_deleted_response();
     }
     slot.disarm_disk();
     info!(
@@ -6945,6 +7210,9 @@ mod audit_fix_tests {
 mod rev_repair_tests {
     use super::*;
 
+    /// Serializes tests that assert on the global retry counter.
+    static RETRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[tokio::test]
     async fn refresh_detached_survives_caller_cancellation() {
         // REV-04: cancelling the awaiting caller (client
@@ -7023,12 +7291,18 @@ mod rev_repair_tests {
         let failed =
             delete_persisted_sign_jobs_once(&pool, &["job-x".to_string()]).await;
         assert_eq!(failed, vec!["job-x".to_string()]);
-        // With the table present the delete succeeds and reports
-        // nothing to retry.
+        // With the tables present the delete succeeds and reports
+        // nothing to retry, leaving no tombstone behind.
         sqlx::query("CREATE TABLE sign_jobs (id TEXT PRIMARY KEY)")
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query(
+            "CREATE TABLE sign_job_tombstones (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO sign_jobs (id) VALUES ('job-x')")
             .execute(&pool)
             .await
@@ -7041,6 +7315,178 @@ mod rev_repair_tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        let tombstones: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sign_job_tombstones")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tombstones, 0);
+    }
+
+    #[tokio::test]
+    async fn sign_job_tombstone_survives_failed_delete_and_blocks_resume() {
+        // REV-15: the row delete fails (sign_jobs table gone) but
+        // the tombstone lands; startup recovery then removes the
+        // queued row instead of resuming a deleted job.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE sign_job_tombstones (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let failed =
+            delete_persisted_sign_jobs_once(&pool, &["job-q".to_string()]).await;
+        assert_eq!(failed, vec!["job-q".to_string()]);
+        let tombstones: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sign_job_tombstones")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tombstones, 1, "delete intent is durable");
+
+        // Simulate restart: the queued row is still there, a
+        // second live job is not tombstoned.
+        sqlx::query("CREATE TABLE sign_jobs (id TEXT PRIMARY KEY, status TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sign_jobs VALUES ('job-q', 'queued'), ('job-live', 'queued')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let removed = apply_sign_job_tombstones(&pool).await.unwrap();
+        assert_eq!(removed, 1);
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM sign_jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["job-live"]);
+        let tombstones: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sign_job_tombstones")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tombstones, 0, "fulfilled tombstones cleared");
+    }
+
+    #[tokio::test]
+    async fn sign_job_retry_guard_releases_on_panic_and_counts_for_drain() {
+        let _retry_lock = RETRY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // REV-15: a panicking retry loop must not leak its dedup
+        // slot (future retries for the job silently disabled) and
+        // must release the shutdown-drain counter.
+        let job_id = format!("retry-panic-{}", uuid::Uuid::new_v4());
+        let baseline = active_sign_job_retries();
+        let guard = claim_retry(delete_retry_set(), &job_id).expect("claim");
+        assert_eq!(active_sign_job_retries(), baseline + 1);
+        // Dedup: a second claim for the same job is refused.
+        assert!(claim_retry(delete_retry_set(), &job_id).is_none());
+        let handle = tokio::spawn(run_retry_loop(
+            guard,
+            std::time::Duration::from_millis(1),
+            3,
+            |_attempt| async { panic!("injected retry panic") },
+        ));
+        assert!(handle.await.is_err(), "loop panicked");
+        assert!(
+            !delete_retry_set()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&job_id),
+            "dedup slot released after panic"
+        );
+        assert_eq!(active_sign_job_retries(), baseline);
+        // And the job can be claimed again afterwards.
+        let guard = claim_retry(delete_retry_set(), &job_id).expect("reclaim");
+        drop(guard);
+        assert_eq!(active_sign_job_retries(), baseline);
+    }
+
+    #[tokio::test]
+    async fn sign_job_retry_loop_stops_on_done_and_abandon() {
+        let _retry_lock = RETRY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let job_id = format!("retry-done-{}", uuid::Uuid::new_v4());
+        let guard = claim_retry(delete_retry_set(), &job_id).expect("claim");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = attempts.clone();
+        run_retry_loop(guard, std::time::Duration::from_millis(1), 60, move |_| {
+            let seen = seen.clone();
+            async move {
+                if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    RetryOutcome::Done
+                } else {
+                    RetryOutcome::Retry
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            !delete_retry_set()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&job_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_reservation_integration_reserve_and_release() {
+        // REV-07 integration: reserve_disk_bytes against a real
+        // temp dir moves the shared reservation total, drop
+        // releases it, and an impossible reservation is refused
+        // without touching the total (fail-closed when free space
+        // is unconfirmable, e.g. no df on Windows).
+        let dir = std::env::temp_dir().join(format!(
+            "sb-disk-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = crate::server::config::Config::default();
+        config.storage.ipa_dir = dir.to_string_lossy().to_string();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (job_tx, _job_rx) = tokio::sync::mpsc::channel(1);
+        let state = AppState::new(
+            pool,
+            config,
+            [7u8; 32],
+            job_tx,
+            "https://ani.example.com".to_string(),
+        );
+        let before = disk_reserved_total();
+        match reserve_disk_bytes(&state, 123_456).await {
+            Ok(reservation) => {
+                assert_eq!(disk_reserved_total(), before + 123_456);
+                // Cloning shares the one reservation (Arc inner):
+                // dropping a clone must not double-release.
+                let clone = reservation.clone();
+                drop(clone);
+                assert_eq!(disk_reserved_total(), before + 123_456);
+                drop(reservation);
+                assert_eq!(disk_reserved_total(), before);
+            }
+            Err(_) => {
+                // Free space unconfirmable on this platform:
+                // admission failed closed, total untouched.
+                assert_eq!(disk_reserved_total(), before);
+            }
+        }
+        // An absurd reservation never succeeds and never leaks.
+        assert!(reserve_disk_bytes(&state, u64::MAX / 2).await.is_err());
+        assert_eq!(disk_reserved_total(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

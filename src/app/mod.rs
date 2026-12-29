@@ -569,18 +569,18 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    let device = db::get_device(&state.db, &id)
+    // Deletion claim (REV-06) against the row's current identity:
+    // claim device id first, then the UDID the row holds now, and
+    // re-verify — a pre-claim snapshot could name a stale UDID
+    // while the transaction deletes a different identity, leaving
+    // claim/active/purge keys pointing at the wrong device. From
+    // here no new sign/scheduler job may be admitted for this
+    // device/UDID. Portal lock try-acquire refuses while a
+    // refresh/sign segment is using the account/device.
+    let (claims, device) = db::claim_device_deletion(&state.db, &id)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-    // Deletion claim (REV-06): from here no new sign/scheduler
-    // job may be admitted for this device/UDID, closing the
-    // check-then-delete window. Portal lock try-acquire refuses
-    // while a refresh/sign segment is using the account/device.
-    let _claim = db::claim_deletion_exclusive(&db::device_claim_keys(
-        &id,
-        device.as_ref().map(|d| d.udid.as_str()),
-    ))
-    .ok_or_else(|| ServerFnError::new("这台设备正在删除中，请稍后再试"))?;
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+        .ok_or_else(|| ServerFnError::new("这台设备正在删除中，请稍后再试"))?;
     let _portal_guard = crate::server::auth::try_acquire_portal_lock()
         .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
     // An in-memory sign job for this UDID must finish first;
@@ -599,7 +599,7 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
-    db::delete_device(&state.db, &id)
+    db::delete_device(&state.db, &id, &claims)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     if let Some(device) = device {
@@ -687,14 +687,14 @@ pub async fn delete_account(id: String) -> Result<(), ServerFnError> {
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
-    let _claim = db::claim_deletion_exclusive(&db::account_claim_keys(&id))
+    let claim = db::claim_deletion_exclusive(&db::account_claim_keys(&id))
         .ok_or_else(|| ServerFnError::new("这个账号正在删除中，请稍后再试"))?;
     let _portal_guard = crate::server::auth::try_acquire_portal_lock()
         .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
     if crate::server::api::active_sign_jobs() > 0 {
         return Err(ServerFnError::new("正在签名，等签名结束再删除账号"));
     }
-    db::delete_account(&state.db, &id)
+    db::delete_account(&state.db, &id, std::slice::from_ref(&claim))
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     crate::server::api::clear_portal_caches(&state);
@@ -902,7 +902,7 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
                 r.bundle_id
             );
             let ipa_path = r.ipa_path.clone();
-            db::delete_app(&state.db, &r.id)
+            db::delete_app(&state.db, &r.id, &[])
                 .await
                 .map_err(|e| ServerFnError::new(e.to_string()))?;
             if let Some(path) = ipa_path {
@@ -1361,7 +1361,7 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
     // Deletion claim BEFORE uninstalling (REV-06): the uninstall
     // round-trip used to leave a window where a refresh job could
     // be admitted and reinstall under the deletion.
-    let _claim = db::claim_deletion_exclusive(&db::app_claim_keys(&app_id))
+    let claim = db::claim_deletion_exclusive(&db::app_claim_keys(&app_id))
         .ok_or_else(|| ServerFnError::new("这个应用正在删除中，请稍后再试"))?;
     let _portal_guard = crate::server::auth::try_acquire_portal_lock()
         .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
@@ -1402,7 +1402,7 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
     }
 
     let ipa_path = app.ipa_path.clone();
-    db::delete_app(&state.db, &app_id)
+    db::delete_app(&state.db, &app_id, std::slice::from_ref(&claim))
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     if let Some(path) = ipa_path {

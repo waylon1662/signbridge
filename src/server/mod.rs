@@ -1,5 +1,6 @@
 pub mod backup_export;
 pub mod admin;
+pub mod anisette_proxy;
 pub mod api;
 pub mod apple_login;
 pub mod auth;

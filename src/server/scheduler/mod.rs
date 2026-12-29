@@ -194,7 +194,7 @@ async fn check_and_enqueue(state: &AppState) {
                         "Scheduler: {} missing in {stale_count} consecutive checks, removing",
                         app.bundle_id
                     );
-                    match db::delete_app(&state.db, &app.id).await {
+                    match db::delete_app(&state.db, &app.id, &[]).await {
                         Ok(()) => remove_unshared_ipa(state, &app).await,
                         Err(e) => {
                             error!("Scheduler: failed to delete stale app {}: {e}", app.id)
