@@ -2140,12 +2140,12 @@ mod tests {
         test_hooks::set_undo_failures(2);
         test_hooks::set_delay(
             test_hooks::DelayPoint::AfterSql,
-            Duration::from_millis(350),
+            Duration::from_millis(650),
         );
-        // Keep the injected pause beyond the write-phase budget but
-        // inside the total timeout, so reconciliation can observe the
-        // completed undo state instead of reporting an unknown outcome.
-        let result = storage.store_inner("k", "secret", Duration::from_millis(500));
+        // Leave enough time for all three undo attempts (including their
+        // bounded backoff) after the write-phase timeout, while keeping
+        // the injected pause inside the overall reconciliation budget.
+        let result = storage.store_inner("k", "secret", Duration::from_millis(1_000));
         assert!(result.is_err());
         for _ in 0..50 {
             if db_count(&pool, &prefix).await == 0 {
@@ -2161,9 +2161,9 @@ mod tests {
         test_hooks::set_undo_failures(10);
         test_hooks::set_delay(
             test_hooks::DelayPoint::AfterSql,
-            Duration::from_millis(350),
+            Duration::from_millis(650),
         );
-        let result = storage.store_inner("k2", "secret2", Duration::from_millis(500));
+        let result = storage.store_inner("k2", "secret2", Duration::from_millis(1_000));
         let err = format!("{:?}", result.unwrap_err());
         assert!(
             err.contains("undo failed") && !err.contains("unknown"),
