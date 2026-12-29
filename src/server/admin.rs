@@ -188,6 +188,19 @@ fn read_hash_line() -> Option<String> {
     valid_hash_line(&line).then_some(line)
 }
 
+/// fsync a directory so a rename inside it survives power loss
+/// (SB-SRV-15; shared shape with backup import staging).
+pub(crate) fn sync_parent_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(file) = std::fs::File::open(dir) {
+            let _ = file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 fn write_hash_line(line: &str) -> std::io::Result<()> {
     let path = file_path();
     if let Some(dir) = path.parent() {
@@ -211,7 +224,9 @@ fn write_hash_line(line: &str) -> std::io::Result<()> {
         file.write_all(format!("{line}\n").as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, &path)
+        std::fs::rename(&tmp, &path)?;
+        sync_parent_dir(&path);
+        Ok(())
     })();
     if write.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -235,10 +250,16 @@ fn ensure_password() {
         return;
     }
     if file_path().exists() {
-        warn!(
-            "Admin password file {:?} is unreadable/invalid; generating a fresh password",
+        // SB-SRV-15: an existing but corrupt password file must
+        // NOT silently reset the admin password (whoever can
+        // corrupt the file could then read the fresh password
+        // from the log). Refuse to generate; operator deletes
+        // the file explicitly to reset, or restores a backup.
+        tracing::error!(
+            "Admin password file {:?} exists but is unreadable/invalid;              refusing to auto-reset the admin password. Delete the file              and restart to generate a fresh password, or restore it from backup.",
             file_path()
         );
+        return;
     }
     let password = generate_password();
     match write_hash_line(&make_hash_line_flagged(&password, true)) {
@@ -388,10 +409,18 @@ fn epoch_path() -> PathBuf {
 }
 
 fn session_epoch() -> u64 {
-    std::fs::read_to_string(epoch_path())
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    match std::fs::read_to_string(epoch_path()) {
+        // Missing file: epoch 0 (no bump yet) is correct.
+        Err(_) => 0,
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(v) => v,
+            // SB-SRV-15: corrupt epoch must not fall back to 0 and
+            // revive cookies a bump meant to revoke. A huge
+            // sentinel invalidates every outstanding cookie;
+            // bump_session_epoch writes sentinel+1 durably.
+            Err(_) => u64::MAX / 2,
+        },
+    }
 }
 
 fn bump_session_epoch() {
@@ -403,15 +432,23 @@ fn bump_session_epoch() {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let next = session_epoch() + 1;
+    let next = session_epoch().saturating_add(1);
     // Atomic replace: a crash mid-write must not truncate the
     // epoch back to a parse failure (= 0, reviving old cookies).
     let path = epoch_path();
     let tmp = path.with_extension(format!("epoch.tmp-{}", uuid::Uuid::new_v4()));
-    if std::fs::write(&tmp, next.to_string()).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(next.to_string().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
+        sync_parent_dir(&path);
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -814,6 +851,48 @@ pub async fn gate(req: Request, next: Next) -> Response {
     }
 }
 
+/// SB-SRV-04: destructive / trust-root server functions require
+/// the strict built-in admin login — management-channel or
+/// proxy-identity presence alone is not enough (a tailnet peer or
+/// a rebound browser must not revoke certs / delete accounts).
+/// Read-only functions keep the portal-login gate.
+fn requires_strict_admin(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("/api/") else {
+        return false;
+    };
+    let name = name.split('/').next().unwrap_or(name);
+    matches!(
+        name,
+        "delete_device"
+            | "delete_account"
+            | "delete_app"
+            | "begin_login"
+            | "submit_two_factor"
+            | "revoke_all_certs"
+            | "reimport_pairing"
+            | "export_pairing"
+            | "export_livecontainer_cert"
+            | "install_ipa"
+            | "set_anisette_url"
+            | "register_device"
+            | "change_device_ip"
+    )
+}
+
+/// SB-SRV-14 body caps enforced in the gate, before Leptos
+/// materializes the server-function body: install_ipa carries a
+/// base64 IPA (<=700MB encoded), every other server function is
+/// small JSON. Returns the cap for a path, if any.
+fn server_fn_body_cap(path: &str) -> Option<u64> {
+    if path.starts_with("/api/install_ipa") {
+        Some(720 * 1024 * 1024)
+    } else if path.starts_with("/api/") {
+        Some(1024 * 1024)
+    } else {
+        None
+    }
+}
+
 async fn gate_inner(mut req: Request, next: Next) -> Response {
     let peer = req
         .extensions()
@@ -835,6 +914,50 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
             && admin_logged_in(req.headers()).await
         {
             return must_change_block(&path, req.method());
+        }
+        if !exempt && requires_strict_admin(&path) && !admin_logged_in(req.headers()).await {
+            return auth::api_error(
+                StatusCode::UNAUTHORIZED,
+                "admin_login_required",
+                "这个操作需要先用管理员密码登录门户（仅管理通道/代理身份不够）",
+            );
+        }
+        // SB-SRV-14: reject oversized server-function bodies by
+        // Content-Length before materialization, and cap install
+        // upload concurrency in the gate (the in-handler semaphore
+        // ran only after the body was already in memory).
+        let _install_permit = if path.starts_with("/api/install_ipa") {
+            static INSTALL_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+                OnceLock::new();
+            let sem = INSTALL_SEM
+                .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
+                .clone();
+            match sem.try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return auth::api_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "upload_busy",
+                        "同时上传的安装包太多，等当前上传完成再试",
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cap) = server_fn_body_cap(&path) {
+            let declared = req
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            if declared.map(|len| len > cap).unwrap_or(false) {
+                return auth::api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "body_too_large",
+                    "请求体太大，已拒绝",
+                );
+            }
         }
         if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
             return auth::api_error(
@@ -1116,6 +1239,18 @@ pub fn router() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+        #[test]
+    fn strict_admin_and_body_cap_paths() {
+        assert!(requires_strict_admin("/api/revoke_all_certs"));
+        assert!(requires_strict_admin("/api/delete_account"));
+        assert!(requires_strict_admin("/api/install_ipa"));
+        assert!(!requires_strict_admin("/api/list_devices"));
+        assert!(!requires_strict_admin("/status"));
+        assert_eq!(server_fn_body_cap("/api/install_ipa"), Some(720 * 1024 * 1024));
+        assert_eq!(server_fn_body_cap("/api/list_devices"), Some(1024 * 1024));
+        assert_eq!(server_fn_body_cap("/status"), None);
+    }
 
     #[test]
     fn safe_next_rejects_open_redirects() {

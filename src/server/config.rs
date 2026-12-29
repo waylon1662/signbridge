@@ -250,8 +250,13 @@ impl Config {
         if !(1..=720).contains(&self.scheduler.interval_hours) {
             return Err("scheduler.interval_hours 须在 1..=720".into());
         }
-        if !(0..=30).contains(&self.scheduler.refresh_window_days) {
-            return Err("scheduler.refresh_window_days 须在 0..=30".into());
+        // SB-SRV-19: free certificates live ~7 days; a window
+        // >= 7 makes every scheduler round refresh everything.
+        if !(0..=6).contains(&self.scheduler.refresh_window_days) {
+            return Err(
+                "scheduler.refresh_window_days 须在 0..=6（证书寿命约 7 天，窗口过大将每轮全量刷新）"
+                    .into(),
+            );
         }
         if !(1..=32).contains(&self.scheduler.worker_threads) {
             return Err("scheduler.worker_threads 须在 1..=32".into());

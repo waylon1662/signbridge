@@ -176,6 +176,11 @@ async fn main() {
                 },
             )
             .fallback(leptos_axum::file_and_error_handler(jas::app::shell))
+            // SB-SRV-14: hard cap while reading (chunked bodies
+            // have no Content-Length for the gate to check);
+            // sized for install_ipa base64, gate enforces the
+            // tighter per-function caps.
+            .layer(axum::extract::DefaultBodyLimit::max(720 * 1024 * 1024))
             .with_state(leptos_options);
         let app = api_router
             .merge(leptos_router)

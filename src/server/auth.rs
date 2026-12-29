@@ -309,7 +309,12 @@ fn parse_cidr_entries(env: &str, raw: &str) -> Result<Vec<Cidr>, String> {
 
 fn parse_cidr_list(env: &str, defaults: &[&str]) -> Vec<Cidr> {
     match std::env::var(env) {
-        Ok(raw) if !raw.trim().is_empty() => match parse_cidr_entries(env, &raw) {
+        // P3-2: a value of only separators (",,,") is punctuation,
+        // not a trust decision: treat as unset (defaults), exactly
+        // like an empty value. Previously it parsed to an empty
+        // list and silently trusted nobody.
+        Ok(raw) if raw.split(',').any(|e| !e.trim().is_empty()) => {
+            match parse_cidr_entries(env, &raw) {
             Ok(list) => list,
             Err(e) => {
                 // Startup validation normally rejects this before
@@ -319,7 +324,8 @@ fn parse_cidr_list(env: &str, defaults: &[&str]) -> Vec<Cidr> {
                 tracing::error!("{e}；已按不信任任何地址处理");
                 Vec::new()
             }
-        },
+            }
+        }
         _ => defaults.iter().filter_map(|d| Cidr::parse(d)).collect(),
     }
 }
@@ -644,12 +650,33 @@ pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
         (management, client_ip)
     };
 
+    // P1-1 DNS-rebinding identity forgery: a browser on an
+    // attacker name rebound to loopback arrives as a loopback
+    // (trusted-proxy) peer carrying forged Remote-User. Identity
+    // headers therefore survive only when a real proxy hop is
+    // attributable (X-Forwarded-For present from the trusted
+    // proxy) AND the effective host is management-shaped or
+    // operator-allowlisted (SIGNBRIDGE_ALLOWED_HOSTS — public
+    // Authelia/Caddy deployments must list their portal host).
+    // Direct loopback with identity headers but no XFF is forged
+    // or rebound and is stripped.
+    let effective_host = if peer_trusted_proxy {
+        forwarded_host.as_deref().or_else(|| {
+            headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        })
+    } else {
+        headers.get(header::HOST).and_then(|v| v.to_str().ok())
+    };
+    let identity_trusted = peer_trusted_proxy
+        && !management
+        && xff_client.is_some()
+        && effective_host.map(|h| management_host_allowed(Some(h))).unwrap_or(false);
     // Strip forgeable headers. Identity headers survive only from a
     // trusted proxy on the public channel (Authelia via Caddy).
     for name in FORWARDED_HEADERS {
         headers.remove(*name);
     }
-    if !(peer_trusted_proxy && !management) {
+    if !identity_trusted {
         for name in IDENTITY_HEADERS {
             headers.remove(*name);
         }
@@ -668,7 +695,7 @@ pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
     if let Ok(v) = client_ip.to_string().parse() {
         headers.insert("x-sb-client-ip", v);
     }
-    if peer_trusted_proxy {
+    if peer_trusted_proxy && xff_client.is_some() {
         if let Some(host) = forwarded_host {
             if let Ok(v) = host.parse() {
                 headers.insert("x-sb-forwarded-host", v);
@@ -2105,6 +2132,42 @@ mod tests {
         // Remote-* from the trusted proxy survives (Authelia), but the
         // channel is public so portal login still applies.
         assert!(h.contains_key("remote-user"));
+    }
+
+    #[tokio::test]
+    async fn dns_rebinding_identity_forgery_is_not_logged_in() {
+        // P1-1: loopback peer (rebound attacker name) + forged
+        // Remote-User, no proxy hop: identity stripped, public,
+        // portal not logged in.
+        let mut h = headers(&[
+            ("host", "attacker.example.com"),
+            ("remote-user", "admin"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_public_request(&h));
+        assert!(!h.contains_key("remote-user"));
+        assert!(!portal_logged_in(&h).await);
+        // Even with a forwarded public client, a non-allowlisted
+        // public host does not keep identity headers.
+        let mut h = headers(&[
+            ("host", "attacker.example.com"),
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-forwarded-host", "attacker.example.com"),
+            ("remote-user", "admin"),
+        ]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_public_request(&h));
+        assert!(!h.contains_key("remote-user"));
+        assert!(!portal_logged_in(&h).await);
+    }
+
+    #[test]
+    fn cidr_env_only_separators_means_defaults() {
+        // P3-2 parse level: all-empty entries yield no entries;
+        // parse_cidr_list treats that as unset (defaults).
+        assert!(parse_cidr_entries("X", ",,,").unwrap().is_empty());
+        assert_eq!(parse_cidr_entries("X", "127.0.0.0/8,,").unwrap().len(), 1);
     }
 
     #[test]
