@@ -1599,21 +1599,20 @@ fn rate_limit_attempt_and_once_in(
     now_ts: i64,
     capacity: usize,
 ) -> bool {
-    let get = |maps: &[&mut ShardMap], key: &str| maps[shard_index(key)].get(key);
-    let already_counted = get(maps, once_key)
+    let already_counted = maps[shard_index(once_key)].get(once_key)
         .map(|bucket| {
             bucket.bound_count_key.as_deref() == Some(count_key)
                 && live_count(bucket, now_ts, window_secs) > 0
         })
         .unwrap_or(false);
     // Read-only verdicts first: no partial consumption.
-    if let Some(bucket) = get(maps, attempt_key) {
+    if let Some(bucket) = maps[shard_index(attempt_key)].get(attempt_key) {
         if live_count(bucket, now_ts, window_secs) >= attempt_max {
             return false;
         }
     }
     if !already_counted {
-        if let Some(bucket) = get(maps, count_key) {
+        if let Some(bucket) = maps[shard_index(count_key)].get(count_key) {
             if live_count(bucket, now_ts, window_secs) >= once_max {
                 return false;
             }
