@@ -36,6 +36,14 @@ struct SharedCache {
     values: HashMap<String, String>,
     versions: HashMap<String, u64>,
     generation: u64,
+    /// N1 revoked-key quarantine, keyed by scoped key. The value
+    /// is the SHA-256 hex of the quarantined plaintext, or None
+    /// when the plaintext could not be determined (undecodable
+    /// row) and therefore every value under the key is blocked.
+    /// A hash-bound entry blocks exactly the revoked key material
+    /// while letting a freshly issued key (different plaintext)
+    /// be stored and served under the same scoped key.
+    quarantined: HashMap<String, Option<String>>,
 }
 
 impl SharedCache {
@@ -47,6 +55,22 @@ impl SharedCache {
     fn version_of(&self, key: &str) -> u64 {
         self.versions.get(key).copied().unwrap_or(0)
     }
+    /// True when `plain` under `scoped_key` is quarantined
+    /// revoked material and must never be served or re-stored.
+    fn quarantine_blocks(&self, scoped_key: &str, plain: &str) -> bool {
+        match self.quarantined.get(scoped_key) {
+            None => false,
+            Some(None) => true,
+            Some(Some(digest)) => *digest == value_digest(plain),
+        }
+    }
+}
+
+/// SHA-256 hex of a storage plaintext; binds a quarantine marker
+/// to one exact key value without storing the value itself.
+fn value_digest(plain: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(plain.as_bytes()))
 }
 
 const ENC_PREFIX: &str = "enc:v1:";
@@ -61,13 +85,17 @@ fn shared_cache(prefix: &str) -> Arc<Mutex<SharedCache>> {
         .clone()
 }
 
-/// Drop the shared cache for a prefix (account deleted, certs
-/// revoked) so no instance keeps serving removed values.
+/// Drop the shared cache for a prefix (account deleted) so no
+/// instance keeps serving removed values. Quarantine entries go
+/// too: the account's rows (marker included) were deleted in the
+/// same transaction, and an unknown-digest entry must not block
+/// a future account reusing this prefix forever.
 pub fn evict_storage_cache(prefix: &str) {
     let cache = shared_cache(prefix);
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
     guard.generation += 1;
     guard.values.clear();
+    guard.quarantined.clear();
 }
 
 /// Remove one scoped key from the shared cache (DB row already
@@ -97,6 +125,499 @@ fn encode_value(crypto: &Crypto, key: &str, value: &str) -> String {
         "{ENC_PREFIX}{}",
         BASE64_STANDARD.encode(crypto.encrypt_with_context(&ctx_storage(key), value.as_bytes()))
     )
+}
+
+// ---------------------------------------------------------------------------
+// N1: revoked certificate private-key quarantine.
+//
+// Revoking a certificate remotely and deleting the local private
+// key are two systems with no shared transaction. The old code
+// deleted the key row with the SQL error swallowed (`let _ =`),
+// so a transient DB failure left the revoked key row in place
+// and the next retrieve re-read and served it again.
+//
+// Fail-closed protocol, mirroring the sign-job tombstone
+// (REV-15) but without a schema change: the marker is a row in
+// sideload_storage itself, next to the key it quarantines.
+//
+// 1. prepare (BEFORE any remote revocation): read the current
+//    key value, quarantine it in the shared cache, and persist
+//    a marker row bound to the value's digest. If the marker
+//    cannot be persisted, the caller must abort before revoking
+//    anything remotely — there is then no state in which a
+//    revoked key can be served, in-process or after a restart
+//    (load() re-derives the quarantine from the marker row).
+// 2. delete (a revocation landed): delete the key row and
+//    verify it is gone; errors are reported, never swallowed,
+//    and a background retry keeps deleting while the quarantine
+//    keeps the value unservable. A digest-bound marker is left
+//    in place as a denylist entry for that exact key material;
+//    a fresh key under the same scoped key has a different
+//    digest and works normally.
+// 3. rollback (every revocation definitively failed): remove
+//    or restore the marker and lift the quarantine, so the
+//    still-valid key keeps working. If that cleanup fails the
+//    quarantine stays (fail-closed) and retries in background.
+// ---------------------------------------------------------------------------
+
+const REVOKED_MARKER_SUFFIX: &str = ".revoked";
+const REVOKED_MARKER_PREFIX: &str = "revoked:v1:";
+
+fn revoked_marker_key(scoped_key: &str) -> String {
+    format!("{scoped_key}{REVOKED_MARKER_SUFFIX}")
+}
+
+fn is_revoked_marker_key(scoped_key: &str) -> bool {
+    scoped_key.ends_with(REVOKED_MARKER_SUFFIX)
+}
+
+/// Marker plaintext -> quarantine digest. Outer None = malformed
+/// marker (callers treat it as block-everything, fail-closed);
+/// inner None = digest unknown at prepare time.
+fn parse_revoked_marker(plain: &str) -> Option<Option<String>> {
+    let rest = plain.strip_prefix(REVOKED_MARKER_PREFIX)?;
+    if rest == "unknown" {
+        return Some(None);
+    }
+    if rest.len() == 64 && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(Some(rest.to_ascii_lowercase()));
+    }
+    None
+}
+
+fn revoked_marker_plain(digest: &Option<String>) -> String {
+    match digest {
+        Some(digest) => format!("{REVOKED_MARKER_PREFIX}{digest}"),
+        None => format!("{REVOKED_MARKER_PREFIX}unknown"),
+    }
+}
+
+/// One prepared quarantine (see protocol above). Opaque to the
+/// caller except for `pre_existing`: a marker for this exact key
+/// value was already persisted before this run, i.e. an earlier
+/// revocation run was interrupted after preparing — the key must
+/// be treated as already-revoked material, never rolled back.
+#[derive(Clone)]
+pub struct RevokedKeyQuarantine {
+    scoped_key: String,
+    marker_key: String,
+    /// Encoded marker row this run wrote; conditional cleanup
+    /// compares against it so a newer prepare's marker is never
+    /// removed or restored over by an older run's retry.
+    marker_encoded: String,
+    digest: Option<String>,
+    pre_existing: bool,
+    /// Marker row present before this run (stale denylist entry
+    /// for an older key value), restored on rollback.
+    previous_marker_encoded: Option<String>,
+    previous_digest: Option<Option<String>>,
+}
+
+impl RevokedKeyQuarantine {
+    pub fn pre_existing(&self) -> bool {
+        self.pre_existing
+    }
+}
+
+fn quarantine_cache(scoped_key: &str) -> Option<Arc<Mutex<SharedCache>>> {
+    scoped_key
+        .split_once('/')
+        .map(|(prefix, _)| shared_cache(prefix))
+}
+
+/// Step 1: quarantine the current value of `scoped_key` in the
+/// shared cache and persist its marker row. On error the caller
+/// must not revoke anything remotely; the in-memory quarantine
+/// is rolled back here when possible, and stays (fail-closed)
+/// when even the rollback cannot be persisted.
+pub async fn prepare_revoked_key_quarantine(
+    pool: &SqlitePool,
+    crypto: &Crypto,
+    scoped_key: &str,
+) -> Result<RevokedKeyQuarantine, String> {
+    let marker_key = revoked_marker_key(scoped_key);
+    let cache = quarantine_cache(scoped_key)
+        .ok_or_else(|| "私钥存储键格式不对".to_string())?;
+
+    let read_row = |key: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT value FROM sideload_storage WHERE key = ?",
+            )
+            .bind(&key)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| format!("读取私钥存储失败：{e}"))
+        }
+    };
+    let current_row = read_row(scoped_key.to_string()).await?;
+    let previous_marker_encoded = read_row(marker_key.clone()).await?;
+    // A previous marker that cannot be decoded/parsed is
+    // block-everything (inner None), matching load().
+    let previous_digest = previous_marker_encoded.as_deref().map(|encoded| {
+        decode_value(crypto, &marker_key, encoded)
+            .and_then(|plain| parse_revoked_marker(&plain))
+            .unwrap_or(None)
+    });
+
+    // Digest of the value being quarantined: DB row first, then
+    // the shared cache (a value can be cached while its row is
+    // already gone; retrieve would still serve it from cache).
+    let cached_plain = {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.values.get(scoped_key).cloned()
+    };
+    let digest = match &current_row {
+        Some(encoded) => decode_value(crypto, scoped_key, encoded)
+            .map(|plain| value_digest(&plain)),
+        None => cached_plain.as_deref().map(value_digest),
+    };
+    let pre_existing = match (&previous_digest, &digest) {
+        (Some(previous), Some(current)) => previous.as_ref() == Some(current),
+        (Some(None), None) => true,
+        _ => false,
+    };
+
+    let marker_encoded = encode_value(crypto, &marker_key, &revoked_marker_plain(&digest));
+    let prepared = RevokedKeyQuarantine {
+        scoped_key: scoped_key.to_string(),
+        marker_key: marker_key.clone(),
+        marker_encoded: marker_encoded.clone(),
+        digest: digest.clone(),
+        pre_existing,
+        previous_marker_encoded,
+        previous_digest,
+    };
+
+    // In-memory quarantine first (immediate, in-process), with
+    // version bumps so in-flight stores/loads of the old value
+    // are superseded and cannot resurrect it.
+    {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.bump(scoped_key);
+        guard.bump(&marker_key);
+        guard.values.remove(scoped_key);
+        guard
+            .quarantined
+            .insert(scoped_key.to_string(), digest.clone());
+    }
+
+    let persisted = sqlx::query(
+        "INSERT INTO sideload_storage (key, value) VALUES (?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(&marker_key)
+    .bind(&marker_encoded)
+    .execute(pool)
+    .await;
+    if let Err(e) = persisted {
+        // No durable marker: revoking remotely now could leave a
+        // revoked key servable after a restart. Roll the
+        // in-memory quarantine back (nothing was revoked yet)
+        // and make the caller abort. If the rollback itself
+        // fails, the quarantine stays and retries in background.
+        return match rollback_revoked_key_quarantine(pool, &prepared).await {
+            Ok(()) => Err(format!(
+                "隔离标记写入失败，已中止吊销（私钥未被吊销）：{e}"
+            )),
+            Err(rollback_err) => Err(format!(
+                "隔离标记写入失败，已中止吊销（私钥未被吊销）；隔离回滚也失败，私钥保持隔离状态并后台重试：{e}；{rollback_err}"
+            )),
+        };
+    }
+    Ok(prepared)
+}
+
+/// One delete attempt for step 2. Success means the quarantined
+/// value is provably no longer the row: absent, or replaced by
+/// different-digest material. Anything else is an error the
+/// caller reports while the quarantine keeps blocking service.
+async fn delete_quarantined_revoked_key_once(
+    pool: &SqlitePool,
+    crypto: &Crypto,
+    prepared: &RevokedKeyQuarantine,
+) -> Result<(), String> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM sideload_storage WHERE key = ?",
+    )
+    .bind(&prepared.scoped_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("读取已吊销私钥行失败：{e}"))?;
+    if let Some(encoded) = row {
+        let replaced = match (&prepared.digest, decode_value(crypto, &prepared.scoped_key, &encoded)) {
+            (Some(digest), Some(plain)) => value_digest(&plain) != *digest,
+            _ => false,
+        };
+        if !replaced {
+            // Conditional on the exact row read above: a fresh
+            // key stored in between is never deleted here; the
+            // verify read below re-checks the end state.
+            sqlx::query("DELETE FROM sideload_storage WHERE key = ? AND value = ?")
+                .bind(&prepared.scoped_key)
+                .bind(&encoded)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("删除已吊销私钥失败：{e}"))?;
+            let after: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM sideload_storage WHERE key = ?",
+            )
+            .bind(&prepared.scoped_key)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("核对已吊销私钥删除结果失败：{e}"))?;
+            if let Some(after) = after {
+                let replaced_after = match (
+                    &prepared.digest,
+                    decode_value(crypto, &prepared.scoped_key, &after),
+                ) {
+                    (Some(digest), Some(plain)) => value_digest(&plain) != *digest,
+                    _ => false,
+                };
+                if !replaced_after {
+                    return Err("已吊销私钥行删除后仍存在".to_string());
+                }
+            }
+        }
+    }
+    if let Some(cache) = quarantine_cache(&prepared.scoped_key) {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.bump(&prepared.scoped_key);
+        if let Some(cached) = guard.values.get(&prepared.scoped_key).cloned() {
+            if guard.quarantine_blocks(&prepared.scoped_key, &cached) {
+                guard.values.remove(&prepared.scoped_key);
+            }
+        }
+    }
+    if prepared.digest.is_none() {
+        // Unknown-digest marker blocks every future value, so it
+        // must go once the row is provably deleted. A known
+        // digest marker stays as a denylist entry for exactly
+        // the revoked material.
+        sqlx::query("DELETE FROM sideload_storage WHERE key = ? AND value = ?")
+            .bind(&prepared.marker_key)
+            .bind(&prepared.marker_encoded)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("清理私钥隔离标记失败：{e}"))?;
+        if let Some(cache) = quarantine_cache(&prepared.scoped_key) {
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.quarantined.get(&prepared.scoped_key) == Some(&None) {
+                guard.quarantined.remove(&prepared.scoped_key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Step 2: delete the quarantined key row after a revocation
+/// landed. Errors are returned (never swallowed) and a
+/// background retry keeps attempting the delete; the quarantine
+/// blocks serving in the meantime, across restarts via the
+/// persisted marker.
+pub async fn delete_quarantined_revoked_key(
+    pool: &SqlitePool,
+    crypto: &Crypto,
+    prepared: &RevokedKeyQuarantine,
+) -> Result<(), String> {
+    match delete_quarantined_revoked_key_once(pool, crypto, prepared).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let scheduled =
+                schedule_revoked_key_cleanup(pool.clone(), crypto.clone(), prepared.clone());
+            Err(format!(
+                "{e}；已吊销私钥保持隔离、不会被供出{}",
+                if scheduled {
+                    "，后台将重试删除"
+                } else {
+                    "，但后台重试线程启动失败，需重新执行吊销清理"
+                }
+            ))
+        }
+    }
+}
+
+/// One rollback attempt for step 3: restore/remove the marker
+/// row (conditional on this run's marker still being current)
+/// and lift/restore the in-memory quarantine to match.
+async fn rollback_revoked_key_quarantine_once(
+    pool: &SqlitePool,
+    prepared: &RevokedKeyQuarantine,
+) -> Result<(), String> {
+    let affected = match &prepared.previous_marker_encoded {
+        Some(previous) => {
+            sqlx::query(
+                "UPDATE sideload_storage SET value = ? WHERE key = ? AND value = ?",
+            )
+            .bind(previous)
+            .bind(&prepared.marker_key)
+            .bind(&prepared.marker_encoded)
+            .execute(pool)
+            .await
+        }
+        None => {
+            sqlx::query("DELETE FROM sideload_storage WHERE key = ? AND value = ?")
+                .bind(&prepared.marker_key)
+                .bind(&prepared.marker_encoded)
+                .execute(pool)
+                .await
+        }
+    }
+    .map_err(|e| format!("回滚私钥隔离标记失败：{e}"))?
+    .rows_affected();
+    if affected == 0 {
+        // A newer prepare owns the marker now; its quarantine
+        // must not be lifted by this older run. Check whether
+        // the marker row is simply already gone (rollback goal
+        // reached) or was replaced (leave everything alone).
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM sideload_storage WHERE key = ?",
+        )
+        .bind(&prepared.marker_key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("核对私钥隔离标记失败：{e}"))?;
+        if current.is_some() {
+            return Ok(());
+        }
+    }
+    if let Some(cache) = quarantine_cache(&prepared.scoped_key) {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        // Only touch the entry if it is still this run's; a
+        // newer quarantine (different digest) stays in force.
+        if guard.quarantined.get(&prepared.scoped_key) == Some(&prepared.digest) {
+            match &prepared.previous_digest {
+                Some(previous) => {
+                    guard
+                        .quarantined
+                        .insert(prepared.scoped_key.clone(), previous.clone());
+                }
+                None => {
+                    guard.quarantined.remove(&prepared.scoped_key);
+                }
+            }
+        }
+        guard.bump(&prepared.scoped_key);
+        guard.bump(&prepared.marker_key);
+    }
+    Ok(())
+}
+
+/// Step 3: every revocation definitively failed, so the key is
+/// still valid — lift the quarantine. Cleanup errors are
+/// returned and retried in background; until they succeed the
+/// key stays quarantined (fail-closed, availability only).
+pub async fn rollback_revoked_key_quarantine(
+    pool: &SqlitePool,
+    prepared: &RevokedKeyQuarantine,
+) -> Result<(), String> {
+    match rollback_revoked_key_quarantine_once(pool, prepared).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let scheduled = schedule_revoked_key_rollback(pool.clone(), prepared.clone());
+            Err(format!(
+                "{e}；私钥保持隔离状态{}",
+                if scheduled {
+                    "，后台将重试回滚"
+                } else {
+                    "，但后台重试线程启动失败"
+                }
+            ))
+        }
+    }
+}
+
+/// Background delete retry for a quarantined revoked key whose
+/// foreground delete failed. Bounded like the other storage
+/// background cleanups (~10 minutes); the persisted marker keeps
+/// the value unservable even if this gives up or the process
+/// restarts first. Returns false when the thread cannot spawn.
+fn schedule_revoked_key_cleanup(
+    pool: SqlitePool,
+    crypto: Crypto,
+    prepared: RevokedKeyQuarantine,
+) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name("sb-revoked-key-cleanup".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!("revoked-key cleanup runtime failed: {e}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                for attempt in 0..300u32 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    if delete_quarantined_revoked_key_once(&pool, &crypto, &prepared)
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                tracing::error!(
+                    "revoked-key cleanup for {} gave up; quarantine marker remains, value stays unservable",
+                    crate::server::auth::mask_tail(&prepared.scoped_key)
+                );
+            });
+        });
+    if let Err(e) = &spawned {
+        tracing::error!("revoked-key cleanup thread spawn failed: {e}");
+    }
+    spawned.is_ok()
+}
+
+/// Background rollback retry; same bounds and honesty rules as
+/// the cleanup retry. Conditional marker handling inside
+/// `rollback_revoked_key_quarantine_once` keeps an older run's
+/// retry from lifting a newer run's quarantine.
+fn schedule_revoked_key_rollback(
+    pool: SqlitePool,
+    prepared: RevokedKeyQuarantine,
+) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name("sb-revoked-key-rollback".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!("revoked-key rollback runtime failed: {e}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                for attempt in 0..300u32 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    if rollback_revoked_key_quarantine_once(&pool, &prepared)
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                tracing::error!(
+                    "revoked-key rollback for {} gave up; key stays quarantined",
+                    crate::server::auth::mask_tail(&prepared.scoped_key)
+                );
+            });
+        });
+    if let Err(e) = &spawned {
+        tracing::error!("revoked-key rollback thread spawn failed: {e}");
+    }
+    spawned.is_ok()
 }
 
 impl DbStorage {
@@ -129,18 +650,58 @@ impl DbStorage {
                     cache.version_of(key)
                         == snap_versions.get(key).copied().unwrap_or(0)
                 };
+                let rows: Vec<(String, String)> = rows
+                    .into_iter()
+                    .map(|row| {
+                        use sqlx::Row;
+                        (row.get("key"), row.get("value"))
+                    })
+                    .collect();
                 let mut seen = std::collections::HashSet::new();
-                for row in rows {
-                    use sqlx::Row;
-                    let key: String = row.get("key");
-                    let value: String = row.get("value");
+                // N1 marker pass first: re-derive revoked-key
+                // quarantine from persisted markers before any
+                // value is cached, so a restart cannot resurrect
+                // a revoked private key whose row delete failed.
+                // Version-guarded like values: a prepare that
+                // landed while this load was in flight owns the
+                // newer in-memory entry.
+                for (key, value) in &rows {
                     seen.insert(key.clone());
+                    let Some(target) = key.strip_suffix(REVOKED_MARKER_SUFFIX) else {
+                        continue;
+                    };
+                    if !unchanged(&cache, key) || !unchanged(&cache, target) {
+                        continue;
+                    }
+                    let digest = decode_value(crypto, key, value)
+                        .and_then(|plain| parse_revoked_marker(&plain))
+                        .unwrap_or(None);
+                    // Block-everything (unknown) is stricter than
+                    // a digest entry and is never downgraded by a
+                    // stale marker read.
+                    if cache.quarantined.get(target) != Some(&None) {
+                        cache.quarantined.insert(target.to_string(), digest);
+                    }
+                    if let Some(cached) = cache.values.get(target).cloned() {
+                        if cache.quarantine_blocks(target, &cached) {
+                            cache.values.remove(target);
+                        }
+                    }
+                }
+                for (key, value) in rows {
+                    if is_revoked_marker_key(&key) {
+                        continue;
+                    }
                     if !unchanged(&cache, &key) {
                         continue;
                     }
                     match decode_value(crypto, &key, &value) {
                         Some(plain) => {
-                            cache.values.insert(key, plain);
+                            if cache.quarantine_blocks(&key, &plain) {
+                                cache.values.remove(&key);
+                            } else {
+                                cache.values.insert(key, plain);
+                            }
                         }
                         None => {
                             cache.values.remove(&key);
@@ -172,16 +733,108 @@ impl DbStorage {
         format!("{}/{}", self.prefix, key)
     }
 
+    /// N1: if no in-memory quarantine entry exists for `scoped`,
+    /// check the persisted marker row and adopt it. load()
+    /// normally does this, but a load that skipped applying rows
+    /// (generation moved mid-load) must not leave retrieve/store
+    /// able to serve or re-store revoked material. Returns the
+    /// adopted quarantine when a marker row was read, so the
+    /// caller can schedule cleanup of a surviving key row.
+    /// Marker read failure is an error: fail closed, never serve
+    /// or store on an unchecked key.
+    fn refresh_quarantine_from_marker(
+        &self,
+        scoped: &str,
+        budget: Duration,
+    ) -> Result<Option<RevokedKeyQuarantine>, rootcause::Report> {
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.quarantined.contains_key(scoped) {
+                return Ok(None);
+            }
+        }
+        let marker_key = revoked_marker_key(scoped);
+        let Some(marker_encoded) = self.read_raw_within(&marker_key, budget)? else {
+            return Ok(None);
+        };
+        let digest = decode_value(&self.crypto, &marker_key, &marker_encoded)
+            .and_then(|plain| parse_revoked_marker(&plain))
+            .unwrap_or(None);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            // A prepare may have landed while the marker read was
+            // in flight; its in-memory entry is newer and wins.
+            cache
+                .quarantined
+                .entry(scoped.to_string())
+                .or_insert_with(|| digest.clone());
+            if let Some(cached) = cache.values.get(scoped).cloned() {
+                if cache.quarantine_blocks(scoped, &cached) {
+                    cache.values.remove(scoped);
+                }
+            }
+        }
+        Ok(Some(RevokedKeyQuarantine {
+            scoped_key: scoped.to_string(),
+            marker_key,
+            marker_encoded,
+            digest,
+            pre_existing: true,
+            previous_marker_encoded: None,
+            previous_digest: None,
+        }))
+    }
+
     fn store_inner(
         &self,
         key: &str,
         value: &str,
         timeout: Duration,
     ) -> Result<(), rootcause::Report> {
+        let started = std::time::Instant::now();
         let scoped = self.scoped_key(key);
+        if is_revoked_marker_key(&scoped) {
+            return Err(rootcause::report!(
+                "DbStorage store refused: revoked-key marker keys are internal"
+            ));
+        }
+        // N1: revoked material must not be re-stored under its
+        // key (e.g. a stale writer holding the old private key).
+        // The marker read shares this operation's total budget
+        // (P2-7): it must not add a second full timeout, and a
+        // wedged worker fails the store closed instead of
+        // letting it queue past its deadline.
+        let adopted = self.refresh_quarantine_from_marker(
+            &scoped,
+            timeout.saturating_sub(started.elapsed()),
+        )?;
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.quarantine_blocks(&scoped, value) {
+                drop(cache);
+                if let Some(prepared) = adopted {
+                    schedule_revoked_key_cleanup(
+                        self.pool.clone(),
+                        self.crypto.clone(),
+                        prepared,
+                    );
+                }
+                return Err(rootcause::report!(
+                    "DbStorage store refused: value is quarantined revoked material"
+                ));
+            }
+        }
         // Write through first: a failed DB write must not leave the
-        // cache claiming a value that was never persisted.
-        let result = self.write_through(&scoped, Some(value), timeout)?;
+        // cache claiming a value that was never persisted. The
+        // write phase gets the budget remaining after the marker
+        // read, keeping the caller's total bound intact.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(rootcause::report!(
+                "DbStorage store timed out before write phase"
+            ));
+        }
+        let result = self.write_through(&scoped, Some(value), remaining)?;
         match result.outcome {
             WriteOutcome::Applied(true) => {}
             WriteOutcome::Applied(false) | WriteOutcome::Skipped => {
@@ -195,6 +848,17 @@ impl DbStorage {
             }
         }
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        // N1: a quarantine prepare may have landed while this
+        // write was in flight. The row may now hold the revoked
+        // value again, but it is unservable (retrieve checks the
+        // quarantine) and the prepare's delete/background cleanup
+        // removes it; reporting success would be a lie.
+        if cache.quarantine_blocks(&scoped, value) {
+            cache.values.remove(&scoped);
+            return Err(rootcause::report!(
+                "DbStorage store refused: value is quarantined revoked material"
+            ));
+        }
         if cache.version_of(&scoped) == result.version
             && cache.generation == result.generation
         {
@@ -206,8 +870,17 @@ impl DbStorage {
         // row while this store was finishing). Success is only
         // truthful if the row still holds exactly this write.
         drop(cache);
-        match self.read_raw(&scoped) {
-            Ok(raw) if raw.as_deref() == result.encoded.as_deref() => Ok(()),
+        match self.read_raw_within(&scoped, timeout.saturating_sub(started.elapsed())) {
+            Ok(raw) if raw.as_deref() == result.encoded.as_deref() => {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.quarantine_blocks(&scoped, value) {
+                    Err(rootcause::report!(
+                        "DbStorage store refused: value is quarantined revoked material"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
             _ => Err(rootcause::report!(
                 "DbStorage store superseded by a newer delete/evict"
             )),
@@ -219,7 +892,13 @@ impl DbStorage {
         key: &str,
         timeout: Duration,
     ) -> Result<bool, rootcause::Report> {
+        let started = std::time::Instant::now();
         let scoped = self.scoped_key(key);
+        if is_revoked_marker_key(&scoped) {
+            return Err(rootcause::report!(
+                "DbStorage delete refused: revoked-key marker keys are internal"
+            ));
+        }
         let cache_had = {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.values.contains_key(&scoped)
@@ -233,7 +912,9 @@ impl DbStorage {
                 // it); a surviving row means this delete did NOT
                 // happen and must not report Ok(false) as if the
                 // secret were gone.
-                match self.read_raw(&scoped) {
+                match self
+                    .read_raw_within(&scoped, timeout.saturating_sub(started.elapsed()))
+                {
                     Ok(None) => return Ok(true),
                     _ => {
                         return Err(rootcause::report!(
@@ -253,7 +934,7 @@ impl DbStorage {
         // Moved after the post-check: verify the end state before
         // claiming the delete happened.
         drop(cache);
-        match self.read_raw(&scoped) {
+        match self.read_raw_within(&scoped, timeout.saturating_sub(started.elapsed())) {
             Ok(None) => Ok(existed),
             _ => Err(rootcause::report!(
                 "DbStorage delete superseded; value still present"
@@ -266,10 +947,12 @@ impl DbStorage {
     ///
     /// Timeout semantics (the caller must never be told "failed"
     /// while the value sits readable in the DB, nor "ok" for a
-    /// write that never landed): on timeout the version is bumped
-    /// (a still-queued job will skip; a job mid-SQL undoes itself
-    /// at its post-check), then a reconcile job queued FIFO behind
-    /// the write reads the DB truth. If the write did land (reply
+    /// write that never landed): on timeout the write is
+    /// invalidated if it still owns the key (a still-queued job
+    /// will skip; a job mid-SQL undoes itself at its post-check),
+    /// then reconcile waits for the job's terminal phase and
+    /// reads the DB truth directly, off the worker queue. If
+    /// the write did land (reply
     /// lost after the post-check), the caller gets success with
     /// the cache backfilled; if it did not, the caller gets the
     /// error and no readable residue remains. Only if reconcile
@@ -289,11 +972,12 @@ impl DbStorage {
             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump(key)
         };
-        // Phase flag shared with the write job: 1 once its
-        // post-check passed (it will no longer undo itself), so
-        // a lost-reply reconcile can tell "landed for good" from
-        // "landed but about to be undone".
-        let phase = Arc::new(AtomicU8::new(0));
+        // Phase flag shared with the write job: terminal on
+        // every exit (committed / not-landed / undo-failed),
+        // so a lost-reply reconcile can tell "landed for good"
+        // from "landed but about to be undone" from "never
+        // landed" without guessing from a row read.
+        let phase = Arc::new(AtomicU8::new(PHASE_PENDING));
         let outcome = run_blocking(
             self.pool.clone(),
             key.to_string(),
@@ -313,18 +997,15 @@ impl DbStorage {
             }),
             Err(BlockingError::NotQueued) => {
                 // The job never queued, so nothing can land later.
-                let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-                guard.bump(key);
-                guard.values.remove(key);
+                // Conditional: a newer write may already own the
+                // key and must not be invalidated by our failure.
+                invalidate_if_current(&self.cache, key, version, generation);
                 Err(rootcause::report!(
                     "DbStorage blocking pool unavailable or full"
                 ))
             }
             Err(BlockingError::Failed(message)) => {
-                let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-                guard.bump(key);
-                guard.values.remove(key);
-                drop(guard);
+                invalidate_if_current(&self.cache, key, version, generation);
                 if message.starts_with(UNDO_FAILED_MARKER) {
                     // The superseded store's undo exhausted its
                     // retries; schedule the conditional cleanup in
@@ -343,24 +1024,22 @@ impl DbStorage {
                 Err(rootcause::report!("DbStorage operation failed: {message}"))
             }
             Err(BlockingError::TimedOut) => {
-                // Invalidate first: queued job skips, mid-SQL job
-                // undoes at post-check. Evict cache so retrieve
-                // re-reads DB truth meanwhile.
-                let (bumped_version, bumped_generation) = {
-                    let mut guard =
-                        self.cache.lock().unwrap_or_else(|p| p.into_inner());
-                    let bumped = guard.bump(key);
-                    guard.values.remove(key);
-                    bumped
-                };
-                // Reconcile by reading the DB directly, NOT via
-                // the single FIFO worker: a lost-reply write job
-                // (SQL + post-check done, reply delayed) still
-                // occupies the worker, so a queued reconcile
-                // would time out behind it and misreport a
-                // landed write as unknown (then undo it). The
-                // phase flag distinguishes landed-for-good
-                // (post-check passed) from landed-but-will-undo.
+                // Invalidate first IF we still own the key:
+                // queued job skips, mid-SQL job undoes at
+                // post-check, cache evicted so retrieve re-reads
+                // DB truth meanwhile. If a newer write already
+                // claimed the key, bumping here would kill THAT
+                // write instead; its claim already supersedes
+                // this job at its pre/post check.
+                let (eff_version, eff_generation) =
+                    invalidate_if_current(&self.cache, key, version, generation);
+                // Reconcile off the single FIFO worker: a
+                // lost-reply write job (SQL + post-check done,
+                // reply delayed) still occupies the worker, so a
+                // queued reconcile would time out behind it and
+                // misreport a landed write as unknown (then undo
+                // it). The terminal phase decides; the DB is
+                // read directly, once, after the phase settles.
                 let reconcile = reconcile_direct(
                     self.pool.clone(),
                     key,
@@ -369,51 +1048,77 @@ impl DbStorage {
                     reconcile_phase_timeout(timeout),
                 );
                 match reconcile {
-                    Ok(landed) => {
-                        if landed {
-                            if let Some(plain) = value {
-                                let mut guard = self
-                                    .cache
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                if guard.version_of(key) == bumped_version
-                                    && guard.generation == bumped_generation
-                                {
-                                    guard
-                                        .values
-                                        .insert(key.to_string(), plain.to_string());
-                                }
+                    ReconcileOutcome::Landed(true) => {
+                        if let Some(plain) = value {
+                            let mut guard =
+                                self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.version_of(key) == eff_version
+                                && guard.generation == eff_generation
+                            {
+                                guard
+                                    .values
+                                    .insert(key.to_string(), plain.to_string());
                             }
-                            Ok(WriteResult {
-                                outcome: WriteOutcome::Applied(true),
-                                version: bumped_version,
-                                generation: bumped_generation,
-                                encoded,
-                            })
-                        } else {
-                            Err(rootcause::report!(
-                                "DbStorage operation timed out and did not persist"
-                            ))
                         }
+                        Ok(WriteResult {
+                            outcome: WriteOutcome::Applied(true),
+                            version: eff_version,
+                            generation: eff_generation,
+                            encoded,
+                        })
                     }
-                    Err(_) => {
+                    ReconcileOutcome::Landed(false) => Err(rootcause::report!(
+                        "DbStorage operation timed out and did not persist"
+                    )),
+                    ReconcileOutcome::Residue => {
+                        // Undo failed and our exact value is
+                        // still readable: conditional cleanup in
+                        // the background, honest error now. This
+                        // also covers the lost-reply case, where
+                        // the job's undo-failed reply never
+                        // reaches a caller that already timed out.
+                        if let Some(enc) = &encoded {
+                            schedule_conditional_undo(
+                                self.pool.clone(),
+                                key.to_string(),
+                                enc.clone(),
+                            );
+                        }
+                        Err(rootcause::report!(
+                            "DbStorage store superseded and undo failed; background cleanup scheduled"
+                        ))
+                    }
+                    ReconcileOutcome::Unknown => {
                         // Worker wedged past both waits: hand the
                         // end-state enforcement to a background
                         // retry and report the unknown outcome
                         // explicitly instead of a clean failure.
+                        // The delete retry is guarded by the
+                        // version/generation snapshot taken NOW:
+                        // any mutation after this point owns the
+                        // row and the retry must not delete it.
                         match &encoded {
                             Some(enc) => schedule_conditional_undo(
                                 self.pool.clone(),
                                 key.to_string(),
                                 enc.clone(),
                             ),
-                            None => schedule_delete_retry(
-                                self.pool.clone(),
-                                key.to_string(),
-                                self.cache.clone(),
-                                bumped_version,
-                                bumped_generation,
-                            ),
+                            None => {
+                                let (snap_version, snap_generation) = {
+                                    let guard = self
+                                        .cache
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    (guard.version_of(key), guard.generation)
+                                };
+                                schedule_delete_retry(
+                                    self.pool.clone(),
+                                    key.to_string(),
+                                    self.cache.clone(),
+                                    snap_version,
+                                    snap_generation,
+                                );
+                            }
                         }
                         Err(rootcause::report!(
                             "DbStorage operation timed out; outcome unknown, background reconciliation scheduled"
@@ -425,8 +1130,22 @@ impl DbStorage {
     }
 
     fn read_raw(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
+        self.read_raw_within(key, BLOCKING_TIMEOUT)
+    }
+
+    /// read_raw bounded by the caller's remaining total budget
+    /// (P2-7): the post-write verification read must not add a
+    /// second full BLOCKING_TIMEOUT on top of the write phase.
+    fn read_raw_within(
+        &self,
+        key: &str,
+        budget: Duration,
+    ) -> Result<Option<String>, rootcause::Report> {
+        if budget.is_zero() {
+            return Err(rootcause::report!("DbStorage read budget exhausted"));
+        }
         let key_owned = key.to_string();
-        run_blocking_query(self.pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
+        run_blocking_query(self.pool.clone(), budget, move |pool| async move {
             sqlx::query_scalar::<_, String>(
                 "SELECT value FROM sideload_storage WHERE key = ?",
             )
@@ -456,6 +1175,90 @@ fn reconcile_phase_timeout(total: Duration) -> Duration {
     total.mul_f64(0.4)
 }
 const UNDO_FAILED_MARKER: &str = "sb-undo-failed:";
+
+/// Write-job phase shared with a timed-out caller. Every job
+/// exit path stores a terminal phase (except a panic, which
+/// leaves PENDING and is therefore reported unknown): without
+/// terminal states a skipped/undone/failed job was
+/// indistinguishable from a still-running one, so reconcile
+/// burned its whole budget and misreported a definitively
+/// not-persisted write as "outcome unknown".
+const PHASE_PENDING: u8 = 0;
+const PHASE_COMMITTED: u8 = 1;
+const PHASE_NOT_LANDED: u8 = 2;
+const PHASE_UNDO_FAILED: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileOutcome {
+    /// Definitive: the write did (true) or did not (false)
+    /// persist as the current row state.
+    Landed(bool),
+    /// A superseded store's undo failed and its exact encoded
+    /// value is still the row: background conditional cleanup
+    /// must run, and the caller must not be told a clean
+    /// "did not persist".
+    Residue,
+    /// Still undecided at the deadline (job queued/wedged/
+    /// panicked): background end-state enforcement + explicit
+    /// unknown-outcome error.
+    Unknown,
+}
+
+/// Pure phase+row decision, split out for table tests. `raw`
+/// is a fresh read taken AFTER the terminal phase was
+/// observed, so it cannot predate the commit it judges.
+fn phase_outcome(
+    phase: u8,
+    raw: Option<&str>,
+    encoded: &Option<String>,
+) -> ReconcileOutcome {
+    match phase {
+        PHASE_COMMITTED | PHASE_NOT_LANDED => {
+            let landed = match encoded {
+                Some(enc) => raw == Some(enc.as_str()),
+                None => raw.is_none(),
+            };
+            // A not-landed store whose exact encoded value is
+            // nevertheless the row is residue, not success.
+            if phase == PHASE_NOT_LANDED && encoded.is_some() && landed {
+                ReconcileOutcome::Residue
+            } else {
+                ReconcileOutcome::Landed(landed)
+            }
+        }
+        PHASE_UNDO_FAILED => match encoded {
+            Some(enc) if raw == Some(enc.as_str()) => ReconcileOutcome::Residue,
+            // Overwritten/gone meanwhile: nothing of ours remains.
+            _ => ReconcileOutcome::Landed(false),
+        },
+        _ => ReconcileOutcome::Unknown,
+    }
+}
+
+/// Invalidate a timed-out/failed write ONLY if it still owns
+/// the key. An unconditional bump also invalidated a newer
+/// concurrent write that had already claimed the key (its job
+/// then skipped/undid itself and its cache entry was evicted),
+/// turning one caller's timeout into another's failure.
+/// Returns the (version, generation) the caller should report
+/// in its WriteResult: the bumped pair when invalidated, else
+/// the write's own pair (so the caller's final version check
+/// still observes the newer mutation).
+fn invalidate_if_current(
+    cache: &Mutex<SharedCache>,
+    key: &str,
+    version: u64,
+    generation: u64,
+) -> (u64, u64) {
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.version_of(key) == version && guard.generation == generation {
+        let bumped = guard.bump(key);
+        guard.values.remove(key);
+        bumped
+    } else {
+        (version, generation)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteOutcome {
@@ -500,33 +1303,44 @@ impl BlockingError {
 /// never removed). Retries enqueue + SQL bounded; logs if it
 /// ultimately cannot run.
 fn schedule_conditional_undo(pool: SqlitePool, key: String, encoded: String) {
-    std::thread::spawn(move || {
-        for attempt in 0..30u32 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_secs(2));
+    // Builder::spawn, not thread::spawn: a spawn failure must
+    // log, not panic the caller that is already reporting an
+    // error. Retries span ~10 minutes of queue-full/wedged
+    // worker; an attempt that enqueues but times out waiting
+    // for its reply still executes later on the FIFO worker,
+    // so giving up the wait does not give up the cleanup.
+    let spawned = std::thread::Builder::new()
+        .name("sb-storage-undo".to_string())
+        .spawn(move || {
+            for attempt in 0..300u32 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                let key = key.clone();
+                let encoded = encoded.clone();
+                let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
+                    sqlx::query(
+                        "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
+                    )
+                    .bind(&key)
+                    .bind(&encoded)
+                    .execute(&pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("sqlx: {e}"))
+                });
+                if result.is_ok() {
+                    return;
+                }
             }
-            let key = key.clone();
-            let encoded = encoded.clone();
-            let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
-                sqlx::query(
-                    "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
-                )
-                .bind(&key)
-                .bind(&encoded)
-                .execute(&pool)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("sqlx: {e}"))
-            });
-            if result.is_ok() {
-                return;
-            }
-        }
-        tracing::error!(
-            "DbStorage background undo for {} gave up; a superseded value may remain",
-            crate::server::auth::mask_tail(&key)
-        );
-    });
+            tracing::error!(
+                "DbStorage background undo for {} gave up; a superseded value may remain",
+                crate::server::auth::mask_tail(&key)
+            );
+        });
+    if let Err(e) = spawned {
+        tracing::error!("DbStorage background undo thread spawn failed: {e}");
+    }
 }
 
 /// Background delete retry for a delete whose outcome timed out
@@ -540,41 +1354,69 @@ fn schedule_delete_retry(
     version: u64,
     generation: u64,
 ) {
-    std::thread::spawn(move || {
-        for attempt in 0..30u32 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            // P2-6: only delete while no newer mutation has
-            // claimed the key. A version/generation move means a
-            // newer store/delete owns the row now; deleting
-            // unconditionally would remove the new value.
-            {
-                let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.version_of(&key) != version
-                    || guard.generation != generation
-                {
+    let spawned = std::thread::Builder::new()
+        .name("sb-storage-delete-retry".to_string())
+        .spawn(move || {
+            for attempt in 0..300u32 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                let key = key.clone();
+                let cache = cache.clone();
+                // The version/generation guard is re-checked
+                // INSIDE the worker job, at execution time, not
+                // only before enqueue: checking before enqueue
+                // left the whole queue wait unguarded, and the
+                // unconditional DELETE then removed whatever
+                // row was current when it finally ran. Inside
+                // the job: a newer mutation that claimed the
+                // key before this job runs aborts the retry; a
+                // mutation claiming it after the check queues
+                // its own job behind this one (single FIFO
+                // worker) and therefore wins. The delete itself
+                // is conditional on the exact value read in the
+                // same job, so a direct-SQL writer interleaving
+                // between read and delete is not clobbered.
+                let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
+                    {
+                        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.version_of(&key) != version
+                            || guard.generation != generation
+                        {
+                            return Ok(());
+                        }
+                    }
+                    let raw: Option<String> = sqlx::query_scalar(
+                        "SELECT value FROM sideload_storage WHERE key = ?",
+                    )
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|e| format!("sqlx: {e}"))?;
+                    if let Some(raw) = raw {
+                        sqlx::query(
+                            "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
+                        )
+                        .bind(&key)
+                        .bind(&raw)
+                        .execute(&pool)
+                        .await
+                        .map_err(|e| format!("sqlx: {e}"))?;
+                    }
+                    Ok(())
+                });
+                if result.is_ok() {
                     return;
                 }
             }
-            let key = key.clone();
-            let result = run_blocking_query(pool.clone(), BLOCKING_TIMEOUT, move |pool| async move {
-                sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
-                    .bind(&key)
-                    .execute(&pool)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("sqlx: {e}"))
-            });
-            if result.is_ok() {
-                return;
-            }
-        }
-        tracing::error!(
-            "DbStorage background delete for {} gave up",
-            crate::server::auth::mask_tail(&key)
-        );
-    });
+            tracing::error!(
+                "DbStorage background delete for {} gave up",
+                crate::server::auth::mask_tail(&key)
+            );
+        });
+    if let Err(e) = spawned {
+        tracing::error!("DbStorage background delete thread spawn failed: {e}");
+    }
 }
 
 type BlockingJob =
@@ -644,72 +1486,111 @@ fn blocking_sender() -> tokio::sync::mpsc::Sender<BlockingJob> {
 }
 
 
-/// Direct DB read for reconcile, bypassing the storage worker
-/// queue (see write_through). Returns Ok(true) when the write
-/// landed for good, Ok(false) when it definitively did not,
-/// Err when still undecided at the deadline.
+/// Reconcile a timed-out write off the storage worker queue
+/// (see write_through). Waits for the job's terminal phase,
+/// then reads the DB directly ONCE: reading before the phase
+/// settles can return the pre-commit row and then pair it
+/// with a just-committed phase, misreporting a landed write
+/// as not persisted (and leaving it readable with no cleanup
+/// scheduled). Polling only the atomic phase also avoids
+/// spawning a thread + runtime + pool connection per poll
+/// iteration against a possibly locked DB.
 fn reconcile_direct(
     pool: SqlitePool,
     key: &str,
     encoded: &Option<String>,
     phase: &Arc<AtomicU8>,
     budget: Duration,
-) -> Result<bool, BlockingError> {
+) -> ReconcileOutcome {
     let deadline = std::time::Instant::now() + budget;
-    loop {
+    let settled = loop {
+        let current = phase.load(Ordering::SeqCst);
+        if current != PHASE_PENDING {
+            break current;
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err(BlockingError::TimedOut);
+            return ReconcileOutcome::Unknown;
         }
-        let (reply_tx, reply_rx) =
-            std::sync::mpsc::channel::<Result<Option<String>, String>>();
-        let pool = pool.clone();
-        let key_owned = key.to_string();
-        let spawned = std::thread::Builder::new()
-            .name("sb-storage-reconcile".to_string())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = reply_tx.send(Err(format!("runtime: {e}")));
-                        return;
-                    }
-                };
-                let result = rt.block_on(async move {
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        // Phase settled but no budget left to read the row:
+        // decide from the phase alone (store_inner/delete_inner
+        // still re-verify against the DB when the version has
+        // moved since).
+        return match settled {
+            PHASE_COMMITTED => ReconcileOutcome::Landed(true),
+            PHASE_UNDO_FAILED => ReconcileOutcome::Residue,
+            _ => ReconcileOutcome::Landed(false),
+        };
+    }
+    match read_raw_direct(pool, key, remaining) {
+        Ok(raw) => phase_outcome(settled, raw.as_deref(), encoded),
+        Err(_) => match settled {
+            // Read failed (locked/pool-starved) but the phase is
+            // definitive about the job itself. Committed must
+            // NOT fall into background conditional undo, which
+            // would delete a landed value.
+            PHASE_COMMITTED => ReconcileOutcome::Landed(true),
+            PHASE_UNDO_FAILED => ReconcileOutcome::Residue,
+            _ => ReconcileOutcome::Landed(false),
+        },
+    }
+}
+
+/// One direct DB read on a throwaway thread/runtime, bounded
+/// by `budget` including pool acquisition: the thread must
+/// not linger holding (or waiting for) a pool connection long
+/// past the caller's deadline.
+fn read_raw_direct(
+    pool: SqlitePool,
+    key: &str,
+    budget: Duration,
+) -> Result<Option<String>, BlockingError> {
+    let (reply_tx, reply_rx) =
+        std::sync::mpsc::channel::<Result<Option<String>, String>>();
+    let key_owned = key.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("sb-storage-reconcile".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = reply_tx.send(Err(format!("runtime: {e}")));
+                    return;
+                }
+            };
+            let result = rt.block_on(async move {
+                let mut conn = tokio::time::timeout(budget, pool.acquire())
+                    .await
+                    .map_err(|_| "pool acquire timed out".to_string())?
+                    .map_err(|e| format!("sqlx: {e}"))?;
+                tokio::time::timeout(
+                    budget,
                     sqlx::query_scalar::<_, String>(
                         "SELECT value FROM sideload_storage WHERE key = ?",
                     )
                     .bind(&key_owned)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(|e| format!("sqlx: {e}"))
-                });
-                let _ = reply_tx.send(result);
+                    .fetch_optional(&mut *conn),
+                )
+                .await
+                .map_err(|_| "read timed out".to_string())?
+                .map_err(|e| format!("sqlx: {e}"))
             });
-        if spawned.is_err() {
-            return Err(BlockingError::TimedOut);
-        }
-        let raw = match reply_rx.recv_timeout(remaining) {
-            Ok(Ok(raw)) => raw,
-            Ok(Err(e)) => return Err(BlockingError::Failed(e)),
-            Err(_) => return Err(BlockingError::TimedOut),
-        };
-        let landed = match encoded {
-            Some(enc) => raw.as_deref() == Some(enc.as_str()),
-            None => raw.is_none(),
-        };
-        if phase.load(Ordering::SeqCst) == 1 {
-            // Post-check passed: the job will not undo itself,
-            // so the row state is the final truth.
-            return Ok(landed);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(BlockingError::TimedOut);
-        }
-        std::thread::sleep(Duration::from_millis(10));
+            let _ = reply_tx.send(result);
+        });
+    if spawned.is_err() {
+        return Err(BlockingError::TimedOut);
+    }
+    match reply_rx.recv_timeout(budget) {
+        Ok(Ok(raw)) => Ok(raw),
+        Ok(Err(e)) => Err(BlockingError::Failed(e)),
+        Err(_) => Err(BlockingError::TimedOut),
     }
 }
 
@@ -820,6 +1701,7 @@ fn run_blocking(
                 // Superseded (or evicted) while queued: skip SQL
                 // so a timed-out store cannot resurrect a token
                 // a newer delete already removed.
+                phase.store(PHASE_NOT_LANDED, Ordering::SeqCst);
                 return Ok(WriteOutcome::Skipped);
             }
         }
@@ -841,7 +1723,19 @@ fn run_blocking(
                 .await
                 .map(|r| r.rows_affected() > 0)
         }
-        .map_err(|e| format!("sqlx: {e}"))?;
+        .map_err(|e| format!("sqlx: {e}"));
+        let result = match result {
+            Ok(rows) => rows,
+            Err(e) => {
+                // Single-statement autocommit: an execute error
+                // means the statement was not applied. Terminal
+                // phase, so a timed-out caller's reconcile reports
+                // "did not persist" instead of burning its budget
+                // on a job that already failed.
+                phase.store(PHASE_NOT_LANDED, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
         #[cfg(test)]
         test_hooks::maybe_delay(test_hooks::DelayPoint::AfterSql);
         // Post-write recheck: the pre-write check and the SQL are
@@ -891,12 +1785,14 @@ fn run_blocking(
                     }
                 }
                 if !undone {
+                    phase.store(PHASE_UNDO_FAILED, Ordering::SeqCst);
                     return Err(format!("{UNDO_FAILED_MARKER}{last_err}"));
                 }
             }
+            phase.store(PHASE_NOT_LANDED, Ordering::SeqCst);
             return Ok(WriteOutcome::Skipped);
         }
-        phase.store(1, Ordering::SeqCst);
+        phase.store(PHASE_COMMITTED, Ordering::SeqCst);
         #[cfg(test)]
         test_hooks::maybe_delay(test_hooks::DelayPoint::AfterPostCheck);
         Ok(WriteOutcome::Applied(result))
@@ -910,14 +1806,27 @@ impl SideloadingStorage for DbStorage {
 
     fn retrieve(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
         let scoped = self.scoped_key(key);
+        if is_revoked_marker_key(&scoped) {
+            return Ok(None);
+        }
         {
-            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(v) = cache.values.get(&scoped) {
-                return Ok(Some(v.clone()));
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(v) = cache.values.get(&scoped).cloned() {
+                // N1: quarantined revoked material is never
+                // served, cache hit or not.
+                if cache.quarantine_blocks(&scoped, &v) {
+                    cache.values.remove(&scoped);
+                    return Ok(None);
+                }
+                return Ok(Some(v));
             }
         }
-        // Cache miss: verify against the DB (another writer may have
-        // stored it after this instance loaded) before answering.
+        // Cache miss: adopt any persisted quarantine marker
+        // first (fail closed on marker read error), then verify
+        // against the DB (another writer may have stored it
+        // after this instance loaded) before answering.
+        let adopted =
+            self.refresh_quarantine_from_marker(&scoped, BLOCKING_TIMEOUT)?;
         let (version_before, generation_before) = {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             (cache.version_of(&scoped), cache.generation)
@@ -925,6 +1834,18 @@ impl SideloadingStorage for DbStorage {
         match self.read_through(&scoped)? {
             Some(v) => {
                 let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.quarantine_blocks(&scoped, &v) {
+                    cache.values.remove(&scoped);
+                    drop(cache);
+                    if let Some(prepared) = adopted {
+                        schedule_revoked_key_cleanup(
+                            self.pool.clone(),
+                            self.crypto.clone(),
+                            prepared,
+                        );
+                    }
+                    return Ok(None);
+                }
                 // Only backfill if nobody mutated the key while
                 // the read was in flight.
                 if cache.version_of(&scoped) == version_before
@@ -1081,9 +2002,10 @@ mod tests {
         let (pool, storage) = test_storage(&prefix).await;
         let release = occupy_worker();
         // Store queues behind the occupied worker and times out;
-        // reconcile queues behind the store. Releasing the worker
-        // lets the store observe its invalidation and skip, then
-        // reconcile confirms nothing persisted.
+        // reconcile cannot settle while the worker is occupied.
+        // Releasing the worker lets the store observe its
+        // invalidation and skip; background cleanup confirms
+        // nothing persisted.
         let storage2 = DbStorage {
             prefix: storage.prefix.clone(),
             pool: storage.pool.clone(),
@@ -1117,7 +2039,11 @@ mod tests {
             Duration::from_millis(700),
         );
         let result = storage.store_inner("k", "secret", Duration::from_millis(250));
-        assert!(result.is_err(), "caller was told it failed");
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(
+            err.contains("did not persist") && !err.contains("unknown"),
+            "undone write is definitively not persisted, not unknown: {err}"
+        );
         // Undo (in-job or background) removes the residue.
         for _ in 0..50 {
             if db_count(&pool, &prefix).await == 0 {
@@ -1186,7 +2112,11 @@ mod tests {
             Duration::from_millis(700),
         );
         let result = storage.store_inner("k2", "secret2", Duration::from_millis(250));
-        assert!(result.is_err());
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(
+            err.contains("undo failed") && !err.contains("unknown"),
+            "undo-failed residue is named, not unknown: {err}"
+        );
         for _ in 0..80 {
             if db_count(&pool, &prefix).await == 0 {
                 break;
@@ -1339,4 +2269,357 @@ mod tests {
             assert!(value.starts_with('v'));
         }
     }
+    #[test]
+    fn phase_outcome_table() {
+        let enc = Some("enc:v1:aaa".to_string());
+        // Committed store: row match decides (a newer overwrite
+        // or delete after commit reports not-persisted).
+        assert_eq!(
+            phase_outcome(PHASE_COMMITTED, Some("enc:v1:aaa"), &enc),
+            ReconcileOutcome::Landed(true)
+        );
+        assert_eq!(
+            phase_outcome(PHASE_COMMITTED, Some("enc:v1:bbb"), &enc),
+            ReconcileOutcome::Landed(false)
+        );
+        assert_eq!(
+            phase_outcome(PHASE_COMMITTED, None, &enc),
+            ReconcileOutcome::Landed(false)
+        );
+        // Not-landed store: absent/overwritten is a clean
+        // failure; our exact value still present is residue.
+        assert_eq!(
+            phase_outcome(PHASE_NOT_LANDED, None, &enc),
+            ReconcileOutcome::Landed(false)
+        );
+        assert_eq!(
+            phase_outcome(PHASE_NOT_LANDED, Some("enc:v1:aaa"), &enc),
+            ReconcileOutcome::Residue
+        );
+        // Undo failed: residue only while our value remains.
+        assert_eq!(
+            phase_outcome(PHASE_UNDO_FAILED, Some("enc:v1:aaa"), &enc),
+            ReconcileOutcome::Residue
+        );
+        assert_eq!(
+            phase_outcome(PHASE_UNDO_FAILED, None, &enc),
+            ReconcileOutcome::Landed(false)
+        );
+        // Delete outcomes.
+        assert_eq!(
+            phase_outcome(PHASE_COMMITTED, None, &None),
+            ReconcileOutcome::Landed(true)
+        );
+        assert_eq!(
+            phase_outcome(PHASE_NOT_LANDED, Some("enc:v1:aaa"), &None),
+            ReconcileOutcome::Landed(false)
+        );
+        assert_eq!(
+            phase_outcome(PHASE_NOT_LANDED, None, &None),
+            ReconcileOutcome::Landed(true)
+        );
+        assert_eq!(
+            phase_outcome(PHASE_PENDING, None, &enc),
+            ReconcileOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn invalidate_if_current_spares_newer_write() {
+        let cache = Mutex::new(SharedCache::default());
+        let (v1, g1) = cache.lock().unwrap().bump("p/k");
+        cache
+            .lock()
+            .unwrap()
+            .values
+            .insert("p/k".to_string(), "old".to_string());
+        // Newer write claims the key.
+        let (v2, g2) = cache.lock().unwrap().bump("p/k");
+        cache
+            .lock()
+            .unwrap()
+            .values
+            .insert("p/k".to_string(), "new".to_string());
+        // The older write's timeout must not bump or evict.
+        assert_eq!(invalidate_if_current(&cache, "p/k", v1, g1), (v1, g1));
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.version_of("p/k"), v2);
+        assert_eq!(guard.values.get("p/k").map(String::as_str), Some("new"));
+        drop(guard);
+        // The current owner's invalidation still bumps+evicts.
+        let (v3, _) = invalidate_if_current(&cache, "p/k", v2, g2);
+        assert_eq!(v3, v2 + 1);
+        assert!(!cache.lock().unwrap().values.contains_key("p/k"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_timeout_does_not_kill_concurrent_newer_store() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("newerwins");
+        let (_pool, storage) = test_storage(&prefix).await;
+        let release = occupy_worker();
+        let mk = |storage: &DbStorage| DbStorage {
+            prefix: storage.prefix.clone(),
+            pool: storage.pool.clone(),
+            crypto: storage.crypto.clone(),
+            cache: storage.cache.clone(),
+        };
+        let a = mk(&storage);
+        let handle_a = std::thread::spawn(move || {
+            a.store_inner("k", "value-a", Duration::from_millis(300))
+        });
+        // B claims the key (version bump) before A's timeout
+        // invalidation runs; A's timeout must not kill B.
+        std::thread::sleep(Duration::from_millis(100));
+        let b = mk(&storage);
+        let handle_b = std::thread::spawn(move || {
+            b.store_inner("k", "value-b", Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        drop(release);
+        assert!(handle_a.join().unwrap().is_err(), "A timed out");
+        let result_b = handle_b.join().unwrap();
+        assert!(result_b.is_ok(), "newer store survives A's timeout: {result_b:?}");
+        assert_eq!(storage.retrieve("k").unwrap().as_deref(), Some("value-b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_delete_retry_spares_newer_value() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("delretry");
+        let (pool, storage) = test_storage(&prefix).await;
+        storage.store("k", "old").unwrap();
+        let scoped = format!("{prefix}/k");
+        let (snap_version, snap_generation) = {
+            let guard = storage.cache.lock().unwrap();
+            (guard.version_of(&scoped), guard.generation)
+        };
+        // A newer store lands after the retry was scheduled
+        // with the old snapshot: the retry must not delete it.
+        storage.store("k", "newer").unwrap();
+        schedule_delete_retry(
+            storage.pool.clone(),
+            scoped,
+            storage.cache.clone(),
+            snap_version,
+            snap_generation,
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(db_count(&pool, &prefix).await, 1, "newer row intact");
+        assert_eq!(storage.retrieve("k").unwrap().as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn revoked_marker_parse_shapes() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            parse_revoked_marker(&format!("revoked:v1:{digest}")),
+            Some(Some(digest))
+        );
+        assert_eq!(parse_revoked_marker("revoked:v1:unknown"), Some(None));
+        // Malformed markers parse to None; callers treat that as
+        // block-everything, never as "no quarantine".
+        assert_eq!(parse_revoked_marker("revoked:v1:xyz"), None);
+        assert_eq!(parse_revoked_marker("something-else"), None);
+    }
+
+    async fn scoped_row_count(pool: &SqlitePool, scoped: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sideload_storage WHERE key = ?")
+            .bind(scoped)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// N1 regression: the key row delete failing (injected SQL
+    /// error, the old swallowed-error path) must neither be
+    /// reported as success nor leave the revoked key servable —
+    /// in-process, after a fresh load (restart), or via re-store
+    /// of the same material. Background retry eventually deletes
+    /// the row; a fresh key under the same scoped key then works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_key_quarantine_blocks_service_until_deleted() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("revokequar");
+        let (pool, storage) = test_storage(&prefix).await;
+        let crypto = Crypto::new([9u8; 32]);
+        let inner = "abc/key";
+        let scoped = format!("{prefix}/{inner}");
+        storage.store(inner, "revoked-private-key").unwrap();
+
+        let prepared = prepare_revoked_key_quarantine(&pool, &crypto, &scoped)
+            .await
+            .unwrap();
+        assert!(!prepared.pre_existing());
+        // Row still present, but never served again.
+        assert_eq!(scoped_row_count(&pool, &scoped).await, 1);
+        assert_eq!(storage.retrieve(inner).unwrap(), None);
+        // Fresh load (restart) re-derives quarantine from marker.
+        let reloaded = DbStorage::load(storage.pool.clone(), &prefix, &crypto)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.retrieve(inner).unwrap(), None);
+        // Re-storing the same revoked material is refused.
+        assert!(storage.store(inner, "revoked-private-key").is_err());
+        assert_eq!(storage.retrieve(inner).unwrap(), None);
+
+        // Inject the DB failure the old code swallowed.
+        sqlx::query(&format!(
+            "CREATE TRIGGER sb_fail_key_delete BEFORE DELETE ON sideload_storage \
+             WHEN OLD.key = '{scoped}' \
+             BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = delete_quarantined_revoked_key(&pool, &crypto, &prepared)
+            .await
+            .unwrap_err();
+        assert!(err.contains("隔离"), "delete failure is reported: {err}");
+        assert_eq!(scoped_row_count(&pool, &scoped).await, 1, "row survived");
+        assert_eq!(
+            storage.retrieve(inner).unwrap(),
+            None,
+            "surviving revoked key still not served"
+        );
+
+        // Background retry deletes once the failure clears.
+        sqlx::query("DROP TRIGGER sb_fail_key_delete")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            if scoped_row_count(&pool, &scoped).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(scoped_row_count(&pool, &scoped).await, 0, "row deleted");
+
+        // Fresh key material under the same scoped key works;
+        // the revoked material stays refused and cannot clobber it.
+        storage.store(inner, "fresh-private-key").unwrap();
+        assert_eq!(
+            storage.retrieve(inner).unwrap().as_deref(),
+            Some("fresh-private-key")
+        );
+        assert!(storage.store(inner, "revoked-private-key").is_err());
+        assert_eq!(
+            storage.retrieve(inner).unwrap().as_deref(),
+            Some("fresh-private-key")
+        );
+    }
+
+    /// N1: every revocation definitively failed -> rollback
+    /// restores service; an interrupted run (marker already
+    /// persisted for the same value) is reported pre-existing
+    /// and its key stays quarantined until deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_key_quarantine_rollback_and_pre_existing() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("revokeroll");
+        let (pool, storage) = test_storage(&prefix).await;
+        let crypto = Crypto::new([9u8; 32]);
+        let inner = "abc/key";
+        let scoped = format!("{prefix}/{inner}");
+        storage.store(inner, "still-valid-key").unwrap();
+
+        let prepared = prepare_revoked_key_quarantine(&pool, &crypto, &scoped)
+            .await
+            .unwrap();
+        assert_eq!(storage.retrieve(inner).unwrap(), None);
+        rollback_revoked_key_quarantine(&pool, &prepared)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.retrieve(inner).unwrap().as_deref(),
+            Some("still-valid-key"),
+            "rollback restores the still-valid key"
+        );
+        assert_eq!(
+            scoped_row_count(&pool, &revoked_marker_key(&scoped)).await,
+            0,
+            "marker removed on rollback"
+        );
+
+        // Interrupted run: prepare, then prepare again without
+        // resolution — the second run must see pre-existing.
+        let first = prepare_revoked_key_quarantine(&pool, &crypto, &scoped)
+            .await
+            .unwrap();
+        assert!(!first.pre_existing());
+        let second = prepare_revoked_key_quarantine(&pool, &crypto, &scoped)
+            .await
+            .unwrap();
+        assert!(second.pre_existing(), "interrupted run detected");
+        assert_eq!(storage.retrieve(inner).unwrap(), None);
+        delete_quarantined_revoked_key(&pool, &crypto, &second)
+            .await
+            .unwrap();
+        assert_eq!(scoped_row_count(&pool, &scoped).await, 0);
+        assert_eq!(storage.retrieve(inner).unwrap(), None);
+        storage.store(inner, "fresh-private-key").unwrap();
+        assert_eq!(
+            storage.retrieve(inner).unwrap().as_deref(),
+            Some("fresh-private-key")
+        );
+    }
+
+    /// N1 unknown-digest path: an undecodable key row quarantines
+    /// block-everything; after the row is deleted the marker is
+    /// cleaned up so a fresh key is not blocked forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_key_quarantine_unknown_digest_cleans_up() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("revokeunk");
+        let (pool, storage) = test_storage(&prefix).await;
+        let crypto = Crypto::new([9u8; 32]);
+        let inner = "abc/key";
+        let scoped = format!("{prefix}/{inner}");
+        sqlx::query("INSERT INTO sideload_storage (key, value) VALUES (?, ?)")
+            .bind(&scoped)
+            .bind("enc:v1:not-base64!!")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let prepared = prepare_revoked_key_quarantine(&pool, &crypto, &scoped)
+            .await
+            .unwrap();
+        assert_eq!(storage.retrieve(inner).unwrap(), None);
+        assert!(
+            storage.store(inner, "fresh-private-key").is_err(),
+            "unknown-digest quarantine blocks every value"
+        );
+        delete_quarantined_revoked_key(&pool, &crypto, &prepared)
+            .await
+            .unwrap();
+        assert_eq!(scoped_row_count(&pool, &scoped).await, 0);
+        assert_eq!(
+            scoped_row_count(&pool, &revoked_marker_key(&scoped)).await,
+            0,
+            "unknown-digest marker cleaned up after delete"
+        );
+        storage.store(inner, "fresh-private-key").unwrap();
+        assert_eq!(
+            storage.retrieve(inner).unwrap().as_deref(),
+            Some("fresh-private-key")
+        );
+    }
+
 }

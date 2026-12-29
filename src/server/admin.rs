@@ -721,6 +721,28 @@ async fn verified_own_credential(headers: &HeaderMap) -> bool {
 /// cross-site form/fetch is rejected even though no cookie check
 /// would catch the management channel. Requests carrying their own
 /// token/password headers are not ambient and are exempt.
+/// True for a browser cross-site subresource/fetch request
+/// (img/script/fetch from another site), as opposed to a
+/// top-level navigation. Ambient management-channel auth does
+/// not need a cookie, so SameSite=Lax alone cannot stop a
+/// cross-site <img> GET from reaching a handler with side
+/// effects (install-link heal, stuck-session recovery,
+/// cleanup) on a loopback/tailnet address. Navigations stay
+/// allowed (deep links, downloads); non-browser clients send
+/// no Sec-Fetch-* and are unaffected.
+fn sec_fetch_cross_site_subresource(headers: &HeaderMap) -> bool {
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    let mode = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    site.as_deref() == Some("cross-site")
+        && matches!(mode.as_deref(), Some(m) if m != "navigate")
+}
+
 async fn csrf_ok(
     method: axum::http::Method,
     headers: HeaderMap,
@@ -728,6 +750,12 @@ async fn csrf_ok(
 ) -> bool {
     use axum::http::Method;
     if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        if method != Method::OPTIONS && sec_fetch_cross_site_subresource(&headers) {
+            // Own-credential callers (helper/device token) are
+            // not ambient and keep working; ambient-auth
+            // cross-site subresource GETs are refused.
+            return verified_own_credential(&headers).await;
+        }
         return true;
     }
     // Body-credential endpoints used by the non-browser helper:
@@ -772,19 +800,31 @@ async fn csrf_ok(
             .unwrap_or_default(),
         None,
     );
-    let origin_host = headers
+    let origin = headers
         .get(header::ORIGIN)
         .or_else(|| headers.get(header::REFERER))
         .and_then(|v| v.to_str().ok())
         .and_then(|v| {
             let (scheme, rest) = v.split_once("://")?;
-            Some(norm_host(
-                rest.split('/').next().unwrap_or_default(),
-                Some(&scheme.to_ascii_lowercase()),
+            let scheme = scheme.to_ascii_lowercase();
+            Some((
+                norm_host(
+                    rest.split('/').next().unwrap_or_default(),
+                    Some(&scheme),
+                ),
+                scheme,
             ))
         });
-    match origin_host {
-        Some(host) => !expected_host.is_empty() && host == expected_host,
+    match origin {
+        // Host must match, and an https deployment (trusted
+        // proxy forwarded proto) must not accept an http
+        // Origin for the same host: a plaintext same-host site
+        // is a different, weaker origin than the portal.
+        Some((host, scheme)) => {
+            !expected_host.is_empty()
+                && host == expected_host
+                && (!auth::is_https_request(&headers) || scheme == "https")
+        }
         // No Origin/Referer: only the login form itself is allowed
         // (login CSRF is bounded by the failure rate limit); every
         // other ambient-auth mutation must prove same-site origin.
@@ -937,10 +977,20 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
                 "这个操作需要先用管理员密码登录门户（仅管理通道/代理身份不够）",
             );
         }
-        // SB-SRV-14: reject oversized server-function bodies by
-        // Content-Length before materialization, and cap install
-        // upload concurrency in the gate (the in-handler semaphore
-        // ran only after the body was already in memory).
+        // CSRF before any body handling: a cross-site request
+        // must not occupy upload permits or gate buffering.
+        if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
+            return auth::api_error(
+                StatusCode::FORBIDDEN,
+                "csrf_check_failed",
+                "请求来源校验失败，请从门户页面操作",
+            );
+        }
+        // SB-SRV-14: reject oversized server-function bodies
+        // before Leptos materializes them, and cap install
+        // upload concurrency in the gate (the in-handler
+        // semaphore ran only after the body was already in
+        // memory).
         let _install_permit = if path.starts_with("/api/install_ipa") {
             static INSTALL_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
                 OnceLock::new();
@@ -973,13 +1023,38 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
                     "请求体太大，已拒绝",
                 );
             }
-        }
-        if !csrf_ok(req.method().clone(), req.headers().clone(), path.clone()).await {
-            return auth::api_error(
-                StatusCode::FORBIDDEN,
-                "csrf_check_failed",
-                "请求来源校验失败，请从门户页面操作",
+            // Chunked bodies carry no Content-Length, so the
+            // check above cannot see them; the router-wide
+            // DefaultBodyLimit (720MB, sized for install_ipa)
+            // would let a small JSON function materialize
+            // hundreds of MB. For the small per-function cap,
+            // buffer with a hard limit here (<=1MB) and hand
+            // the handler the buffered body. install_ipa keeps
+            // the Content-Length check + router limit +
+            // concurrency semaphore; buffering it here would
+            // defeat streaming.
+            let small_cap = cap <= 1024 * 1024;
+            let has_body_method = !matches!(
+                *req.method(),
+                axum::http::Method::GET
+                    | axum::http::Method::HEAD
+                    | axum::http::Method::OPTIONS
             );
+            if small_cap && has_body_method {
+                let (parts, body) = req.into_parts();
+                match axum::body::to_bytes(body, cap as usize).await {
+                    Ok(bytes) => {
+                        req = Request::from_parts(parts, axum::body::Body::from(bytes));
+                    }
+                    Err(_) => {
+                        return auth::api_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "body_too_large",
+                            "请求体太大，已拒绝",
+                        );
+                    }
+                }
+            }
         }
         let mut resp = next.run(req).await;
         add_security_headers(&mut resp, &path);
@@ -1365,4 +1440,27 @@ mod tests {
         headers.insert("x-admin-password", "secret".parse().unwrap());
         assert!(has_admin_credential(&headers));
     }
+    #[test]
+    fn sec_fetch_cross_site_subresource_detection() {
+        let mut headers = HeaderMap::new();
+        // Non-browser clients send nothing: unaffected.
+        assert!(!sec_fetch_cross_site_subresource(&headers));
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        headers.insert("sec-fetch-mode", "no-cors".parse().unwrap());
+        assert!(sec_fetch_cross_site_subresource(&headers));
+        headers.insert("sec-fetch-mode", "cors".parse().unwrap());
+        assert!(sec_fetch_cross_site_subresource(&headers));
+        // Top-level navigation (deep link / download) stays open.
+        headers.insert("sec-fetch-mode", "navigate".parse().unwrap());
+        assert!(!sec_fetch_cross_site_subresource(&headers));
+        headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        headers.insert("sec-fetch-mode", "cors".parse().unwrap());
+        assert!(!sec_fetch_cross_site_subresource(&headers));
+        headers.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(!sec_fetch_cross_site_subresource(&headers));
+        headers.insert("sec-fetch-site", "none".parse().unwrap());
+        headers.insert("sec-fetch-mode", "navigate".parse().unwrap());
+        assert!(!sec_fetch_cross_site_subresource(&headers));
+    }
+
 }

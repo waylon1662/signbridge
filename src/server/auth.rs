@@ -810,8 +810,12 @@ pub async fn require_admin_login(headers: &HeaderMap) -> Result<(), Response> {
 
 const METADATA_IPS: &[&str] = &["169.254.169.254", "100.100.100.200", "fd00:ec2::254"];
 
-/// Validate an anisette server URL: http(s) only, no credentials or
-/// fragment, https unless loopback, never a cloud-metadata address.
+/// Validate an anisette server URL: http(s) only, no credentials,
+/// fragment or query string, https unless loopback, never a
+/// cloud-metadata address. The query rejection lives here, at
+/// set/startup validation time (N6): the proxy appends `/v3/…`
+/// to this base, so a query could never work — accepting it here
+/// only deferred the failure to provider build time.
 pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
     let url = raw.trim();
     if url.len() > 2048 {
@@ -826,6 +830,9 @@ pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
     }
     if rest.contains('#') || rest.contains(char::is_whitespace) {
         return Err("Anisette 地址格式不对".into());
+    }
+    if rest.contains('?') {
+        return Err("Anisette 地址不能带查询参数".into());
     }
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
     if authority.contains('@') {
@@ -2351,6 +2358,41 @@ mod tests {
         assert!(normalize_udid("a".repeat(40).as_str()).is_some());
         assert!(normalize_udid("00008140-001A2B3C").is_none());
         assert!(normalize_udid("../../etc/passwd").is_none());
+    }
+
+    #[test]
+    fn anisette_url_query_rejected_at_validation() {
+        // N6 regression: a query string used to pass validation
+        // (set/startup succeeded) and only fail when the proxy
+        // parsed the upstream at provider build time. Every
+        // query shape must now be refused by validate itself,
+        // with the same message parse_upstream uses.
+        for url in [
+            "https://ani.example.com?x=1",
+            "https://ani.example.com/?x=1",
+            "https://ani.example.com/ani?x=1",
+            "https://ani.example.com/?",
+            "http://127.0.0.1:8080?x=1",
+            "https://[2606:4700::1]:8443/ani?x=1",
+        ] {
+            let err = validate_anisette_url(url).unwrap_err();
+            assert!(err.contains("查询参数"), "{url}: {err}");
+        }
+        // Query-free bases (incl. path prefix / trailing slash)
+        // stay accepted.
+        assert!(validate_anisette_url("https://ani.example.com/ani").is_ok());
+        assert!(validate_anisette_url("https://ani.example.com/ani/").is_ok());
+        assert!(validate_anisette_url("http://127.0.0.1:8080/ani").is_ok());
+    }
+
+    #[tokio::test]
+    async fn anisette_url_query_rejected_before_dns_at_set_time() {
+        // set_anisette_url / startup call the resolved variant:
+        // the query must be refused there too, before any DNS.
+        let err = validate_anisette_url_resolved("http://127.0.0.1:8080?x=1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("查询参数"), "{err}");
     }
 
     #[test]

@@ -1668,6 +1668,68 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     let total = certs.len();
     let mut revoked = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    // N1: quarantine the local cert private key (both email-case
+    // spellings isideload may have stored it under) and persist
+    // the marker BEFORE any remote revocation. If the marker
+    // cannot be persisted, abort with nothing revoked: deleting
+    // the key row after the fact with the SQL error swallowed
+    // used to leave a revoked key servable on the next retrieve.
+    let quarantines = {
+        use sha2::Digest;
+        let prefix = crate::server::sideload::account_storage_prefix(&row.apple_id);
+        let mut keys: Vec<String> = Vec::new();
+        for email in [row.apple_id.clone(), row.apple_id.to_lowercase()] {
+            let hash = hex::encode(sha2::Sha256::digest(email.as_bytes()));
+            let key = format!("{prefix}/{hash}/key");
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let mut prepared = Vec::new();
+        for key in &keys {
+            match crate::server::db::storage::prepare_revoked_key_quarantine(
+                &state.db,
+                &state.crypto,
+                key,
+            )
+            .await
+            {
+                Ok(quarantine) => prepared.push(quarantine),
+                Err(e) => {
+                    // Nothing revoked remotely yet: roll back
+                    // the quarantines already prepared so the
+                    // still-valid key keeps working.
+                    let mut rollback_notes = Vec::new();
+                    for quarantine in &prepared {
+                        if let Err(rollback_err) =
+                            crate::server::db::storage::rollback_revoked_key_quarantine(
+                                &state.db,
+                                quarantine,
+                            )
+                            .await
+                        {
+                            rollback_notes.push(rollback_err);
+                        }
+                    }
+                    crate::server::api::clear_portal_caches(&state);
+                    return Err(ServerFnError::new(format!(
+                        "吊销已中止（尚未吊销任何证书）：{e}{}",
+                        if rollback_notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；隔离回滚失败：{}", rollback_notes.join("；"))
+                        }
+                    )));
+                }
+            }
+        }
+        prepared
+    };
+    let quarantine_pre_existing = quarantines.iter().any(|q| q.pre_existing());
+    // A revocation whose outcome is unknown (timeout) or a run
+    // stopped before processing every cert: the key may already
+    // belong to a revoked cert, so its quarantine must stay.
+    let mut revoke_unknown = false;
 
     // SB-SRV-03: each revocation is deadline-bounded, and the
     // whole loop has a total cap. A deadline expiry stops the
@@ -1680,6 +1742,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     let mut certs = certs.into_iter().peekable();
     while let Some(cert) = certs.next() {
         if tokio::time::Instant::now() >= revoke_deadline {
+            revoke_unknown = true;
             failures.push(format!(
                 "吊销总时长超过 10 分钟，已停止；还有 {} 张未处理，请刷新证书列表核对后再操作",
                 certs.count() + 1
@@ -1703,6 +1766,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
                             crate::server::auth::is_portal_external_timeout(&e);
                         failures.push(format!("证书 {masked}: {e}"));
                         if timed_out {
+                            revoke_unknown = true;
                             let remaining = certs.count();
                             if remaining > 0 {
                                 failures.push(format!(
@@ -1718,20 +1782,46 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
         }
     }
 
-    // Local cert private key is dead weight once a revocation
-    // actually landed; if every revoke failed the key may still
-    // be the only working identity, keep it.
-    if revoked > 0 {
-        use sha2::Digest;
-        let prefix = crate::server::sideload::account_storage_prefix(&row.apple_id);
-        for email in [row.apple_id.clone(), row.apple_id.to_lowercase()] {
-            let hash = hex::encode(sha2::Sha256::digest(email.as_bytes()));
-            let key = format!("{prefix}/{hash}/key");
-            let _ = sqlx::query("DELETE FROM sideload_storage WHERE key = ?")
-                .bind(&key)
-                .execute(&state.db)
-                .await;
-            crate::server::db::storage::evict_storage_key(&key);
+    // N1 quarantine resolution. Local cert private key is dead
+    // weight once a revocation actually landed — delete it and
+    // report any delete failure (the quarantine keeps it
+    // unservable meanwhile). If every revoke definitively failed
+    // the key may still be the only working identity: roll the
+    // quarantine back. Unknown outcome / interrupted earlier
+    // run (pre-existing marker): keep the quarantine, never
+    // resurrect possibly-revoked material. A pre-existing marker
+    // with no certs left means an earlier run already revoked
+    // them: finish deleting the key.
+    let delete_key = revoked > 0 || (total == 0 && quarantine_pre_existing);
+    if delete_key {
+        for quarantine in &quarantines {
+            if let Err(e) = crate::server::db::storage::delete_quarantined_revoked_key(
+                &state.db,
+                &state.crypto,
+                quarantine,
+            )
+            .await
+            {
+                tracing::warn!("删除已吊销证书私钥失败：{e}");
+                failures.push(format!("本地私钥清理失败：{e}"));
+            }
+        }
+    } else if revoke_unknown || quarantine_pre_existing {
+        failures.push(
+            "本地私钥保持隔离状态（吊销结果未确认或上次吊销被中断），不会被供出；请刷新证书列表核对后重新执行吊销"
+                .to_string(),
+        );
+    } else {
+        for quarantine in &quarantines {
+            if let Err(e) = crate::server::db::storage::rollback_revoked_key_quarantine(
+                &state.db,
+                quarantine,
+            )
+            .await
+            {
+                tracing::warn!("回滚私钥隔离失败：{e}");
+                failures.push(format!("本地私钥隔离回滚失败：{e}"));
+            }
         }
     }
     crate::server::api::clear_portal_caches(&state);
@@ -1741,7 +1831,7 @@ pub async fn revoke_all_certs(account_id: String) -> Result<usize, ServerFnError
     );
     if !failures.is_empty() {
         return Err(ServerFnError::new(format!(
-            "吊销了 {revoked}/{total} 张，失败 {} 张：{}",
+            "吊销了 {revoked}/{total} 张，失败 {} 项：{}",
             failures.len(),
             failures.join("；")
         )));
