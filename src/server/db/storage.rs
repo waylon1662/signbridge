@@ -474,7 +474,11 @@ mod tests {
         (pool, storage)
     }
 
-    #[tokio::test]
+    // Multi-thread: store() blocks the calling thread while the
+    // pool's connection tasks run on the test runtime (as on the
+    // multi-thread server runtime); a current-thread runtime
+    // would deadlock against itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn db_storage_write_semantics() {
         let prefix = format!("testprefix{}", std::process::id());
         let (pool, storage) = test_storage(&prefix).await;
