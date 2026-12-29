@@ -238,6 +238,7 @@ async fn main() {
         jas::server::scheduler::active_jobs()
             + jas::server::api::active_sign_jobs()
             + jas::server::api::active_refresh_jobs()
+            + jas::server::onboard::active_wizard_signs()
             // REV-15: sign-job persist/delete retries are work too;
             // exiting under a delete retry left the row behind
             // (the tombstone covers restart, the drain gives the

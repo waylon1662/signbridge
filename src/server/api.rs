@@ -264,11 +264,13 @@ pub(crate) async fn first_account(state: &AppState) -> Result<Option<(AccountRow
 /// the account was deleted (claim already released) or replaced
 /// while it waited. Returns the fresh row + session blob, or
 /// `None` when the account is gone or its identity changed.
+/// P3-3: DB errors are Err (500-class), not "account deleted" —
+/// conflating them told users to re-login for a server fault.
 pub(crate) async fn account_still_current(
     state: &AppState,
     id: &str,
     apple_id: &str,
-) -> Option<(AccountRow, Vec<u8>)> {
+) -> Result<Option<(AccountRow, Vec<u8>)>, Response> {
     let row = sqlx::query(
         "SELECT id, apple_id, team_id, team_name, session_blob \
          FROM apple_accounts WHERE id = ?",
@@ -276,7 +278,8 @@ pub(crate) async fn account_still_current(
     .bind(id)
     .fetch_optional(&state.db)
     .await
-    .ok()??;
+    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("账号复查失败：{e}")))?;
+    let Some(row) = row else { return Ok(None) };
     use sqlx::Row;
     let fresh = AccountRow {
         id: row.get("id"),
@@ -285,10 +288,10 @@ pub(crate) async fn account_still_current(
         team_name: row.get("team_name"),
     };
     if fresh.apple_id != apple_id {
-        return None;
+        return Ok(None);
     }
     let spd: Vec<u8> = row.get("session_blob");
-    Some((fresh, spd))
+    Ok(Some((fresh, spd)))
 }
 
 /// Primary account row regardless of session blob presence, so a
@@ -2581,23 +2584,11 @@ async fn refresh_profiles_inner(
         return not_logged_in();
     };
 
-    // Serve only minutes-old profiles from cache (duplicate-request
-    // de-duplication); anything older is fetched fresh from Apple so
-    // the profile expiry moves forward on every real refresh.
+    // P2-3: cache is served only after the portal-lock account
+    // recheck below — serving it from the pre-queue snapshot
+    // could hand profiles of a just-deleted/replaced account to
+    // the caller. The under-lock fill still dedupes duplicates.
     let mut profiles: Vec<Option<Value>> = vec![None; req.items.len()];
-    fill_profiles_from_cache(
-        &mut profiles,
-        &req.items,
-        &row.apple_id,
-        row.team_id.as_deref(),
-        &req.device_type,
-        device_udid.as_deref(),
-    );
-    if profiles.iter().all(|p| p.is_some()) {
-        let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
-        let warnings = collect_profile_warnings(&profiles);
-        return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
-    }
 
     // Refresh rate limit is checked BEFORE queueing for the portal
     // lock: an over-quota caller must get its 429 immediately, not
@@ -2628,11 +2619,12 @@ async fn refresh_profiles_inner(
     // adopt the fresh row/session) before serving cache or
     // touching Apple with a deleted account's session.
     let encrypted_spd = match account_still_current(&state, &row.id, &row.apple_id).await {
-        Some((fresh_row, fresh_spd)) => {
+        Ok(Some((fresh_row, fresh_spd))) => {
             row = fresh_row;
             fresh_spd
         }
-        None => return device_deleted_response(),
+        Ok(None) => return device_deleted_response(),
+        Err(resp) => return resp,
     };
     // SB-SRV-03 / P1-B1 total bound for the whole refresh segment:
     // every Apple call below (session, team, list, create, groups,
@@ -3881,7 +3873,7 @@ async fn delete_persisted_sign_jobs(ids: &[String]) {
     // makes the intent durable across restarts, and the bounded
     // background retry (tracked by the shutdown drain) finishes
     // the delete in this process when it can.
-    for id in failed {
+    for (id, _tombstoned) in failed {
         spawn_delete_retry(id);
     }
 }
@@ -3890,15 +3882,19 @@ async fn delete_persisted_sign_jobs(ids: &[String]) {
 /// row, then clear the tombstone. Any step failing reports the id
 /// for retry; a surviving tombstone makes startup delete the row
 /// instead of resuming it, and blocks racing persists meanwhile.
+/// Returns (id, tombstone_landed) per failure: P3-3 log honesty —
+/// "tombstone will remove it at startup" is only true when the
+/// tombstone insert itself succeeded.
 async fn delete_persisted_sign_jobs_once(
     db: &sqlx::SqlitePool,
     ids: &[String],
-) -> Vec<String> {
+) -> Vec<(String, bool)> {
     // Same lock as persist: a delete must not be overtaken by an
     // in-flight upsert of the same row (see persist lock above).
     let _persist_guard = sign_job_persist_lock().lock().await;
     let mut failed = Vec::new();
     for id in ids {
+        let mut tombstoned = false;
         let step = async {
             sqlx::query(
                 "INSERT OR IGNORE INTO sign_job_tombstones (id, deleted_at) \
@@ -3908,6 +3904,7 @@ async fn delete_persisted_sign_jobs_once(
             .bind(auth::now())
             .execute(db)
             .await?;
+            tombstoned = true;
             sqlx::query("DELETE FROM sign_jobs WHERE id = ?")
                 .bind(id)
                 .execute(db)
@@ -3921,7 +3918,7 @@ async fn delete_persisted_sign_jobs_once(
         .await;
         if let Err(e) = step {
             warn!("API sign job {} delete failed: {e}", auth::mask_tail(id));
-            failed.push(id.clone());
+            failed.push((id.clone(), tombstoned));
         }
     }
     failed
@@ -3976,7 +3973,7 @@ fn spawn_delete_retry(job_id: String) {
                 }
                 if attempt == 60 {
                     warn!(
-                        "API sign job {} row delete still failing after {attempt} retries; tombstone will remove it at next startup",
+                        "API sign job {} row delete still failing after {attempt} retries; if its tombstone landed it will be removed at next startup, otherwise the row may resurrect and needs manual cleanup",
                         auth::mask_tail(&job_id)
                     );
                 }
@@ -7329,7 +7326,7 @@ mod rev_repair_tests {
             .unwrap();
         let failed =
             delete_persisted_sign_jobs_once(&pool, &["job-x".to_string()]).await;
-        assert_eq!(failed, vec!["job-x".to_string()]);
+        assert_eq!(failed, vec![("job-x".to_string(), false)]);
         // With the tables present the delete succeeds and reports
         // nothing to retry, leaving no tombstone behind.
         sqlx::query("CREATE TABLE sign_jobs (id TEXT PRIMARY KEY)")
@@ -7380,7 +7377,7 @@ mod rev_repair_tests {
         .unwrap();
         let failed =
             delete_persisted_sign_jobs_once(&pool, &["job-q".to_string()]).await;
-        assert_eq!(failed, vec!["job-q".to_string()]);
+        assert_eq!(failed, vec![("job-q".to_string(), true)]);
         let tombstones: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM sign_job_tombstones")
                 .fetch_one(&pool)

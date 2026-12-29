@@ -3526,6 +3526,36 @@ async fn sign_sb(
         }
         Err(resp) => return resp,
     }
+    // P2-1 admission (REV-06/07 parity with /sign): refuse while
+    // the device/account is being deleted, reserve disk bytes,
+    // and count toward the active-sign ceiling. Held by the
+    // spawned runner until it finishes.
+    if crate::server::db::deletion_claimed(&format!("udid:{udid}")) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "device_deleting",
+            "设备正在删除中，不能签名",
+        );
+    }
+    let ipa_len = tokio::fs::metadata(&ipa_path).await.map(|m| m.len()).unwrap_or(0);
+    let disk_reservation = match api::reserve_disk_bytes(
+        &state,
+        api::portal_sign_reserve_bytes(ipa_len),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(message) => {
+            return api_error(StatusCode::INSUFFICIENT_STORAGE, "disk_full", message)
+        }
+    };
+    let Some(wizard_guard) = WizardSignGuard::try_new() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sign_queue_full",
+            "签名队列已满，稍后再试",
+        );
+    };
     // CAS into 'signing': a double submit (or helper + wizard race)
     // spawns exactly one sign. sign_started_at doubles as the
     // attempt generation: only the runner holding this generation
@@ -3619,8 +3649,35 @@ async fn sign_sb(
         ipa_path,
         req.confirm_cert_risk,
         inflight,
+        disk_reservation,
+        wizard_guard,
     ));
     Json(json!({ "ok": true, "step": "signing" })).into_response()
+}
+
+/// P2-1: wizard signs count toward the same active-sign ceiling
+/// and disk waterline as /sign jobs (REV-06/07); previously
+/// run_sign_sb bypassed both.
+static ACTIVE_WIZARD_SIGNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub fn active_wizard_signs() -> usize {
+    ACTIVE_WIZARD_SIGNS.load(std::sync::atomic::Ordering::SeqCst)
+}
+struct WizardSignGuard;
+impl WizardSignGuard {
+    fn try_new() -> Option<Self> {
+        let prev = ACTIVE_WIZARD_SIGNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prev + api::active_sign_jobs() >= 8 {
+            ACTIVE_WIZARD_SIGNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return None;
+        }
+        Some(Self)
+    }
+}
+impl Drop for WizardSignGuard {
+    fn drop(&mut self) {
+        ACTIVE_WIZARD_SIGNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn run_sign_sb(
@@ -3630,6 +3687,8 @@ async fn run_sign_sb(
     ipa_path: PathBuf,
     confirm_cert_risk: bool,
     mut inflight: api::SignInflightGuard,
+    _disk_reservation: api::DiskReservation,
+    _wizard_guard: WizardSignGuard,
 ) {
     // Per-attempt output dir: a superseded runner writes only its
     // own attempt directory and can never clobber the package a

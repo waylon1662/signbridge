@@ -62,6 +62,10 @@ struct Upstream {
     /// the point there, everything else still applies.
     allow_loopback: bool,
     client: reqwest::Client,
+    /// P2-5 per-listener secret path segment: loopback alone is
+    /// not authorization (any local process/user could drive the
+    /// proxy to the upstream with adi_pb-shaped bodies).
+    token: String,
 }
 
 /// Parse a validated anisette base URL into proxy parts. The URL
@@ -142,6 +146,14 @@ async fn resolve_validated(
     .collect();
     if addrs.is_empty() {
         return Err("Anisette 地址域名无解析结果".into());
+    }
+    // P2-4: an explicitly loopback upstream (localhost) must
+    // answer loopback only — mixed answers are refused whole.
+    if allow_loopback && host == "localhost" {
+        if !addrs.iter().all(|a| auth::normalize_ip(a.ip()).is_loopback()) {
+            return Err("Anisette localhost 解析结果不全是回环地址，拒绝使用".into());
+        }
+        return Ok(addrs);
     }
     for addr in &addrs {
         let ip = auth::normalize_ip(addr.ip());
@@ -234,8 +246,18 @@ fn build_client(
         .map_err(|e| format!("Anisette 代理客户端构建失败：{e}"))
 }
 
-fn registry() -> &'static Mutex<HashMap<String, u16>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, u16>>> = OnceLock::new();
+struct ProxyEntry {
+    port: u16,
+    token: String,
+    seq: u64,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+/// P2-5 registry cap: distinct upstreams are operator-configured
+/// and tiny; beyond the cap the oldest listener is shut down
+/// instead of accumulating listeners for the process life.
+const MAX_PROXIES: usize = 4;
+fn registry() -> &'static Mutex<HashMap<String, ProxyEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, ProxyEntry>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -247,15 +269,16 @@ fn registry() -> &'static Mutex<HashMap<String, u16>> {
 /// endpoints.
 pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
     let base = auth::validate_anisette_url_resolved(upstream).await?;
-    if let Some(port) = registry()
+    if let Some(entry) = registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&base)
     {
-        return Ok(format!("http://127.0.0.1:{port}"));
+        return Ok(format!("http://127.0.0.1:{}/{}", entry.port, entry.token));
     }
     let (scheme, host, port, path_prefix, allow_loopback) = parse_upstream(&base)?;
     let client = build_client(&host, port, allow_loopback)?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let state = Upstream {
         base: base.clone(),
         scheme,
@@ -264,11 +287,12 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
         path_prefix,
         allow_loopback,
         client,
+        token: token.clone(),
     };
     let app = Router::new()
-        .route("/v3/client_info", get(client_info))
-        .route("/v3/get_headers", post(get_headers))
-        .route("/v3/provisioning_session", get(provisioning_session))
+        .route("/{token}/v3/client_info", get(client_info))
+        .route("/{token}/v3/get_headers", post(get_headers))
+        .route("/{token}/v3/provisioning_session", get(provisioning_session))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -277,21 +301,62 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
         .local_addr()
         .map_err(|e| format!("Anisette 代理监听失败：{e}"))?
         .port();
-    // Re-check under the lock: a concurrent build for the same
-    // upstream may have registered first; keep one listener.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     {
         let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = map.get(&base) {
-            return Ok(format!("http://127.0.0.1:{existing}"));
+            return Ok(format!(
+                "http://127.0.0.1:{}/{}",
+                existing.port, existing.token
+            ));
         }
-        map.insert(base.clone(), local_port);
+        // Cap: shut down the oldest listener(s) beyond MAX_PROXIES.
+        while map.len() >= MAX_PROXIES {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else { break };
+            if let Some(mut entry) = map.remove(&oldest) {
+                if let Some(tx) = entry.shutdown.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        map.insert(
+            base.clone(),
+            ProxyEntry {
+                port: local_port,
+                token: token.clone(),
+                seq,
+                shutdown: Some(shutdown_tx),
+            },
+        );
     }
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        });
+        if let Err(e) = serve.await {
             tracing::error!("Anisette proxy for {} stopped: {e}", auth::mask_tail(&base));
         }
     });
-    Ok(format!("http://127.0.0.1:{local_port}"))
+    Ok(format!("http://127.0.0.1:{local_port}/{token}"))
+}
+
+fn token_ok(upstream: &Upstream, presented: &str) -> bool {
+    // Constant-time-ish compare; lengths are fixed UUID-simple.
+    presented.len() == upstream.token.len()
+        && presented
+            .bytes()
+            .zip(upstream.token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+fn token_refused() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
 fn redirect_refused(status: StatusCode) -> Response {
@@ -384,11 +449,24 @@ async fn forward(
         .into_response()
 }
 
-async fn client_info(State(upstream): State<Upstream>) -> Response {
+async fn client_info(
+    State(upstream): State<Upstream>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Response {
+    if !token_ok(&upstream, &token) {
+        return token_refused();
+    }
     forward(&upstream, reqwest::Method::GET, "/v3/client_info", None).await
 }
 
-async fn get_headers(State(upstream): State<Upstream>, body: Bytes) -> Response {
+async fn get_headers(
+    State(upstream): State<Upstream>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    body: Bytes,
+) -> Response {
+    if !token_ok(&upstream, &token) {
+        return token_refused();
+    }
     if body.len() > MAX_BODY_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -410,8 +488,12 @@ async fn get_headers(State(upstream): State<Upstream>, body: Bytes) -> Response 
 
 async fn provisioning_session(
     State(upstream): State<Upstream>,
+    axum::extract::Path(token): axum::extract::Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if !token_ok(&upstream, &token) {
+        return token_refused();
+    }
     ws.max_message_size(MAX_BODY_BYTES)
         .max_frame_size(MAX_BODY_BYTES)
         .on_upgrade(move |socket| pump_provisioning(socket, upstream))
@@ -719,6 +801,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // P2-5: wrong/absent token segment is refused.
+        let base = proxy.rsplit('/').next_back().map(|_| {
+            proxy[..proxy.rfind('/').unwrap()].to_string()
+        }).unwrap();
+        let resp = client
+            .get(format!("{base}/deadbeef/v3/client_info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = client
+            .get(format!("{base}/v3/client_info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // Unknown paths are not proxied at all.
         let resp = client

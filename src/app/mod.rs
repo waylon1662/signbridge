@@ -1363,17 +1363,26 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
     // be admitted and reinstall under the deletion.
     let claim = db::claim_deletion_exclusive(&db::app_claim_keys(&app_id))
         .ok_or_else(|| ServerFnError::new("这个应用正在删除中，请稍后再试"))?;
-    let _portal_guard = crate::server::auth::try_acquire_portal_lock()
-        .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
-    // Check for an active job BEFORE uninstalling: db::delete_app
-    // would refuse afterwards, leaving the app uninstalled but
-    // still listed.
-    if db::active_job_for_app(&state.db, &app_id).await.is_some() {
-        return Err(ServerFnError::new(
-            "这个应用正在签名/刷新，等任务结束再删除",
-        ));
+    // P2-2: snapshot above predates the claim; re-read under it
+    // and refuse if the app was re-pointed (device/bundle/account
+    // changed) — uninstalling the stale bundle from the stale
+    // device would delete the wrong thing.
+    let app = db::get_app(&state.db, &app_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+        .ok_or_else(|| ServerFnError::new("未找到应用"))?;
+    // P3-3: portal lock only for the active-job check; holding it
+    // across the device uninstall round-trip blocked all signing
+    // for its duration. The deletion claim fences new admissions.
+    {
+        let _portal_guard = crate::server::auth::try_acquire_portal_lock()
+            .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
+        if db::active_job_for_app(&state.db, &app_id).await.is_some() {
+            return Err(ServerFnError::new(
+                "这个应用正在签名/刷新，等任务结束再删除",
+            ));
+        }
     }
-
     // Skip the device round-trip when the install never finished. There's
     // nothing on the device to remove, so just drop the DB row.
     if app.installed_at.is_some() {

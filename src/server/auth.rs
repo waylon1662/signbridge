@@ -980,7 +980,25 @@ pub async fn validate_anisette_url_resolved(raw: &str) -> Result<String, String>
         (authority.to_string(), None)
     };
     let host = host.to_ascii_lowercase();
-    if host == "localhost" || host.parse::<IpAddr>().is_ok() {
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(url);
+    }
+    if host == "localhost" {
+        // P2-4: localhost must answer loopback ONLY; a mixed
+        // answer (loopback + public/LAN) is a rebinding shape.
+        let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let addrs: Vec<IpAddr> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| "Anisette 地址域名解析超时".to_string())?
+        .map_err(|e| format!("Anisette 地址域名解析失败：{e}"))?
+        .map(|sa| normalize_ip(sa.ip()))
+        .collect();
+        if addrs.is_empty() || !addrs.iter().all(|ip| ip.is_loopback()) {
+            return Err("Anisette localhost 解析结果不全是回环地址，拒绝使用".into());
+        }
         return Ok(url);
     }
     let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });

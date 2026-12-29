@@ -1433,6 +1433,7 @@ async fn import_backup(
             // here; anything swapped in between is rejected.
             let marker_json = serde_json::json!({
                 "version": parsed.version,
+                "stage": "staged",
                 "hasIpa": ipa_range.is_some(),
                 "stagedAt": auth::now(),
                 "dbSha256": file_sha256_hex(&staged)?,
@@ -1693,10 +1694,37 @@ pub async fn apply_pending_import(config: &Config) {
     };
     if !pending_db.exists() {
         if marker.exists() {
-            tracing::error!("Backup import marker without pending DB; discarding");
+            // SB-SRV-12: crash after the DB rename but before the
+            // marker cleanup leaves marker-without-pending with
+            // the import actually applied. Prove it by hashing
+            // the live DB against the marker instead of recording
+            // a false failure (mixed state is then detectable).
+            let marker_json = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+            let has_ipa = marker_json
+                .as_ref()
+                .and_then(|v| v.get("hasIpa").and_then(|h| h.as_bool()))
+                .unwrap_or(false);
+            let applied = marker_json
+                .as_ref()
+                .and_then(|v| marker_hashes(v, has_ipa))
+                .map(|(expected_db, _)| {
+                    file_sha256_hex(&PathBuf::from(&config.storage.database_path))
+                        .map(|actual| actual == expected_db)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
             let _ = std::fs::remove_file(&marker);
             let _ = std::fs::remove_file(&pending_ipa);
-            record("failed", "marker without pending db");
+            crate::server::admin::sync_parent_dir(&marker);
+            if applied {
+                tracing::info!("Backup import had applied before crash; recording applied");
+                record("applied", "recovered after crash post-swap");
+            } else {
+                tracing::error!("Backup import marker without pending DB; discarding");
+                record("failed", "marker without pending db");
+            }
         }
         return;
     }
@@ -1872,8 +1900,18 @@ pub async fn apply_pending_import(config: &Config) {
             )));
         }
         std::fs::rename(&pending_db, &db_path)?;
+        crate::server::admin::sync_parent_dir(&db_path);
+        // SB-SRV-12 stage marker: from here a crash leaves
+        // marker-without-pending; the stage + hashes let startup
+        // prove the swap landed instead of guessing.
+        if let Some(mut value) = marker_json.clone() {
+            value["stage"] = serde_json::json!("applied_pending_confirm");
+            let _ = write_private_file(&marker, value.to_string().as_bytes());
+            crate::server::admin::sync_parent_dir(&marker);
+        }
         if has_ipa {
             std::fs::rename(&staged_ipa, &ipa_path)?;
+            crate::server::admin::sync_parent_dir(&ipa_path);
         }
         let _ = std::fs::remove_file(&pending_ipa);
         Ok(())
@@ -1896,8 +1934,16 @@ pub async fn apply_pending_import(config: &Config) {
                 )));
             }
             for suffix in ["", "-wal", "-shm"] {
-                let saved =
-                    backup_dir.join(format!("{}{suffix}", db_file_name(config)));
+                // SB-SRV-12: WAL/SHM moved aside at swap time
+                // (.pre-swap) are the exact live sidecars; prefer
+                // them over the prepare-phase copies.
+                let pre_swap = backup_dir
+                    .join(format!("{}{suffix}.pre-swap", db_file_name(config)));
+                let saved = if !suffix.is_empty() && pre_swap.exists() {
+                    pre_swap
+                } else {
+                    backup_dir.join(format!("{}{suffix}", db_file_name(config)))
+                };
                 let target =
                     PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
                 if saved.exists() {
