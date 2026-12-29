@@ -7328,7 +7328,9 @@ mod rev_repair_tests {
         // Protecting the oldest skips it and evicts the next.
         assert_eq!(
             terminal_eviction_ids(&jobs, Some("old")),
-            vec!["mid".to_string()]
+            // Protecting "old" skips it, but the remaining terminal
+            // jobs still exceed the 4 GiB cap, so both are evicted.
+            vec!["mid".to_string(), "new".to_string()]
         );
         // Under both caps: nothing evicted.
         let small = vec![("a".to_string(), 1, "done", 10u64)];
