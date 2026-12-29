@@ -941,6 +941,83 @@ fn parse_backup(mut bytes: Vec<u8>, password: &str) -> Result<ParsedBackup, Back
     })
 }
 
+/// Validate imported migration records (REV-13): they must form a
+/// contiguous prefix `1..=max` of this build's migrations, all
+/// successful and checksum-identical. An older backup (max < current)
+/// is valid and gets upgraded; a gap, a failed record, an unknown
+/// version or a checksum mismatch is not a SignBridge backup this
+/// build can safely start from. Returns the recorded max version.
+fn validate_migration_prefix(
+    rows: &[(i64, i64, Vec<u8>)],
+    known: &[(i64, String)],
+) -> Result<i64, String> {
+    if rows.is_empty() {
+        return Err("导入数据库迁移记录不完整，拒绝导入".to_string());
+    }
+    let mut versions: Vec<i64> = rows.iter().map(|(v, _, _)| *v).collect();
+    versions.sort_unstable();
+    let max = *versions.last().unwrap();
+    if versions != (1..=max).collect::<Vec<_>>() {
+        return Err(format!(
+            "导入数据库迁移记录不连续（{versions:?}），拒绝导入"
+        ));
+    }
+    for (version, success, checksum) in rows {
+        if *success != 1 {
+            return Err("导入数据库迁移记录不完整，拒绝导入".to_string());
+        }
+        match known.iter().find(|(v, _)| v == version) {
+            Some((_, expected)) if *expected == hex::encode(checksum) => {}
+            _ => {
+                return Err(format!(
+                    "导入数据库迁移记录与本版本不符（migration {version}），拒绝导入"
+                ))
+            }
+        }
+    }
+    if max > crate::server::db::KNOWN_MIGRATION_MAX {
+        return Err(format!(
+            "导入数据库是更新版本（migration {max}）的，先升级服务器再导入"
+        ));
+    }
+    Ok(max)
+}
+
+/// Validate + upgrade a staged/pending imported DB to the current
+/// schema (REV-13): older backups lack newer tables (ops_state,
+/// helper_admin_tokens, sign_jobs, ...), so the required-table and
+/// token-strip checks that follow only pass after migration.
+/// Triggers/views are dropped first so imported objects cannot
+/// execute during the upgrade.
+async fn upgrade_imported_db(pool: &sqlx::SqlitePool) -> Result<i64, String> {
+    let migration_rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, success, checksum FROM _sqlx_migrations",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|_| "导入数据库缺少迁移记录，不是 SignBridge 备份".to_string())?;
+    let known = crate::server::db::known_migrations();
+    let max = validate_migration_prefix(&migration_rows, &known)?;
+    let objects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (kind, name) in objects {
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        sqlx::query(&format!("DROP {kind} IF EXISTS {quoted}"))
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    sqlx::migrate!("./migrations")
+        .run(pool)
+        .await
+        .map_err(|e| format!("导入数据库升级到当前版本失败，拒绝导入：{e}"))?;
+    Ok(max)
+}
+
 async fn import_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1255,9 +1332,12 @@ async fn import_backup(
                 integrity_rows.join("; ")
             ));
         }
-        // Required tables + columns, migration ceiling, FK sanity:
-        // a DB from a newer build (or a foreign SQLite file that
-        // happens to have four table names) must not replace live data.
+        // Older-schema backups (REV-13): validate the migration
+        // prefix and upgrade to the current schema first; only
+        // then do the required-table checks below mean anything
+        // (pre-006 backups have no ops_state, pre-005 no
+        // helper_admin_tokens, pre-003 no device_pairings...).
+        upgrade_imported_db(&pool).await?;
         const REQUIRED: &[(&str, &[&str])] = &[
             ("devices", &["id", "udid", "pairing_blob"]),
             ("apple_accounts", &["id", "apple_id", "session_blob"]),
@@ -1286,58 +1366,6 @@ async fn import_backup(
                     ));
                 }
             }
-        }
-        // _sqlx_migrations must exist with successful records and
-        // no failed ones; a foreign SQLite file with lookalike
-        // tables (or a half-migrated DB) must not replace live data.
-        let migration_rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT version, success, checksum FROM _sqlx_migrations",
-        )
-        .fetch_all(&pool)
-        .await
-        .map_err(|_| {
-            "导入数据库缺少迁移记录，不是 SignBridge 备份".to_string()
-        })?;
-        if migration_rows.is_empty()
-            || migration_rows.iter().any(|(_, success, _)| *success != 1)
-        {
-            return Err("导入数据库迁移记录不完整，拒绝导入".to_string());
-        }
-        // Every recorded migration must be one this build knows,
-        // byte-identical: otherwise sqlx would refuse to start
-        // after the import replaced live data.
-        let known = crate::server::db::known_migrations();
-        for (version, _, checksum) in &migration_rows {
-            match known.iter().find(|(v, _)| v == version) {
-                Some((_, expected)) if *expected == hex::encode(checksum) => {}
-                _ => {
-                    return Err(format!(
-                        "导入数据库迁移记录与本版本不符（migration {version}），拒绝导入"
-                    ))
-                }
-            }
-        }
-        let migration_max = migration_rows.iter().map(|(v, _, _)| *v).max().unwrap();
-        if migration_max > crate::server::db::KNOWN_MIGRATION_MAX {
-            return Err(format!(
-                "导入数据库是更新版本（migration {migration_max}）的，先升级服务器再导入"
-            ));
-        }
-        // Triggers/views from the imported file could execute or
-        // shadow tables later; the app defines none, drop them all.
-        let objects: Vec<(String, String)> = sqlx::query_as(
-            "SELECT type, name FROM sqlite_master \
-             WHERE type IN ('trigger', 'view')",
-        )
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        for (kind, name) in objects {
-            let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-            sqlx::query(&format!("DROP {kind} IF EXISTS {quoted}"))
-                .execute(&pool)
-                .await
-                .map_err(|e| e.to_string())?;
         }
         let fk_violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(&pool)
@@ -1576,6 +1604,9 @@ async fn verify_pending_db(path: &Path) -> Result<(), String> {
         if integrity.len() != 1 || integrity[0] != "ok" {
             return Err(format!("integrity_check: {}", integrity.join("; ")));
         }
+        // Older pending imports upgrade first (REV-13), then the
+        // table/token checks run against the current schema.
+        upgrade_imported_db(&pool).await?;
         for table in [
             "devices",
             "apple_accounts",
@@ -1594,22 +1625,6 @@ async fn verify_pending_db(path: &Path) -> Result<(), String> {
             if present == 0 {
                 return Err(format!("missing table {table}"));
             }
-        }
-        let migrations: Vec<(i64, i64, Vec<u8>)> =
-            sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
-                .fetch_all(&pool)
-                .await
-                .map_err(|_| "missing migration records".to_string())?;
-        let known = crate::server::db::known_migrations();
-        if migrations.is_empty()
-            || migrations.iter().any(|(version, success, checksum)| {
-                *success != 1
-                    || !known
-                        .iter()
-                        .any(|(v, expected)| v == version && *expected == hex::encode(checksum))
-            })
-        {
-            return Err("migration records do not match this build".to_string());
         }
         // Tokens never migrate: a pending DB carrying any was not
         // produced by the validated staging path.
@@ -2119,5 +2134,114 @@ mod tests {
         assert!(parse_backup(build(2), "right-password-1").is_err());
         // Manifest v1 inside an SBBK2 container rejected.
         assert!(parse_backup(build(1), "right-password-1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod rev13_tests {
+    use super::*;
+
+    #[test]
+    fn migration_prefix_validation() {
+        let known = crate::server::db::known_migrations();
+        let row = |v: i64| {
+            let checksum = known.iter().find(|(kv, _)| *kv == v).unwrap().1.clone();
+            (v, 1i64, hex::decode(checksum).unwrap())
+        };
+        // Older contiguous prefix is valid.
+        assert_eq!(
+            validate_migration_prefix(&[row(1), row(2), row(3)], &known).unwrap(),
+            3
+        );
+        // Gap rejected.
+        assert!(validate_migration_prefix(&[row(1), row(3)], &known).is_err());
+        // Failed record rejected.
+        let mut failed = row(1);
+        failed.1 = 0;
+        assert!(validate_migration_prefix(&[failed], &known).is_err());
+        // Checksum mismatch rejected.
+        let mut bad = row(1);
+        bad.2 = vec![0u8; 32];
+        assert!(validate_migration_prefix(&[bad], &known).is_err());
+        // Empty rejected.
+        assert!(validate_migration_prefix(&[], &known).is_err());
+    }
+
+    #[tokio::test]
+    async fn old_schema_backup_upgrades_to_current() {
+        // Build a migration-001-only DB (no ops_state, no
+        // helper_admin_tokens, no device_pairings) with its
+        // migration record, then upgrade it as import does.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/001_initial.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE _sqlx_migrations (\
+             version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+             installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+             success BOOLEAN NOT NULL, checksum BLOB NOT NULL, \
+             execution_time BIGINT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let known = crate::server::db::known_migrations();
+        let checksum = hex::decode(&known[0].1).unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES (1, 'initial', 1, ?, 0)",
+        )
+        .bind(checksum)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, name, udid, ip, pairing_blob) \
+             VALUES ('d1', 'phone', '00008110-001A2B3C4D5E6F70', '127.0.0.1', X'01')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let max = upgrade_imported_db(&pool).await.unwrap();
+        assert_eq!(max, 1);
+        for table in [
+            "ops_state",
+            "helper_admin_tokens",
+            "device_pairings",
+            "device_tokens",
+            "onboard_sessions",
+            "sign_jobs",
+        ] {
+            let present: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(present, 1, "table {table} after upgrade");
+        }
+        // Data survives; migration records now reach current max.
+        let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(devices, 1);
+        let new_max: i64 =
+            sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(new_max, crate::server::db::KNOWN_MIGRATION_MAX);
+        // Token strip works on the upgraded schema.
+        strip_tokens(&pool).await.unwrap();
     }
 }

@@ -572,6 +572,17 @@ pub async fn delete_device(id: String) -> Result<(), ServerFnError> {
     let device = db::get_device(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
+    // Deletion claim (REV-06): from here no new sign/scheduler
+    // job may be admitted for this device/UDID, closing the
+    // check-then-delete window. Portal lock try-acquire refuses
+    // while a refresh/sign segment is using the account/device.
+    let _claim = db::claim_deletion_exclusive(&db::device_claim_keys(
+        &id,
+        device.as_ref().map(|d| d.udid.as_str()),
+    ))
+    .ok_or_else(|| ServerFnError::new("这台设备正在删除中，请稍后再试"))?;
+    let _portal_guard = crate::server::auth::try_acquire_portal_lock()
+        .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
     // An in-memory sign job for this UDID must finish first;
     // deleting under it would orphan the job and its package.
     if let Some(device) = &device {
@@ -676,6 +687,13 @@ pub async fn delete_account(id: String) -> Result<(), ServerFnError> {
     use leptos::prelude::use_context;
 
     let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    let _claim = db::claim_deletion_exclusive(&db::account_claim_keys(&id))
+        .ok_or_else(|| ServerFnError::new("这个账号正在删除中，请稍后再试"))?;
+    let _portal_guard = crate::server::auth::try_acquire_portal_lock()
+        .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
+    if crate::server::api::active_sign_jobs() > 0 {
+        return Err(ServerFnError::new("正在签名，等签名结束再删除账号"));
+    }
     db::delete_account(&state.db, &id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -1012,6 +1030,21 @@ pub async fn install_ipa(
         }
     }
 
+    // Disk reservation (REV-07) before writing anything: portal
+    // install shares the /sign waterline accounting, held by the
+    // queued job until it finishes.
+    if db::deletion_claimed(&format!("device:{device_id}"))
+        || db::deletion_claimed(&format!("account:{account_id}"))
+    {
+        return Err(ServerFnError::new("设备/账号正在删除中，请稍后再试"));
+    }
+    let disk_reservation = crate::server::api::reserve_disk_bytes(
+        &state,
+        crate::server::api::portal_sign_reserve_bytes(ipa_bytes.len() as u64),
+    )
+    .await
+    .map_err(ServerFnError::new)?;
+
     // UUID filename under ipa_dir/apps (stored) or ipa_dir/tmp
     // (one-shot; scheduler deletes after the job). Bundle IDs never
     // touch the filesystem path. Write-then-rename.
@@ -1094,6 +1127,7 @@ pub async fn install_ipa(
         kind: JobKind::Install {
             ipa_path: ipa_for_job,
         },
+        disk_reservation: Some(disk_reservation),
     };
 
     crate::server::scheduler::enqueue_job(&state, req)
@@ -1129,6 +1163,16 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
     if let Some(existing) = db::active_job_for_app(&state.db, &app_id).await {
         return Ok(existing);
     }
+    let ipa_len = match &app.ipa_path {
+        Some(path) => tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0),
+        None => 0,
+    };
+    let disk_reservation = crate::server::api::reserve_disk_bytes(
+        &state,
+        crate::server::api::portal_sign_reserve_bytes(ipa_len),
+    )
+    .await
+    .map_err(ServerFnError::new)?;
     let job_id = uuid::Uuid::new_v4().to_string();
     let inserted = db::insert_job(&state.db, &job_id, &app_id, "refresh")
         .await
@@ -1148,6 +1192,7 @@ pub async fn refresh_app(app_id: String) -> Result<String, ServerFnError> {
             device_id: app.device_id,
             account_id,
             kind: JobKind::Refresh,
+            disk_reservation: Some(disk_reservation),
         },
     )
     .await
@@ -1183,6 +1228,22 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
         if db::active_job_for_app(&state.db, &app.id).await.is_some() {
             continue;
         }
+        let ipa_len = match &app.ipa_path {
+            Some(path) => tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0),
+            None => 0,
+        };
+        let disk_reservation = match crate::server::api::reserve_disk_bytes(
+            &state,
+            crate::server::api::portal_sign_reserve_bytes(ipa_len),
+        )
+        .await
+        {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!("refresh_device: disk reservation failed: {e}");
+                continue;
+            }
+        };
         let job_id = uuid::Uuid::new_v4().to_string();
         match db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
             Ok(true) => {}
@@ -1199,6 +1260,7 @@ pub async fn refresh_device(device_id: String) -> Result<usize, ServerFnError> {
             device_id: app.device_id.clone(),
             account_id,
             kind: JobKind::Refresh,
+            disk_reservation,
         };
 
         match crate::server::scheduler::enqueue_job(&state, req).await {
@@ -1296,6 +1358,13 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .ok_or_else(|| ServerFnError::new("未找到应用"))?;
 
+    // Deletion claim BEFORE uninstalling (REV-06): the uninstall
+    // round-trip used to leave a window where a refresh job could
+    // be admitted and reinstall under the deletion.
+    let _claim = db::claim_deletion_exclusive(&db::app_claim_keys(&app_id))
+        .ok_or_else(|| ServerFnError::new("这个应用正在删除中，请稍后再试"))?;
+    let _portal_guard = crate::server::auth::try_acquire_portal_lock()
+        .ok_or_else(|| ServerFnError::new("正在签名/刷新，等任务结束再删除"))?;
     // Check for an active job BEFORE uninstalling: db::delete_app
     // would refuse afterwards, leaving the app uninstalled but
     // still listed.

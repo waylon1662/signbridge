@@ -225,7 +225,9 @@ async fn main() {
     // detached and keep running through the drain below.
     workers_handle.abort();
     let active_work = || {
-        jas::server::scheduler::active_jobs() + jas::server::api::active_sign_jobs()
+        jas::server::scheduler::active_jobs()
+            + jas::server::api::active_sign_jobs()
+            + jas::server::api::active_refresh_jobs()
     };
     let drain_deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(25);

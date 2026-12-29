@@ -56,6 +56,108 @@ pub async fn create_pool(cfg: &Config) -> sqlx::Result<SqlitePool> {
     Ok(pool)
 }
 
+/// In-process deletion claims (REV-06): while a device/app/account
+/// deletion is in flight, no new signing work may be admitted for
+/// it. The DB active-job checks alone left check-then-act windows
+/// (uninstall round-trip, upload still streaming, job insert after
+/// the delete's active check) where signing started under a
+/// deletion and either resurrected rows or signed for a gone
+/// device/account. Claims are refcounted so a handler that claimed
+/// before a slow step (uninstall) can nest the db-layer claim.
+mod deletion_claims {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn registry() -> &'static Mutex<HashMap<String, usize>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub struct DeletionClaim {
+        keys: Vec<String>,
+    }
+
+    impl Drop for DeletionClaim {
+        fn drop(&mut self) {
+            let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
+            for key in &self.keys {
+                if let Some(n) = map.get_mut(key) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Claim every key exclusively: fails (claiming nothing) when
+    /// any key is already claimed by another deletion.
+    pub fn claim_exclusive(keys: &[String]) -> Option<DeletionClaim> {
+        let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
+        if keys.iter().any(|k| map.contains_key(k)) {
+            return None;
+        }
+        for key in keys {
+            *map.entry(key.clone()).or_insert(0) += 1;
+        }
+        Some(DeletionClaim {
+            keys: keys.to_vec(),
+        })
+    }
+
+    /// Claim, allowing nesting when the same keys are already held
+    /// (handler claim + db-layer claim for one deletion). Only used
+    /// where the outer claim already proved exclusivity.
+    pub fn claim_nested(keys: &[String]) -> DeletionClaim {
+        let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
+        for key in keys {
+            *map.entry(key.clone()).or_insert(0) += 1;
+        }
+        DeletionClaim {
+            keys: keys.to_vec(),
+        }
+    }
+
+    pub fn is_claimed(key: &str) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(key)
+    }
+
+    pub fn any_claimed(keys: &[String]) -> bool {
+        let map = registry().lock().unwrap_or_else(|p| p.into_inner());
+        keys.iter().any(|k| map.contains_key(k))
+    }
+}
+
+pub use deletion_claims::DeletionClaim;
+
+pub fn device_claim_keys(device_id: &str, udid: Option<&str>) -> Vec<String> {
+    let mut keys = vec![format!("device:{device_id}")];
+    if let Some(udid) = udid {
+        keys.push(format!("udid:{udid}"));
+    }
+    keys
+}
+
+pub fn app_claim_keys(app_id: &str) -> Vec<String> {
+    vec![format!("app:{app_id}")]
+}
+
+pub fn account_claim_keys(account_id: &str) -> Vec<String> {
+    vec![format!("account:{account_id}")]
+}
+
+pub fn claim_deletion_exclusive(keys: &[String]) -> Option<DeletionClaim> {
+    deletion_claims::claim_exclusive(keys)
+}
+
+pub fn deletion_claimed(key: &str) -> bool {
+    deletion_claims::is_claimed(key)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeviceRow {
     pub id: String,
@@ -216,14 +318,20 @@ fn active_job_error(what: &str) -> sqlx::Error {
 /// while a job is active, so a running worker cannot resurrect rows
 /// for a deleted device.
 pub async fn delete_device(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
+    // IMMEDIATE: the identifier read (REV-11: it was read before
+    // the transaction, so a row replaced in between made the
+    // UDID-scoped deletes hit the wrong identity), the active-job
+    // check and the delete must not interleave with a concurrent
+    // job insert (deferred tx would only take the write lock at
+    // the first DELETE).
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let udid: Option<String> = sqlx::query_scalar("SELECT udid FROM devices WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
-    // IMMEDIATE: the active-job check and the delete must not
-    // interleave with a concurrent job insert (deferred tx would
-    // only take the write lock at the first DELETE).
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Claim against new signing admissions for the whole delete
+    // (REV-06); nested when the handler already claimed.
+    let _claim = deletion_claims::claim_nested(&device_claim_keys(id, udid.as_deref()));
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs j JOIN apps a ON a.id = j.app_id \
          WHERE a.device_id = ? AND j.status IN ('queued', 'running')",
@@ -510,15 +618,16 @@ pub async fn insert_account(
 /// state, cached xcode token, signing certificate/key material).
 /// Apps keep their rows with account_id set NULL via foreign key.
 pub async fn delete_account(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
+    // IMMEDIATE + identifier read inside the transaction (REV-11,
+    // see delete_device): the storage-prefix delete must target
+    // the identity the row holds at delete time, not a stale read.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let apple_id: Option<String> =
         sqlx::query_scalar("SELECT apple_id FROM apple_accounts WHERE id = ?")
             .bind(id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?;
-    // IMMEDIATE: the active-job check and the delete must not
-    // interleave with a concurrent job insert (deferred tx would
-    // only take the write lock at the first DELETE).
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let _claim = deletion_claims::claim_nested(&account_claim_keys(id));
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs j JOIN apps a ON a.id = j.app_id \
          WHERE a.account_id = ? AND j.status IN ('queued', 'running')",
@@ -746,6 +855,7 @@ pub async fn delete_app(pool: &SqlitePool, app_id: &str) -> sqlx::Result<()> {
     // IMMEDIATE: the active-job check and the delete must not
     // interleave with a concurrent job insert (deferred tx would
     // only take the write lock at the first DELETE).
+    let _claim = deletion_claims::claim_nested(&app_claim_keys(app_id));
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM jobs WHERE app_id = ? \
@@ -899,6 +1009,16 @@ pub async fn insert_job(
     app_id: &str,
     kind: &str,
 ) -> sqlx::Result<bool> {
+    // Deletion-claim fence (REV-06): resolve the app's device /
+    // account / UDID and refuse while any of them (or the app) is
+    // being deleted. Checked before AND after the insert: a claim
+    // landing in between either saw this job as active (delete
+    // refused) or is seen by the post-check, which removes the
+    // just-inserted queued row instead of signing under a delete.
+    let claim_keys = job_claim_keys(pool, app_id).await?;
+    if deletion_claims::any_claimed(&claim_keys) {
+        return Ok(false);
+    }
     let result = sqlx::query(
         "INSERT INTO jobs (id, app_id, kind, status) \
          SELECT ?, ?, ?, 'queued' \
@@ -914,7 +1034,66 @@ pub async fn insert_job(
     .bind(app_id)
     .execute(pool)
     .await?;
+    if result.rows_affected() > 0 && deletion_claims::any_claimed(&claim_keys) {
+        let _ = sqlx::query(
+            "DELETE FROM jobs WHERE id = ? AND status = 'queued'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await;
+        return Ok(false);
+    }
     Ok(result.rows_affected() > 0)
+}
+
+/// Claim keys covering one app's signing identity (app, device,
+/// UDID, account) for the deletion fence in `insert_job`.
+async fn job_claim_keys(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Vec<String>> {
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT a.device_id, a.account_id, d.udid FROM apps a \
+         LEFT JOIN devices d ON d.id = a.device_id WHERE a.id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    let mut keys = app_claim_keys(app_id);
+    if let Some((device_id, account_id, udid)) = row {
+        keys.extend(device_claim_keys(&device_id, udid.as_deref()));
+        if let Some(account_id) = account_id {
+            keys.extend(account_claim_keys(&account_id));
+        }
+    }
+    Ok(keys)
+}
+
+/// Prune terminal scheduler jobs (REV-14): the jobs table grew
+/// forever (one row per install/refresh, error text included).
+/// Terminal rows older than 30 days are deleted; queued/running
+/// rows are never touched. The queue page shows the newest 20 and
+/// refresh-failure reporting looks back 7 days, so 30 days keeps
+/// both intact. Returns rows deleted.
+pub async fn prune_terminal_jobs(pool: &SqlitePool, now_ts: i64) -> sqlx::Result<u64> {
+    let cutoff = now_ts - 30 * 86400;
+    let result = sqlx::query(
+        "DELETE FROM jobs WHERE status IN ('done', 'failed', 'cancelled') \
+         AND COALESCE(finished_at, started_at, 0) < ? \
+         AND COALESCE(finished_at, started_at, 0) > 0",
+    )
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
+    // Terminal rows with no timestamps at all (legacy/imported)
+    // would otherwise live forever; bound the table by count too,
+    // keeping the newest 1000 terminal rows.
+    let result2 = sqlx::query(
+        "DELETE FROM jobs WHERE status IN ('done', 'failed', 'cancelled') \
+         AND id NOT IN (SELECT id FROM jobs \
+                        WHERE status IN ('done', 'failed', 'cancelled') \
+                        ORDER BY rowid DESC LIMIT 1000)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() + result2.rows_affected())
 }
 
 /// Fail jobs left queued/running by a previous process. Returns how
@@ -1023,4 +1202,139 @@ pub async fn active_job_for_app(pool: &SqlitePool, app_id: &str) -> Option<Strin
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn migrated_pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    async fn seed_app(pool: &SqlitePool, suffix: &str) -> (String, String, String) {
+        let device_id = format!("dev-{suffix}");
+        let account_id = format!("acc-{suffix}");
+        let app_id = format!("app-{suffix}");
+        sqlx::query(
+            "INSERT INTO devices (id, name, udid, ip, pairing_blob) \
+             VALUES (?, 'd', ?, '127.0.0.1', X'01')",
+        )
+        .bind(&device_id)
+        .bind(format!("00008110-001A2B3C4D5E6F{suffix}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO apple_accounts (id, apple_id, session_blob) \
+             VALUES (?, ?, X'01')",
+        )
+        .bind(&account_id)
+        .bind(format!("user{suffix}@example.com"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO apps (id, device_id, bundle_id, display_name, account_id) \
+             VALUES (?, ?, 'com.example.app', 'App', ?)",
+        )
+        .bind(&app_id)
+        .bind(&device_id)
+        .bind(&account_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        (device_id, account_id, app_id)
+    }
+
+    #[tokio::test]
+    async fn insert_job_refused_under_deletion_claim() {
+        let pool = migrated_pool().await;
+        let (device_id, _account_id, app_id) = seed_app(&pool, "01").await;
+        // Claim the device (as delete_device's handler does):
+        // job admission for its app must refuse and write nothing.
+        let claim = claim_deletion_exclusive(&device_claim_keys(&device_id, None))
+            .expect("exclusive claim");
+        assert!(claim_deletion_exclusive(&device_claim_keys(&device_id, None)).is_none());
+        assert!(!insert_job(&pool, "job-1", &app_id, "refresh").await.unwrap());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(claim);
+        // After the claim releases, admission works again.
+        assert!(insert_job(&pool, "job-2", &app_id, "refresh").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn prune_terminal_jobs_bounds_table() {
+        let pool = migrated_pool().await;
+        let (_d, _a, app_id) = seed_app(&pool, "02").await;
+        let now = 1_800_000_000i64;
+        for (id, status, finished) in [
+            ("old-done", "done", now - 31 * 86400),
+            ("recent-done", "done", now - 86400),
+            ("old-failed", "failed", now - 40 * 86400),
+            ("queued", "queued", now - 90 * 86400),
+            ("running", "running", now - 90 * 86400),
+        ] {
+            sqlx::query(
+                "INSERT INTO jobs (id, app_id, kind, status, finished_at) \
+                 VALUES (?, ?, 'refresh', ?, ?)",
+            )
+            .bind(id)
+            .bind(&app_id)
+            .bind(status)
+            .bind(finished)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let pruned = prune_terminal_jobs(&pool, now).await.unwrap();
+        assert_eq!(pruned, 2);
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["queued", "recent-done", "running"]);
+    }
+
+    #[tokio::test]
+    async fn delete_device_uses_current_identifier() {
+        // REV-11: UDID-scoped cleanup must target the row's
+        // identifier at delete time. Seed pairings for the current
+        // UDID and for a different UDID; only the current one goes.
+        let pool = migrated_pool().await;
+        let (device_id, _a, _app) = seed_app(&pool, "03").await;
+        let udid: String = sqlx::query_scalar("SELECT udid FROM devices WHERE id = ?")
+            .bind(&device_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for u in [&udid, "00008110-001A2B3C4D5E6F99"] {
+            sqlx::query(
+                "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
+                 VALUES (?, 'lockdown', X'01', 1)",
+            )
+            .bind(u)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        delete_device(&pool, &device_id).await.unwrap();
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT udid FROM device_pairings")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["00008110-001A2B3C4D5E6F99"]);
+    }
 }

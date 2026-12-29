@@ -1425,9 +1425,9 @@ async fn pairing_session(
         // allow unlimited guessing of the 6-digit code.
         let ip_bucket = format!("code:{ip}");
         let session_bucket = format!("code-session:{}", session.id);
-        if !auth::rate_limit_reserve(&ip_bucket, 20, 600)
-            || !auth::rate_limit_reserve(&session_bucket, 20, 600)
-        {
+        // Atomic pair (REV-18): rejection by either bucket must
+        // not consume the other.
+        if !auth::rate_limit_reserve_pair(&ip_bucket, 20, 600, &session_bucket, 20, 600) {
             return Err(api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -1553,20 +1553,13 @@ async fn store_pairing(
             .as_ref()
             .map(|a| a.rate_key())
             .unwrap_or_default();
-        // Per-session attempt cap: same-session retries are free
-        // of the recovery budget above, but not unbounded.
-        if !auth::rate_limit_ok(
+        // Per-session attempt cap (same-session retries are free
+        // of the recovery budget, but not unbounded) counted
+        // atomically with the once-per-session recovery budget
+        // (REV-18): rejection by either consumes neither.
+        if !auth::rate_limit_ok_attempt_and_once_per(
             &format!("pairing-recovery-attempts:{}:{udid}", session.id),
             10,
-            3600,
-        ) {
-            return api_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "pairing_recovery_rate_limited",
-                "本次恢复会话尝试太频繁，请重新生成配对码后再试",
-            );
-        }
-        if !auth::rate_limit_ok_once_per(
             &format!("pairing-recovery:{actor_key}:{udid}"),
             &format!("pairing-recovery-session:{}:{udid}", session.id),
             5,
@@ -1575,7 +1568,7 @@ async fn store_pairing(
             return api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "pairing_recovery_rate_limited",
-                "已知设备恢复尝试太频繁，1 小时后再试",
+                "已知设备恢复尝试太频繁，请稍后再试或重新生成配对码",
             );
         }
     }

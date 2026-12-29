@@ -52,6 +52,13 @@ pub async fn run_scheduler(state: AppState) {
 }
 
 async fn check_and_enqueue(state: &AppState) {
+    // REV-14: bound the jobs table (terminal rows >30 days, cap
+    // 1000) on every scheduler round; failure only logs.
+    match db::prune_terminal_jobs(&state.db, chrono::Utc::now().timestamp()).await {
+        Ok(n) if n > 0 => info!("Scheduler: pruned {n} old terminal job(s)"),
+        Ok(_) => {}
+        Err(e) => warn!("Scheduler: terminal job prune failed: {e}"),
+    }
     let window = state.config.scheduler.refresh_window_days;
     let apps = match db::apps_needing_refresh(&state.db, window).await {
         Ok(a) => a,
@@ -250,6 +257,25 @@ async fn check_and_enqueue(state: &AppState) {
             info!("Scheduler: refresh already queued for app {} ({existing}), skipping", app.id);
             continue;
         }
+        // Disk reservation before admission (REV-07): scheduler
+        // signing shares the /sign waterline accounting. On
+        // rejection skip this round; the next round retries.
+        let ipa_len = match &app.ipa_path {
+            Some(path) => tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0),
+            None => 0,
+        };
+        let disk_reservation = match crate::server::api::reserve_disk_bytes(
+            state,
+            crate::server::api::portal_sign_reserve_bytes(ipa_len),
+        )
+        .await
+        {
+            Ok(r) => Some(r),
+            Err(e) => {
+                warn!("Scheduler: refresh for app {} deferred: {e}", app.id);
+                continue;
+            }
+        };
         let job_id = uuid::Uuid::new_v4().to_string();
         match db::insert_job(&state.db, &job_id, &app.id, "refresh").await {
             Ok(true) => {}
@@ -269,6 +295,7 @@ async fn check_and_enqueue(state: &AppState) {
             device_id: app.device_id.clone(),
             account_id,
             kind: JobKind::Refresh,
+            disk_reservation,
         };
 
         if let Err(e) = enqueue_job(state, req).await {
@@ -357,6 +384,9 @@ async fn execute_job(
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
     let _active_guard = ActiveJobGuard::new();
+    // Hold the disk reservation for the whole execution
+    // (including retry backoff); released when this returns.
+    let _disk_reservation = req.disk_reservation.clone();
     let job_id = &req.job_id;
     info!(
         "Running job {job_id} ({:?})",

@@ -1732,6 +1732,68 @@ impl Drop for SignSlotGuard {
     }
 }
 
+/// Standalone disk byte reservation for portal/scheduler signing
+/// (REV-07), sharing the /sign reservation accounting and
+/// waterline. Released on drop (job terminal / admission abort).
+#[derive(Clone)]
+pub struct DiskReservation {
+    _inner: std::sync::Arc<DiskReservationInner>,
+}
+
+struct DiskReservationInner {
+    bytes: u64,
+}
+
+impl Drop for DiskReservationInner {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut total = sign_disk_reserved()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *total = total.saturating_sub(self.bytes);
+        }
+    }
+}
+
+/// Reserve `bytes` against the disk waterline, fail-closed when
+/// free space is unknown (same policy as /sign admission).
+pub(crate) async fn reserve_disk_bytes(
+    state: &AppState,
+    bytes: u64,
+) -> Result<DiskReservation, String> {
+    let ipa_dir = PathBuf::from(&state.config.storage.ipa_dir);
+    let free = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || free_disk_bytes(&ipa_dir)),
+    )
+    .await
+    .ok()
+    .and_then(|joined| joined.ok())
+    .flatten();
+    let mut reserved = sign_disk_reserved()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match try_reserve_disk(&mut reserved, free, bytes) {
+        Ok(()) => Ok(DiskReservation {
+            _inner: std::sync::Arc::new(DiskReservationInner { bytes }),
+        }),
+        Err(DiskReject::Full) => Err(
+            "服务器磁盘空间不足（预留后剩余不到 1GB），请管理员清理".to_string(),
+        ),
+        Err(DiskReject::Unknown) => Err(
+            "暂时无法确认服务器磁盘空间，已拒绝本次操作，请稍后再试".to_string(),
+        ),
+    }
+}
+
+/// Reservation size for signing a package of `ipa_len` bytes via
+/// the portal/scheduler: stored copy + signing temp/output.
+pub(crate) fn portal_sign_reserve_bytes(ipa_len: u64) -> u64 {
+    ipa_len
+        .saturating_mul(3)
+        .saturating_add(16 * 1024 * 1024)
+}
+
 async fn reserve_sign_slot(
     state: &AppState,
     udid: Option<&str>,
@@ -1857,6 +1919,39 @@ pub(crate) fn active_sign_job_for_udid(udid: &str) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .values()
         .any(|j| j.udid.as_deref() == Some(udid) && matches!(j.status, "queued" | "running"))
+}
+
+/// REV-06 admission fence: a sign job may only be created while
+/// its device is not being deleted and its device token is still
+/// live. Checked before and after inserting the in-memory job;
+/// the post-insert check closes the window where deletion
+/// completes during a long upload (token revoked, claim already
+/// released) — without it the job signed for a deleted device.
+async fn sign_admission_still_valid(state: &AppState, udid: Option<&str>) -> bool {
+    let Some(udid) = udid else {
+        return true;
+    };
+    if crate::server::db::deletion_claimed(&format!("udid:{udid}")) {
+        return false;
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM device_tokens WHERE udid = ? \
+         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+    )
+    .bind(udid)
+    .bind(auth::now())
+    .fetch_optional(&state.db)
+    .await
+    .map(|row| row.is_some())
+    .unwrap_or(false)
+}
+
+fn device_deleted_response() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "device_deleted",
+        "设备正在删除或已删除，签名任务已取消",
+    )
 }
 
 fn free_disk_bytes(path: &PathBuf) -> Option<u64> {
@@ -2244,8 +2339,97 @@ impl DeadlineBudget {
     }
 }
 
+/// Outcome of reconciling an add_app_id call whose result was
+/// unknown (REV-05): quota is recorded unless creation is
+/// confirmed absent or the AppID pre-existed.
+#[derive(Debug, PartialEq, Eq)]
+enum UnknownCreation {
+    ConfirmedCreated,
+    ConfirmedAbsent,
+    Unresolved,
+    PreExisting,
+}
+
+fn unknown_creation_outcome(
+    bundle: &str,
+    existing_bundles: &std::collections::HashSet<&str>,
+    listed_bundles: Option<&[String]>,
+) -> UnknownCreation {
+    if existing_bundles.contains(bundle) {
+        return UnknownCreation::PreExisting;
+    }
+    match listed_bundles {
+        Some(listed) if listed.iter().any(|b| b == bundle) => {
+            UnknownCreation::ConfirmedCreated
+        }
+        Some(_) => UnknownCreation::ConfirmedAbsent,
+        None => UnknownCreation::Unresolved,
+    }
+}
+
+static ACTIVE_REFRESH_JOBS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Detached refresh executions still running (shutdown drain).
+pub fn active_refresh_jobs() -> usize {
+    ACTIVE_REFRESH_JOBS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+struct ActiveRefreshGuard;
+
+impl ActiveRefreshGuard {
+    fn new() -> Self {
+        ACTIVE_REFRESH_JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ActiveRefreshGuard {
+    fn drop(&mut self) {
+        ACTIVE_REFRESH_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run `fut` on a detached task: dropping/cancelling the caller
+/// (client disconnect) does not cancel the work (REV-04).
+async fn run_detached<Fut>(fut: Fut) -> Result<Fut::Output, tokio::task::JoinError>
+where
+    Fut: std::future::Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    tokio::spawn(fut).await
+}
+
 async fn refresh_profiles(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    // REV-04: the whole refresh (including rollback of created
+    // AppIDs / group features on failure) runs detached. A client
+    // disconnect used to drop the handler future at whatever
+    // await point it was on, skipping rollback entirely and
+    // leaking created AppIDs while releasing the portal lock.
+    match run_detached(async move {
+        let _active = ActiveRefreshGuard::new();
+        refresh_profiles_inner(state, headers, body).await
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            warn!("API refresh-profiles task failed: {e}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "刷新任务异常终止，请核对远端状态后再重试",
+            )
+        }
+    }
+}
+
+async fn refresh_profiles_inner(
+    state: AppState,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2412,6 +2596,15 @@ async fn refresh_profiles(
             "刷新太频繁，稍后再试",
         );
     }
+    // Deletion fence (REV-06): account/device deletion claims
+    // the identity and try-acquires the portal lock, so holding
+    // the lock here plus a live claim/token recheck means no
+    // deletion is in flight under this refresh.
+    if crate::server::db::deletion_claimed(&format!("account:{}", row.id))
+        || !sign_admission_still_valid(&state, device_udid.as_deref()).await
+    {
+        return device_deleted_response();
+    }
     let mut session = match dev_session_within(&state, &row, &encrypted_spd, Some(&budget)).await {
         Ok(s) => s,
         Err(resp) => {
@@ -2509,6 +2702,11 @@ async fn refresh_profiles(
 
     // New AppIDs created by this request, for quota + rollback.
     let mut created_app_ids: Vec<(String, String)> = Vec::new();
+    // Bundles whose add_app_id outcome is unknown (timeout /
+    // transport error after Apple may have accepted): reconciled
+    // against a fresh list during rollback (REV-05), with quota
+    // recorded when creation is confirmed or cannot be ruled out.
+    let mut unknown_created: Vec<(String, String)> = Vec::new();
     // Profile cache keys written by this request: a rolled-back
     // refresh must not leave a cached profile for a deleted AppID.
     let mut cached_keys: Vec<String> = Vec::new();
@@ -2595,6 +2793,14 @@ async fn refresh_profiles(
                         created
                     }
                     Err(e) => {
+                        // Outcome unknown: Apple may have created
+                        // it. Record for rollback reconciliation
+                        // instead of silently losing quota +
+                        // rollback accounting (REV-05).
+                        unknown_created.push((
+                            item.bundle_identifier.clone(),
+                            quota_key.clone(),
+                        ));
                         break 'items Err(
                             refresh_failure(
                                 &state,
@@ -2633,6 +2839,15 @@ async fn refresh_profiles(
             )
             .await
             {
+                // Timeout: the feature may have been enabled.
+                // Turning it back off is idempotent, so queue the
+                // rollback anyway instead of leaking the change.
+                if pre_existing
+                    && !feature_was_enabled
+                    && auth::is_portal_external_timeout(&e)
+                {
+                    group_feature_enabled.push(app_id.clone());
+                }
                 break 'items Err(
                     refresh_failure(&state, "enable app group feature", e).await,
                 );
@@ -2698,6 +2913,13 @@ async fn refresh_profiles(
                         g
                     }
                     Err(e) => {
+                        if auth::is_portal_external_timeout(&e) {
+                            if let Some(known) = known_groups.as_mut() {
+                                if known.insert(group_id.clone()) {
+                                    created_groups.push(group_id.clone());
+                                }
+                            }
+                        }
                         break 'items Err(
                             refresh_failure(
                                 &state,
@@ -2923,6 +3145,70 @@ async fn refresh_profiles(
                 created_groups.join(", ")
             ));
         }
+        // Reconcile unknown-outcome creations (REV-05) before
+        // deleting: list once under the rollback budget. Found
+        // (and not pre-existing) => quota recorded + queued for
+        // deletion. Confirmed absent => no quota, nothing to undo.
+        // List failure/timeout => quota recorded conservatively
+        // and reported not-rolled-back, never silently dropped.
+        if !unknown_created.is_empty() {
+            let existing_bundles: std::collections::HashSet<&str> =
+                existing.iter().map(|a| a.identifier.as_str()).collect();
+            let listed = match rollback_budget
+                .call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+            {
+                Some(limit) => auth::with_portal_timeout(
+                    "核对已创建 App ID",
+                    limit,
+                    session.list_app_ids(&team, DeveloperDeviceType::Ios),
+                )
+                .await
+                .ok(),
+                None => None,
+            };
+            let listed_bundles: Option<Vec<String>> = listed
+                .as_ref()
+                .map(|resp| resp.app_ids.iter().map(|a| a.identifier.clone()).collect());
+            for (bundle, quota_key) in &unknown_created {
+                match unknown_creation_outcome(
+                    bundle,
+                    &existing_bundles,
+                    listed_bundles.as_deref(),
+                ) {
+                    UnknownCreation::PreExisting => {}
+                    UnknownCreation::ConfirmedAbsent => {
+                        info!(
+                            "API refresh-profiles: add AppID {bundle} confirmed not created; no quota recorded"
+                        );
+                    }
+                    UnknownCreation::ConfirmedCreated => {
+                        auth::rate_limit_record(quota_key);
+                        if let Some(found) = listed
+                            .as_ref()
+                            .and_then(|resp| {
+                                resp.app_ids.iter().find(|a| &a.identifier == bundle)
+                            })
+                        {
+                            if !created_app_ids
+                                .iter()
+                                .any(|(id, _)| id == &found.app_id_id)
+                            {
+                                created_app_ids.push((
+                                    found.app_id_id.clone(),
+                                    bundle.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    UnknownCreation::Unresolved => {
+                        auth::rate_limit_record(quota_key);
+                        not_rolled_back.push(format!(
+                            "verify possibly-created AppID {bundle} (quota recorded conservatively)"
+                        ));
+                    }
+                }
+            }
+        }
         // Roll back AppIDs created by this request so a half-failed
         // refresh does not leave orphan AppIDs behind.
         for (app_id_id, bundle) in created_app_ids {
@@ -3096,6 +3382,40 @@ fn terminal_eviction_ids(
 /// Enforce the global terminal-job cap: evict oldest terminal
 /// jobs (memory + DB row + directory) past the count/byte caps.
 async fn enforce_terminal_job_cap(protect: Option<&str>) {
+    // REV-08: refresh retained-size estimates from the actual
+    // job directories before eviction selection. The admission
+    // reservation (upload: 2x512MB regardless of package size)
+    // used to double as the terminal estimate, so four small
+    // packages could evict each other against the 4GB cap while
+    // a directory holding extra temp files was under-counted.
+    let terminal_dirs: Vec<(String, PathBuf)> = sign_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(_, job)| is_terminal_status(job.status) && job.reservation_released)
+        .map(|(id, job)| (id.clone(), job.dir.clone()))
+        .collect();
+    if !terminal_dirs.is_empty() {
+        let sizes = tokio::task::spawn_blocking(move || {
+            terminal_dirs
+                .into_iter()
+                .map(|(id, dir)| {
+                    let size = retained_dir_bytes(&dir);
+                    (id, size)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        for (id, size) in sizes {
+            if let Some(job) = jobs.get_mut(&id) {
+                if is_terminal_status(job.status) && job.reservation_released {
+                    job.disk_reserved_bytes = size;
+                }
+            }
+        }
+    }
     let snapshot: Vec<(String, i64, &'static str, u64)> = sign_jobs()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -3370,18 +3690,75 @@ fn spawn_persist_retry(job_id: String) {
 
 async fn delete_persisted_sign_jobs(ids: &[String]) {
     let Some(db) = sign_job_db() else { return };
+    let failed = delete_persisted_sign_jobs_once(&db, ids).await;
+    // REV-15: a failed delete used to be log-only; the row then
+    // resurrected the job on restart (a queued row could even
+    // resume signing). Retry in the background, bounded.
+    for id in failed {
+        spawn_delete_retry(id);
+    }
+}
+
+async fn delete_persisted_sign_jobs_once(
+    db: &sqlx::SqlitePool,
+    ids: &[String],
+) -> Vec<String> {
     // Same lock as persist: a delete must not be overtaken by an
     // in-flight upsert of the same row (see persist lock above).
     let _persist_guard = sign_job_persist_lock().lock().await;
+    let mut failed = Vec::new();
     for id in ids {
         if let Err(e) = sqlx::query("DELETE FROM sign_jobs WHERE id = ?")
             .bind(id)
-            .execute(&db)
+            .execute(db)
             .await
         {
             warn!("API sign job {} delete failed: {e}", auth::mask_tail(id));
+            failed.push(id.clone());
         }
     }
+    failed
+}
+
+/// Bounded background retry for a sign-job row delete (REV-15),
+/// one loop per job id. The job is already gone from memory, so
+/// no persist can re-insert it; deleting by id is idempotent.
+fn spawn_delete_retry(job_id: String) {
+    static RETRYING: OnceLock<Mutex<std::collections::HashSet<String>>> =
+        OnceLock::new();
+    let retrying = RETRYING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut set = retrying.lock().unwrap_or_else(|p| p.into_inner());
+        if !set.insert(job_id.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        for attempt in 1..=60u32 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let Some(db) = sign_job_db() else { break };
+            if delete_persisted_sign_jobs_once(&db, std::slice::from_ref(&job_id))
+                .await
+                .is_empty()
+            {
+                info!(
+                    "API sign job {} row delete recovered on retry {attempt}",
+                    auth::mask_tail(&job_id)
+                );
+                break;
+            }
+            if attempt == 60 {
+                warn!(
+                    "API sign job {} row delete still failing after {attempt} retries; row may resurrect the job after restart",
+                    auth::mask_tail(&job_id)
+                );
+            }
+        }
+        retrying
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
+    });
 }
 
 async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) -> bool {
@@ -3998,6 +4375,40 @@ fn dir_size(path: &PathBuf) -> u64 {
     dir_size_bounded(path, 0)
 }
 
+/// Actual retained bytes of a terminal job directory (REV-08).
+/// A tree past the scan bounds counts as the full terminal cap
+/// (conservative eviction) instead of a lower-bound size that
+/// would let it sit past the cap forever.
+fn retained_dir_bytes(path: &PathBuf) -> u64 {
+    fn bounded(path: &PathBuf, depth: usize, entries_left: &mut usize) -> Option<u64> {
+        if depth > 8 {
+            return None;
+        }
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(path).ok()?.flatten() {
+            if *entries_left == 0 {
+                return None;
+            }
+            *entries_left -= 1;
+            let meta = entry.path().symlink_metadata().ok()?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            total = total.saturating_add(if meta.is_dir() {
+                bounded(&entry.path(), depth + 1, entries_left)?
+            } else {
+                meta.len()
+            });
+        }
+        Some(total)
+    }
+    if !path.exists() {
+        return 0;
+    }
+    let mut entries_left = 4096usize;
+    bounded(path, 0, &mut entries_left).unwrap_or(TERMINAL_JOB_CAP_BYTES)
+}
+
 /// Depth- and breadth-bounded: a planted deep/wide tree inside the
 /// cache must not make cap enforcement recurse or scan unbounded.
 /// Past the bounds the size is a lower bound, which only makes
@@ -4457,6 +4868,10 @@ async fn sign(
                 let _ = tokio::fs::remove_dir_all(&dir).await;
                 return resp;
             }
+            if !sign_admission_still_valid(&state, udid.as_deref()).await {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return device_deleted_response();
+            }
             {
                 let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
                 jobs.insert(
@@ -4541,6 +4956,10 @@ async fn sign(
             return resp;
         }
     }
+    if !sign_admission_still_valid(&state, udid.as_deref()).await {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return device_deleted_response();
+    }
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.insert(
@@ -4560,6 +4979,14 @@ async fn sign(
                 reservation_released: false,
             },
         );
+    }
+    if !sign_admission_still_valid(&state, get_job(&job_id).and_then(|j| j.udid).as_deref()).await {
+        sign_jobs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return device_deleted_response();
     }
     if !persist_sign_job(&job_id).await {
         // No 202 for a job a restart would lose; dropping the
@@ -5795,6 +6222,10 @@ async fn resign_sb(
             return resp;
         }
     }
+    if !sign_admission_still_valid(&state, udid.as_deref()).await {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return device_deleted_response();
+    }
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.insert(
@@ -6507,5 +6938,117 @@ mod audit_fix_tests {
         assert!(!text.contains("extra"));
         assert_eq!(clean["code"], "internal");
         assert!(sanitize_job_error(None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod rev_repair_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_detached_survives_caller_cancellation() {
+        // REV-04: cancelling the awaiting caller (client
+        // disconnect) must not cancel the work/rollback.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let caller = run_detached(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx.send(());
+            42
+        });
+        // Caller gives up after 5ms, like a disconnect.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(5), caller)
+                .await
+                .is_err()
+        );
+        // The detached work still ran to completion.
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("detached work completes")
+            .expect("completion signal");
+    }
+
+    #[test]
+    fn unknown_creation_reconciliation_outcomes() {
+        let existing: std::collections::HashSet<&str> =
+            ["com.example.old"].into_iter().collect();
+        let listed = vec![
+            "com.example.old".to_string(),
+            "com.example.new".to_string(),
+        ];
+        assert_eq!(
+            unknown_creation_outcome("com.example.new", &existing, Some(&listed)),
+            UnknownCreation::ConfirmedCreated
+        );
+        assert_eq!(
+            unknown_creation_outcome("com.example.absent", &existing, Some(&listed)),
+            UnknownCreation::ConfirmedAbsent
+        );
+        assert_eq!(
+            unknown_creation_outcome("com.example.new", &existing, None),
+            UnknownCreation::Unresolved
+        );
+        assert_eq!(
+            unknown_creation_outcome("com.example.old", &existing, Some(&listed)),
+            UnknownCreation::PreExisting
+        );
+    }
+
+    #[test]
+    fn terminal_retained_bytes_use_actual_dir_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-terminal-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("input.ipa"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("signed.ipa"), vec![0u8; 2000]).unwrap();
+        std::fs::write(dir.join("sub/temp"), vec![0u8; 500]).unwrap();
+        assert_eq!(retained_dir_bytes(&dir), 3500);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(retained_dir_bytes(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn sign_job_delete_failure_is_reported_for_retry() {
+        // REV-15: delete against a pool missing the table reports
+        // the id as failed (so the caller schedules the bounded
+        // background retry) instead of swallowing it.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let failed =
+            delete_persisted_sign_jobs_once(&pool, &["job-x".to_string()]).await;
+        assert_eq!(failed, vec!["job-x".to_string()]);
+        // With the table present the delete succeeds and reports
+        // nothing to retry.
+        sqlx::query("CREATE TABLE sign_jobs (id TEXT PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sign_jobs (id) VALUES ('job-x')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let failed =
+            delete_persisted_sign_jobs_once(&pool, &["job-x".to_string()]).await;
+        assert!(failed.is_empty());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sign_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn portal_reserve_bytes_scales_with_package() {
+        assert_eq!(
+            portal_sign_reserve_bytes(100 * 1024 * 1024),
+            316 * 1024 * 1024
+        );
+        assert_eq!(portal_sign_reserve_bytes(0), 16 * 1024 * 1024);
     }
 }

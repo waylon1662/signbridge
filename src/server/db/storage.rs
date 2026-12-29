@@ -185,14 +185,31 @@ impl DbStorage {
             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump(key)
         };
-        let done = run_blocking(
+        let done = match run_blocking(
             self.pool.clone(),
             key.to_string(),
             encoded,
             self.cache.clone(),
             version,
             generation,
-        )?;
+        ) {
+            Ok(done) => done,
+            Err(e) => {
+                // Uncertain outcome (timeout / queue full): the
+                // queued job may not have run yet. Bump the version
+                // so it can never land after this error was
+                // reported, and evict the cached value so the next
+                // retrieve re-reads the DB truth instead of serving
+                // a value whose persistence is unknown. A job
+                // already executing its SQL cannot be cancelled;
+                // its post-write recheck (run_blocking) undoes it
+                // when it observes this version bump.
+                let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                guard.bump(key);
+                guard.values.remove(key);
+                return Err(e);
+            }
+        };
         Ok((done, version, generation))
     }
 
@@ -310,7 +327,8 @@ fn run_blocking(
                 return Ok(false);
             }
         }
-        if let Some(v) = value {
+        let written_value = value.clone();
+        let result = if let Some(v) = value {
             sqlx::query(
                 "INSERT INTO sideload_storage (key, value) VALUES (?, ?) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -327,7 +345,32 @@ fn run_blocking(
                 .await
                 .map(|r| r.rows_affected() > 0)
         }
-        .map_err(|e| format!("sqlx: {e}"))
+        .map_err(|e| format!("sqlx: {e}"))?;
+        // Post-write recheck: the pre-write check and the SQL are
+        // not atomic against a direct-SQL delete + cache evict
+        // (account deletion) or a timeout invalidation landing in
+        // between. If this write was superseded while executing,
+        // undo a store conditionally on the exact value written,
+        // so a newer value is never removed. (A superseded delete
+        // needs no undo: the newer mutation queued behind it on
+        // the single FIFO worker wins.)
+        let superseded = {
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.generation != generation || guard.version_of(&key) != version
+        };
+        if superseded {
+            if let Some(v) = written_value {
+                let _ = sqlx::query(
+                    "DELETE FROM sideload_storage WHERE key = ? AND value = ?",
+                )
+                .bind(&key)
+                .bind(&v)
+                .execute(&pool)
+                .await;
+            }
+            return Ok(false);
+        }
+        Ok(result)
     })
 }
 
@@ -336,7 +379,16 @@ impl SideloadingStorage for DbStorage {
         let scoped = self.scoped_key(key);
         // Write through first: a failed DB write must not leave the
         // cache claiming a value that was never persisted.
-        let (_, version, generation) = self.write_through(&scoped, Some(value))?;
+        let (done, version, generation) = self.write_through(&scoped, Some(value))?;
+        if !done {
+            // Superseded/evicted while queued or executing: the
+            // value was NOT persisted (or was undone). Reporting
+            // success would let provisioning continue on state a
+            // delete already removed.
+            return Err(rootcause::report!(
+                "DbStorage store superseded by a newer delete/evict"
+            ));
+        }
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         // Generation too: an evict during the write must not be
         // undone by this cache backfill.
@@ -386,5 +438,70 @@ impl SideloadingStorage for DbStorage {
             false
         };
         Ok(removed || existed_in_db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_storage(prefix: &str) -> (SqlitePool, DbStorage) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE sideload_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let crypto = Crypto::new([9u8; 32]);
+        let storage = DbStorage::load(pool.clone(), prefix, &crypto)
+            .await
+            .unwrap();
+        (pool, storage)
+    }
+
+    #[tokio::test]
+    async fn db_storage_write_semantics() {
+        let prefix = format!("testprefix{}", std::process::id());
+        let (pool, storage) = test_storage(&prefix).await;
+        // Store is write-through: DB holds ciphertext, retrieve
+        // returns plaintext, a fresh instance loads it from DB.
+        storage.store("ani_state", "secret-state").unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT value FROM sideload_storage WHERE key = ?")
+                .bind(format!("{prefix}/ani_state"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(raw.starts_with(ENC_PREFIX));
+        assert!(!raw.contains("secret-state"));
+        assert_eq!(
+            storage.retrieve("ani_state").unwrap().as_deref(),
+            Some("secret-state")
+        );
+        // Overwrite wins; delete removes DB row and cache.
+        storage.store("ani_state", "newer").unwrap();
+        assert_eq!(storage.retrieve("ani_state").unwrap().as_deref(), Some("newer"));
+        assert!(storage.delete("ani_state").unwrap());
+        assert_eq!(storage.retrieve("ani_state").unwrap(), None);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sideload_storage")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        // Direct-SQL delete + evict (account deletion path): a
+        // later retrieve must not serve the cached secret.
+        storage.store("xcode", "token").unwrap();
+        sqlx::query("DELETE FROM sideload_storage WHERE key LIKE ?")
+            .bind(format!("{prefix}/%"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        evict_storage_cache(&prefix);
+        assert_eq!(storage.retrieve("xcode").unwrap(), None);
     }
 }

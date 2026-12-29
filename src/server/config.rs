@@ -112,23 +112,37 @@ impl Default for DiscoveryConfig {
 ///
 /// The lock file lives next to the database (`database_path`'s
 /// directory, the same data-directory definition as the admin
-/// password file and backup staging). `storage.ipa_dir` should
-/// live under that same data directory (the shipped compose
-/// layout does); pointing two instances at one `ipa_dir` with
-/// different database directories is not a supported layout.
+/// password file and backup staging), canonicalized so path
+/// aliases lock the same inode; `storage.ipa_dir` is locked too,
+/// so a shared IPA directory excludes a second instance even
+/// with a different database directory.
 /// Advisory locking is unreliable on some network filesystems:
 /// keep the data directory on a local disk.
-pub fn acquire_instance_lock(cfg: &Config) -> Result<std::fs::File, String> {
+pub struct InstanceLock {
+    _files: Vec<std::fs::File>,
+}
+
+fn lock_one_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
     use std::io::Write;
-    let db_path = PathBuf::from(&cfg.storage.database_path);
-    let dir = db_path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| d.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&dir)
+    std::fs::create_dir_all(dir)
         .map_err(|e| format!("无法创建数据目录 {dir:?}：{e}"))?;
+    // Canonicalize so symlink / `.` / `..` / relative-vs-absolute
+    // aliases of one directory all lock the same inode.
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("无法解析数据目录 {dir:?}：{e}"))?;
     let lock_path = dir.join("signbridge.lock");
+    // A symlinked lock file would lock a different inode than the
+    // real one in this directory, silently defeating exclusion.
+    if lock_path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "单实例锁文件 {lock_path:?} 是符号链接，拒绝启动：请删除该链接后重启"
+        ));
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -140,12 +154,15 @@ pub fn acquire_instance_lock(cfg: &Config) -> Result<std::fs::File, String> {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             return Err(format!(
-                "已有 SignBridge 实例在使用数据目录 {dir:?}（锁文件 {lock_path:?}），                 本进程拒绝启动：SignBridge 只支持单实例，不要双开同一数据目录；                 升级请先停旧容器再起新容器（recreate），不要新旧并行"
+                "已有 SignBridge 实例在使用数据目录 {dir:?}（锁文件 {lock_path:?}），\
+                 本进程拒绝启动：SignBridge 只支持单实例，不要双开同一数据目录；\
+                 升级请先停旧容器再起新容器（recreate），不要新旧并行"
             ));
         }
         Err(std::fs::TryLockError::Error(e)) => {
             return Err(format!(
-                "无法锁定数据目录 {dir:?}（{lock_path:?}）：{e}；                 数据目录须放在本地磁盘，网络文件系统上的文件锁不可靠"
+                "无法锁定数据目录 {dir:?}（{lock_path:?}）：{e}；\
+                 数据目录须放在本地磁盘，网络文件系统上的文件锁不可靠"
             ));
         }
     }
@@ -154,6 +171,43 @@ pub fn acquire_instance_lock(cfg: &Config) -> Result<std::fs::File, String> {
     let _ = file.set_len(0);
     let _ = writeln!(file, "pid={}", std::process::id());
     Ok(file)
+}
+
+pub fn acquire_instance_lock(cfg: &Config) -> Result<InstanceLock, String> {
+    let db_path = PathBuf::from(&cfg.storage.database_path);
+    // If the DB file itself is a symlink into another directory,
+    // the lock belongs next to the real file: two configs naming
+    // the same DB through different parent directories must still
+    // exclude each other.
+    let db_dir = db_path
+        .canonicalize()
+        .ok()
+        .and_then(|real| real.parent().map(|d| d.to_path_buf()))
+        .or_else(|| {
+            db_path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_path_buf())
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut dirs = vec![db_dir];
+    // Also lock the IPA directory: two instances with different
+    // databases but one shared ipa_dir would corrupt sign jobs /
+    // cache / stored packages exactly like a shared data dir.
+    let ipa_dir = PathBuf::from(&cfg.storage.ipa_dir);
+    let ipa_canon = {
+        let _ = std::fs::create_dir_all(&ipa_dir);
+        ipa_dir.canonicalize().unwrap_or(ipa_dir)
+    };
+    let db_canon = dirs[0].canonicalize().unwrap_or_else(|_| dirs[0].clone());
+    if ipa_canon != db_canon {
+        dirs.push(ipa_canon);
+    }
+    let mut files = Vec::new();
+    for dir in &dirs {
+        files.push(lock_one_dir(dir)?);
+    }
+    Ok(InstanceLock { _files: files })
 }
 
 impl Config {
@@ -260,6 +314,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut cfg = Config::default();
         cfg.storage.database_path = dir.join("jas.db").to_string_lossy().to_string();
+        cfg.storage.ipa_dir = dir.join("ipas").to_string_lossy().to_string();
         let first = acquire_instance_lock(&cfg).expect("first lock");
         // A second holder for the same data directory is refused
         // even inside one process (separate open file description).
@@ -269,6 +324,64 @@ mod tests {
         // by the leftover lock file.
         let _second = acquire_instance_lock(&cfg).expect("lock after drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_path_aliases_still_exclude() {
+        let base = std::env::temp_dir().join(format!(
+            "signbridge-lock-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("jas.db"), b"db").unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.database_path = real.join("jas.db").to_string_lossy().to_string();
+        cfg.storage.ipa_dir = real.join("ipas").to_string_lossy().to_string();
+        let first = acquire_instance_lock(&cfg).expect("first lock");
+
+        // Symlinked directory alias of the same data dir.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut alias = Config::default();
+        alias.storage.database_path = link.join("jas.db").to_string_lossy().to_string();
+        alias.storage.ipa_dir = link.join("ipas").to_string_lossy().to_string();
+        assert!(acquire_instance_lock(&alias).is_err());
+
+        // DB file symlinked from a different parent directory.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(real.join("jas.db"), other.join("jas.db")).unwrap();
+        let mut db_alias = Config::default();
+        db_alias.storage.database_path =
+            other.join("jas.db").to_string_lossy().to_string();
+        db_alias.storage.ipa_dir = other.join("ipas").to_string_lossy().to_string();
+        assert!(acquire_instance_lock(&db_alias).is_err());
+
+        // Different DB directory but shared ipa_dir.
+        let third = base.join("third");
+        std::fs::create_dir_all(&third).unwrap();
+        let mut shared_ipa = Config::default();
+        shared_ipa.storage.database_path =
+            third.join("jas.db").to_string_lossy().to_string();
+        shared_ipa.storage.ipa_dir = real.join("ipas").to_string_lossy().to_string();
+        assert!(acquire_instance_lock(&shared_ipa).is_err());
+
+        drop(first);
+        // After release the alias can lock; a symlinked lock file
+        // is refused outright.
+        let _second = acquire_instance_lock(&alias).expect("alias lock after drop");
+        drop(_second);
+        std::fs::remove_file(real.join("signbridge.lock")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere.lock"), real.join("signbridge.lock"))
+            .unwrap();
+        assert!(acquire_instance_lock(&cfg).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

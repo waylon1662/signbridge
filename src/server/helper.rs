@@ -118,7 +118,11 @@ pub(crate) async fn require_helper_admin(
             "缺少小助手登录令牌，请先在小助手里登录",
         ));
     };
-    let row = sqlx::query(
+    // REV-16: a DB failure is an internal error (500), never a
+    // disguised 401 — collapsing it told the helper to re-login
+    // (which would fail the same way) and hid real DB outages.
+    // The raw sqlx error is logged, never echoed to the client.
+    let row = match sqlx::query(
         "SELECT id, admin_hash_fp FROM helper_admin_tokens \
          WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
     )
@@ -126,8 +130,17 @@ pub(crate) async fn require_helper_admin(
     .bind(auth::now())
     .fetch_optional(&state.db)
     .await
-    .ok()
-    .flatten();
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!("helper admin token lookup failed: {e}");
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "服务器内部错误，请稍后再试",
+            ));
+        }
+    };
     let Some(row) = row else {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
@@ -857,5 +870,42 @@ async fn apple_login_status(
                 .or(snapshot.as_ref());
             step_error_with(message, progress)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn require_helper_admin_db_error_is_500_not_401() {
+        // Pool without the helper_admin_tokens table: the lookup
+        // fails with a DB error, which must surface as a generic
+        // 500 (REV-16), not as an invalid-token 401, and must not
+        // echo the raw sqlx error text.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (job_tx, _job_rx) = tokio::sync::mpsc::channel(1);
+        let state = AppState::new(
+            pool,
+            crate::server::config::Config::default(),
+            [7u8; 32],
+            job_tx,
+            "https://ani.example.com".to_string(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-helper-admin-token", "some-token".parse().unwrap());
+        let resp = require_helper_admin(&state, &headers).await.unwrap_err();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("\"internal\""), "body: {text}");
+        assert!(!text.contains("helper_admin_tokens"), "body: {text}");
+        assert!(!text.contains("no such table"), "body: {text}");
     }
 }

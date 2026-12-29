@@ -32,7 +32,7 @@ use std::{
 };
 
 use axum::{
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -307,6 +307,88 @@ fn parse_cidr_list(env: &str, defaults: &[&str]) -> Vec<Cidr> {
 pub fn validate_env_cidrs() {
     let _ = trusted_proxies();
     let _ = management_cidrs();
+    let _ = allowed_management_hosts();
+}
+
+/// Host names allowed to use the ambient management channel in
+/// addition to IP literals, localhost, mDNS `.local` and Tailscale
+/// MagicDNS `.ts.net` names. Exact names or `*.suffix` wildcards,
+/// comma-separated in `SIGNBRIDGE_ALLOWED_HOSTS` (no ports).
+///
+/// This is the DNS-rebinding fence: a public name that rebinds to
+/// loopback/a tailnet address arrives with a management peer IP and
+/// `Origin == Host == attacker-name`, so the CSRF origin check alone
+/// cannot distinguish it from a legitimate custom domain. Such a
+/// request is downgraded to the public channel (admin login /
+/// own-credential token still work) unless the operator explicitly
+/// allowlists the name here.
+fn allowed_management_hosts() -> &'static Vec<String> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        match std::env::var("SIGNBRIDGE_ALLOWED_HOSTS") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .split(',')
+                .map(|entry| {
+                    let host = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let bare = host.strip_prefix("*.").unwrap_or(&host);
+                    if bare.is_empty()
+                        || host.contains(':')
+                        || host.contains(char::is_whitespace)
+                        || !valid_host(bare)
+                    {
+                        panic!(
+                            "SIGNBRIDGE_ALLOWED_HOSTS 含不合法主机名 {entry:?}，请修正后重启"
+                        );
+                    }
+                    host
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    })
+}
+
+/// Strip an optional `:port` / brackets and normalize a Host value
+/// for comparison. Returns None for a malformed host.
+fn normalized_host_name(host: &str) -> Option<String> {
+    let host = host.trim();
+    if !valid_host(host) {
+        return None;
+    }
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']')?.0
+    } else if host.matches(':').count() == 1 {
+        host.split_once(':')?.0
+    } else {
+        host
+    };
+    Some(name.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn management_host_allowed(host: Option<&str>) -> bool {
+    // No Host header: non-browser clients (HTTP/1.0, health checks)
+    // keep the peer-IP classification; browsers always send Host,
+    // and a rebinding browser request therefore always carries the
+    // attacker name checked here.
+    let Some(host) = host else { return true };
+    let Some(name) = normalized_host_name(host) else {
+        return false;
+    };
+    if name.parse::<IpAddr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || name.ends_with(".local")
+        || name.ends_with(".ts.net")
+    {
+        return true;
+    }
+    allowed_management_hosts().iter().any(|allowed| {
+        if let Some(suffix) = allowed.strip_prefix("*.") {
+            name.len() > suffix.len() + 1 && name.ends_with(&format!(".{suffix}"))
+        } else {
+            name == *allowed
+        }
+    })
 }
 
 /// IPv4-mapped IPv6 (`::ffff:169.254.169.254`) is the same address as
@@ -492,6 +574,22 @@ pub fn normalize_channel(headers: &mut HeaderMap, peer: Option<IpAddr>) {
         (true, peer.unwrap())
     } else {
         (false, peer.unwrap_or(IpAddr::from([0, 0, 0, 0])))
+    };
+    // DNS-rebinding fence (see allowed_management_hosts): ambient
+    // management trust requires a management-shaped Host name (or an
+    // operator-allowlisted one). The effective host is the trusted
+    // proxy's forwarded host when present, else the Host header.
+    let (management, client_ip) = if management {
+        let effective_host = if peer_trusted_proxy {
+            forwarded_host.as_deref().or_else(|| {
+                headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            })
+        } else {
+            headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        };
+        (management_host_allowed(effective_host), client_ip)
+    } else {
+        (management, client_ip)
     };
 
     // Strip forgeable headers. Identity headers survive only from a
@@ -1228,13 +1326,7 @@ fn attempts() -> &'static [Mutex<ShardMap>; RATE_LIMIT_SHARDS] {
 }
 
 fn shard_for(key: &str) -> (usize, &'static Mutex<ShardMap>) {
-    // FNV-1a; only spreads keys across shards, not a security hash.
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in key.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let idx = (hash as usize) % RATE_LIMIT_SHARDS;
+    let idx = shard_index(key);
     (idx, &attempts()[idx])
 }
 
@@ -1325,6 +1417,257 @@ fn rate_limit_ok_at(
         bucket
             .reservations
             .push_back((now_ts, now_ts.saturating_add(window_secs)));
+    }
+    true
+}
+
+fn shard_index(key: &str) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % RATE_LIMIT_SHARDS
+}
+
+/// Lock every rate-limit shard in index order. Only the multi-bucket
+/// atomic operations below do this; they are credential/recovery
+/// gates (already rate-limited, short critical sections), and
+/// holding all shards is what makes their verdicts atomic across
+/// buckets that may live in any shard combination.
+fn lock_all_rate_shards(
+    now_ts: i64,
+) -> Vec<std::sync::MutexGuard<'static, ShardMap>> {
+    attempts()
+        .iter()
+        .enumerate()
+        .map(|(idx, shard)| {
+            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+            maybe_prune(idx, &mut map, now_ts);
+            map
+        })
+        .collect()
+}
+
+
+/// Capacity precheck for a set of possibly-new buckets: distinct
+/// new keys sharing a shard each need a slot, all checked before
+/// any write so a full shard rejects with zero consumption.
+
+
+/// Atomically reserve one attempt against BOTH buckets (REV-18):
+/// the old sequential `reserve(a) || reserve(b)` consumed `a` even
+/// when `b` rejected, so a caller already over the session budget
+/// kept burning the shared IP budget (and vice versa) on requests
+/// that never proceeded. Here both verdicts and both capacity
+/// prechecks happen before either stamp commits; rejection writes
+/// nothing. Reservations are recorded for both, so
+/// `rate_limit_clear` can refund either bucket as before.
+pub fn rate_limit_reserve_pair(
+    key_a: &str,
+    max_a: usize,
+    window_a: i64,
+    key_b: &str,
+    max_b: usize,
+    window_b: i64,
+) -> bool {
+    if !rate_params_ok(max_a, window_a) || !rate_params_ok(max_b, window_b) {
+        return false;
+    }
+    if key_a == key_b {
+        // One bucket, one stamp; the stricter budget governs.
+        return rate_limit_ok_at(
+            key_a,
+            max_a.min(max_b),
+            window_a.max(window_b),
+            now(),
+            true,
+        );
+    }
+    let now_ts = now();
+    let mut guards = lock_all_rate_shards(now_ts);
+    let mut maps: Vec<&mut ShardMap> = guards.iter_mut().map(|g| &mut **g).collect();
+    rate_limit_reserve_pair_in(
+        &mut maps,
+        key_a,
+        max_a,
+        window_a,
+        key_b,
+        max_b,
+        window_b,
+        now_ts,
+        RATE_LIMIT_MAX_KEYS_PER_SHARD,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_limit_reserve_pair_in(
+    maps: &mut [&mut ShardMap],
+    key_a: &str,
+    max_a: usize,
+    window_a: i64,
+    key_b: &str,
+    max_b: usize,
+    window_b: i64,
+    now_ts: i64,
+    capacity: usize,
+) -> bool {
+    // Reborrow as plain slices for the read-only helpers.
+    let read_maps: Vec<&ShardMap> = maps.iter().map(|m| &**m).collect();
+    let admits = |key: &str, max: usize, window: i64| match read_maps[shard_index(key)].get(key) {
+        Some(bucket) => live_count(bucket, now_ts, window) < max,
+        None => true,
+    };
+    if !admits(key_a, max_a, window_a) || !admits(key_b, max_b, window_b) {
+        return false;
+    }
+    let mut needed = [0usize; RATE_LIMIT_SHARDS];
+    for key in [key_a, key_b] {
+        let idx = shard_index(key);
+        if !read_maps[idx].contains_key(key) {
+            needed[idx] += 1;
+        }
+    }
+    if needed
+        .iter()
+        .enumerate()
+        .any(|(idx, need)| read_maps[idx].len() + need > capacity)
+    {
+        return false;
+    }
+    drop(read_maps);
+    for (key, window) in [(key_a, window_a), (key_b, window_b)] {
+        let idx = shard_index(key);
+        let bucket = maps[idx]
+            .entry(key.to_string())
+            .or_insert_with(|| Bucket::new(window));
+        bucket.window_secs = bucket.window_secs.max(window);
+        prune_bucket(bucket, now_ts);
+        bucket.stamps.push(now_ts);
+        if bucket.reservations.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD {
+            bucket
+                .reservations
+                .push_back((now_ts, now_ts.saturating_add(window)));
+        }
+    }
+    true
+}
+
+/// Atomically count a per-session attempt cap AND a once-per-session
+/// recovery budget (REV-18): the old sequential pair consumed the
+/// attempt cap when the recovery budget rejected (and would have
+/// consumed the recovery budget when the attempt cap rejected if
+/// reordered). All verdicts/capacity checks precede all writes.
+/// An already-counted `once_key` still counts against the attempt
+/// cap (retries are bounded) but not the recovery budget again.
+pub fn rate_limit_ok_attempt_and_once_per(
+    attempt_key: &str,
+    attempt_max: usize,
+    count_key: &str,
+    once_key: &str,
+    once_max: usize,
+    window_secs: i64,
+) -> bool {
+    if !rate_params_ok(attempt_max, window_secs) || !rate_params_ok(once_max, window_secs) {
+        return false;
+    }
+    let now_ts = now();
+    let mut guards = lock_all_rate_shards(now_ts);
+    let mut maps: Vec<&mut ShardMap> = guards.iter_mut().map(|g| &mut **g).collect();
+    rate_limit_attempt_and_once_in(
+        &mut maps,
+        attempt_key,
+        attempt_max,
+        count_key,
+        once_key,
+        once_max,
+        window_secs,
+        now_ts,
+        RATE_LIMIT_MAX_KEYS_PER_SHARD,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_limit_attempt_and_once_in(
+    maps: &mut [&mut ShardMap],
+    attempt_key: &str,
+    attempt_max: usize,
+    count_key: &str,
+    once_key: &str,
+    once_max: usize,
+    window_secs: i64,
+    now_ts: i64,
+    capacity: usize,
+) -> bool {
+    let get = |maps: &[&mut ShardMap], key: &str| maps[shard_index(key)].get(key);
+    let already_counted = get(maps, once_key)
+        .map(|bucket| {
+            bucket.bound_count_key.as_deref() == Some(count_key)
+                && live_count(bucket, now_ts, window_secs) > 0
+        })
+        .unwrap_or(false);
+    // Read-only verdicts first: no partial consumption.
+    if let Some(bucket) = get(maps, attempt_key) {
+        if live_count(bucket, now_ts, window_secs) >= attempt_max {
+            return false;
+        }
+    }
+    if !already_counted {
+        if let Some(bucket) = get(maps, count_key) {
+            if live_count(bucket, now_ts, window_secs) >= once_max {
+                return false;
+            }
+        }
+    }
+    let mut needed = [0usize; RATE_LIMIT_SHARDS];
+    let mut seen: Vec<&str> = Vec::new();
+    for key in [attempt_key, count_key, once_key] {
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        // Already-counted once/count buckets need no new slot.
+        if already_counted && (key == count_key || key == once_key) {
+            continue;
+        }
+        let idx = shard_index(key);
+        if !maps[idx].contains_key(key) {
+            needed[idx] += 1;
+        }
+    }
+    if needed
+        .iter()
+        .enumerate()
+        .any(|(idx, need)| maps[idx].len() + need > capacity)
+    {
+        return false;
+    }
+    // Commit: attempt always; count+once only on first presentation.
+    let commit = |maps: &mut [&mut ShardMap], key: &str, bound: Option<Option<String>>| {
+        let idx = shard_index(key);
+        let bucket = maps[idx]
+            .entry(key.to_string())
+            .or_insert_with(|| Bucket::new(window_secs));
+        bucket.window_secs = bucket.window_secs.max(window_secs);
+        prune_bucket(bucket, now_ts);
+        if let Some(bound) = bound {
+            bucket.bound_count_key = bound;
+        }
+        bucket.stamps.push(now_ts);
+    };
+    commit(maps, attempt_key, None);
+    if !already_counted {
+        if count_key != attempt_key {
+            commit(maps, count_key, Some(None));
+        }
+        if once_key != attempt_key && once_key != count_key {
+            commit(maps, once_key, Some(Some(count_key.to_string())));
+        } else if once_key == count_key {
+            let idx = shard_index(once_key);
+            if let Some(bucket) = maps[idx].get_mut(once_key) {
+                bucket.bound_count_key = Some(count_key.to_string());
+            }
+        }
     }
     true
 }
@@ -2078,6 +2421,88 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&key));
+    }
+
+    #[test]
+    fn rate_limit_reserve_pair_rejection_consumes_neither() {
+        let uniq = format!("test-pair-{}-{}", std::process::id(), now());
+        let a = format!("{uniq}:a");
+        let b = format!("{uniq}:b");
+        // Exhaust b alone first.
+        assert!(rate_limit_reserve(&b, 1, 600));
+        // Pair rejection (b full) must not consume a.
+        assert!(!rate_limit_reserve_pair(&a, 1, 600, &b, 1, 600));
+        assert!(rate_limit_check(&a, 1, 600));
+        // Successful pair consumes both exactly once.
+        let c = format!("{uniq}:c");
+        assert!(rate_limit_reserve_pair(&a, 1, 600, &c, 1, 600));
+        assert!(!rate_limit_check(&a, 1, 600));
+        assert!(!rate_limit_check(&c, 1, 600));
+        // Degenerate params fail closed and write nothing.
+        let d = format!("{uniq}:d");
+        assert!(!rate_limit_reserve_pair(&d, 0, 600, &c, 1, 600));
+        assert!(rate_limit_check(&d, 1, 600));
+    }
+
+    #[test]
+    fn rate_limit_attempt_and_once_rejection_consumes_neither() {
+        let uniq = format!("test-attempt-once-{}-{}", std::process::id(), now());
+        let attempt = format!("{uniq}:attempts");
+        let count = format!("{uniq}:count");
+        let once = format!("{uniq}:once");
+        // Exhaust the recovery budget via another session.
+        assert!(rate_limit_ok_once_per(&count, &format!("{uniq}:other"), 1, 3600));
+        // Rejection must not consume the attempt cap.
+        assert!(!rate_limit_ok_attempt_and_once_per(
+            &attempt, 1, &count, &once, 1, 3600
+        ));
+        assert!(rate_limit_check(&attempt, 1, 3600));
+        // Fresh budget: first presentation counts attempt + recovery;
+        // same-session retry counts attempt only.
+        let count2 = format!("{uniq}:count2");
+        assert!(rate_limit_ok_attempt_and_once_per(
+            &attempt, 2, &count2, &once, 1, 3600
+        ));
+        assert!(rate_limit_ok_attempt_and_once_per(
+            &attempt, 2, &count2, &once, 1, 3600
+        ));
+        // Attempt cap (2) now exhausted; rejection leaves the
+        // recovery budget as-is (still exactly one counted).
+        assert!(!rate_limit_ok_attempt_and_once_per(
+            &attempt, 2, &count2, &once, 1, 3600
+        ));
+        assert!(!rate_limit_ok_once_per(
+            &count2,
+            &format!("{uniq}:another"),
+            1,
+            3600
+        ));
+    }
+
+    #[test]
+    fn dns_rebinding_host_downgrades_management_channel() {
+        // Attacker name rebound to loopback: peer is loopback and
+        // Origin would equal Host, but ambient management trust
+        // must not apply to a non-management host name.
+        let mut h = headers(&[("host", "evil.example.com")]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_public_request(&h));
+        // Management-shaped hosts keep the channel.
+        for host in [
+            "localhost:8443",
+            "100.101.102.103:8443",
+            "myhost.tail1234.ts.net",
+            "nas.local",
+            "[::1]:8443",
+        ] {
+            let mut h = headers(&[("host", host)]);
+            normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+            assert!(is_management_channel(&h), "host {host}");
+        }
+        // Malformed host fails closed to public.
+        let mut h = headers(&[("host", "bad host!")]);
+        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        assert!(is_public_request(&h));
     }
 
     #[test]

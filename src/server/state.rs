@@ -50,6 +50,12 @@ pub struct JobRequest {
     pub device_id: String,
     pub account_id: String,
     pub kind: JobKind,
+    /// Disk byte reservation (REV-07) held from admission until
+    /// the worker finishes the job; dropping the request (queue
+    /// full, shutdown) releases it. Portal/scheduler signing must
+    /// reserve in the same accounting as /sign or concurrent
+    /// admissions overshoot the disk waterline together.
+    pub disk_reservation: Option<crate::server::api::DiskReservation>,
 }
 
 pub enum JobKind {

@@ -69,6 +69,11 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   `SIGNBRIDGE_TRUSTED_PROXIES` 声明（逗号分隔 CIDR），管理网段用
   `SIGNBRIDGE_MANAGEMENT_CIDRS` 覆盖（默认 loopback + tailnet）；
   两个 env 里有非法 CIDR 时服务器拒绝启动（fail-fast），不会静默丢弃。
+  管理通道的免登录信任还要求 Host 是 IP/localhost/`.local`/`.ts.net`
+  形态（防 DNS rebinding：公网域名解析到 loopback/tailnet 时降级为
+  公网通道，须管理员登录或自带令牌）；用自定义域名直连管理通道时
+  把域名写入 `SIGNBRIDGE_ALLOWED_HOSTS`（逗号分隔，支持 `*.` 通配，
+  不带端口），非法条目同样拒绝启动。
   反代免登录路径必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、
   `X-Auth-Request-*`、`Tailscale-User-*` 头；`X-Forwarded-For` 只信
   trusted proxy 转发链的最后一跳，proto/host 只信反代明确写入的值。
@@ -189,7 +194,12 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
   login. Declare a non-local proxy with `SIGNBRIDGE_TRUSTED_PROXIES`
   (comma-separated CIDRs); override management ranges with
   `SIGNBRIDGE_MANAGEMENT_CIDRS` (default loopback + tailnet).
-  Missing/invalid/all-zero `JAS_SECRET_KEY` refuses to start.
+  Ambient management trust additionally requires an IP / localhost /
+  `.local` / `.ts.net` Host (DNS-rebinding fence: a public name
+  resolving to loopback/tailnet is downgraded to the public
+  channel); allowlist a custom domain with
+  `SIGNBRIDGE_ALLOWED_HOSTS` (comma-separated, `*.` wildcards, no
+  ports). Missing/invalid/all-zero `JAS_SECRET_KEY` refuses to start.
 - Backup: export/import from Settings or `/admin/backup` (admin
   password + export password, PBKDF2-encrypted, whitelisted
   contents, tokens excluded); import is staged and applied on
