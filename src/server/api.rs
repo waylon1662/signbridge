@@ -55,6 +55,14 @@ use crate::server::{
 
 const SIGN_JOB_RETENTION_SECS: i64 = 24 * 3600;
 const SIGN_UPLOAD_LIMIT: usize = 512 * 1024 * 1024;
+/// Free-space waterline signing admission must leave untouched,
+/// on top of every in-flight job's byte reservation (P1-B2).
+const DISK_WATERLINE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Terminal jobs retained for status/download: global caps, oldest
+/// evicted first (P1-B2). The byte cap uses each job's reservation
+/// estimate, so retained done packages cannot fill the disk either.
+const TERMINAL_JOB_CAP_COUNT: usize = 32;
+const TERMINAL_JOB_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -172,6 +180,42 @@ fn portal_error(context: &str, err: impl std::fmt::Display) -> Response {
     api_error(status, code, message)
 }
 
+/// Job errors are persisted and later served verbatim, including
+/// rows written by older builds: re-redact on the way out and keep
+/// only the agreed {code, message} shape.
+fn sanitize_job_error(error: Option<Value>) -> Option<Value> {
+    let error = error?;
+    let code = error
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("internal");
+    let message = error
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("签名失败");
+    Some(json!({
+        "code": code,
+        "message": auth::redact_sensitive(message),
+    }))
+}
+
+/// Percent-encode one URL query/path component (RFC 3986
+/// unreserved set passes through). Bundle identifiers are
+/// charset-checked on refresh, but AppID identifiers read back
+/// from Apple are not ours to trust inside a query string.
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Account / session helpers (same pattern as the Leptos server functions)
 // ---------------------------------------------------------------------------
@@ -226,16 +270,49 @@ pub(crate) async fn dev_session(
     row: &AccountRow,
     encrypted_spd: &[u8],
 ) -> Result<DeveloperSession, Response> {
+    dev_session_within(state, row, encrypted_spd, None).await
+}
+
+/// Developer-session construction clipped to a caller's total
+/// deadline (P1-B1): the inner 180s bound is the per-call cap,
+/// the remaining total budget wins when it is smaller. Exhausted
+/// budget never starts the call.
+async fn dev_session_within(
+    state: &AppState,
+    row: &AccountRow,
+    encrypted_spd: &[u8],
+    budget: Option<&DeadlineBudget>,
+) -> Result<DeveloperSession, Response> {
     let anisette_url = state.anisette_url.read().await.clone();
-    sideload::get_dev_session(
+    let fut = sideload::get_dev_session(
         &state.db,
         &row.apple_id,
         encrypted_spd,
         &state.crypto,
         &anisette_url,
-    )
-    .await
-    .map_err(|e| portal_error("developer session", e))
+    );
+    let result = match budget {
+        Some(budget) => {
+            let Some(limit) = budget.call_timeout(std::time::Duration::from_secs(180))
+            else {
+                return Err(refresh_deadline_response());
+            };
+            match tokio::time::timeout(limit, fut).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(portal_error(
+                        "developer session",
+                        format!(
+                            "{}: 构建开发者会话超过刷新总期限未返回，远端状态请核对后再重试",
+                            auth::PORTAL_EXTERNAL_TIMEOUT_CODE
+                        ),
+                    ))
+                }
+            }
+        }
+        None => fut.await,
+    };
+    result.map_err(|e| portal_error("developer session", e))
 }
 
 pub(crate) fn pick_team(
@@ -265,7 +342,22 @@ pub(crate) async fn fetch_team(
     session: &mut DeveloperSession,
     row: &AccountRow,
 ) -> Result<DeveloperTeam, Response> {
-    let teams = auth::with_portal_timeout("获取开发者团队", auth::PORTAL_EXTERNAL_TIMEOUT, session.list_teams())
+    fetch_team_within(session, row, None).await
+}
+
+async fn fetch_team_within(
+    session: &mut DeveloperSession,
+    row: &AccountRow,
+    budget: Option<&DeadlineBudget>,
+) -> Result<DeveloperTeam, Response> {
+    let limit = match budget {
+        Some(budget) => match budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT) {
+            Some(limit) => limit,
+            None => return Err(refresh_deadline_response()),
+        },
+        None => auth::PORTAL_EXTERNAL_TIMEOUT,
+    };
+    let teams = auth::with_portal_timeout("获取开发者团队", limit, session.list_teams())
         .await
         .map_err(|e| portal_error("list teams", e))?;
     pick_team_checked(teams, row.team_id.as_deref()).ok_or_else(|| {
@@ -551,6 +643,9 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Err(resp) => return resp,
     };
     let device_auth = if device_udid.is_some() { "token" } else { "management" };
+    // Throttled (1h) background cleanup also rides /status polling,
+    // not only sign submissions; the periodic task covers idle.
+    spawn_background_cleanup(&state);
     let sidebridge = sidebridge_status(&state, device_udid.as_deref()).await;
     // 小助手下发的传输模式，手机端读此字段生效；未设过为 null。
     let transport = ops::transport_mode_for(&state.db, device_udid.as_deref()).await;
@@ -839,11 +934,29 @@ fn merge_capabilities(existing: &[String], enable: &[String]) -> Vec<String> {
 /// None when the shape is not recognisable or any linked entry
 /// cannot be resolved: a partial set must never be PATCHed back,
 /// because the replace-style update would clear the rest.
+#[cfg(test)]
 fn parse_enabled_capabilities(
     response: &Value,
     identifier: &str,
     known: &[String],
 ) -> Option<Vec<String>> {
+    parse_enabled_capabilities_with_settings(response, identifier, known)
+        .map(|caps| caps.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Like parse_enabled_capabilities, but also returns each enabled
+/// capability's existing `settings` value. The replace-style PATCH
+/// must resend those settings: isideload's v1_update_app_id hardcodes
+/// `settings: []` for every capability, which wipes container /
+/// iCloud-style configuration on capabilities this refresh did not
+/// even touch. `None` settings = the response shape did not carry
+/// them, so the caller must fail closed and skip the PATCH rather
+/// than guess an empty list.
+fn parse_enabled_capabilities_with_settings(
+    response: &Value,
+    identifier: &str,
+    known: &[String],
+) -> Option<Vec<(String, Option<Value>)>> {
     let bundle = response
         .get("data")?
         .as_array()?
@@ -874,7 +987,7 @@ fn parse_enabled_capabilities(
     if linked.is_empty() && !included.is_empty() {
         return None;
     }
-    let mut enabled: Vec<String> = Vec::new();
+    let mut enabled: Vec<(String, Option<Value>)> = Vec::new();
     for entry in linked {
         let mut candidates: Vec<&Value> = vec![entry];
         if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
@@ -941,8 +1054,15 @@ fn parse_enabled_capabilities(
             }
         }
         let cap_id = cap_id?;
-        if !enabled.contains(&cap_id) {
-            enabled.push(cap_id);
+        // Existing settings ride along verbatim (null included);
+        // absent key = unknown, never assumed empty.
+        let settings = candidates.iter().find_map(|c| {
+            c.get("attributes")
+                .and_then(|a| a.get("settings"))
+                .cloned()
+        });
+        if !enabled.iter().any(|(id, _)| id == &cap_id) {
+            enabled.push((cap_id, settings));
         }
     }
     Some(enabled)
@@ -955,18 +1075,19 @@ async fn fetch_enabled_capabilities(
     team: &DeveloperTeam,
     app_id: &isideload::dev::app_ids::AppId,
     known: &[String],
-) -> Result<Vec<String>, String> {
+    budget: &DeadlineBudget,
+) -> Result<Vec<(String, Option<Value>)>, String> {
     let endpoint = v1_dev_url("bundleIds");
     // Prefer include= so the relationship is populated; fall back
     // to the plain list query (same shape v1_get_app_id uses) in
     // case the private endpoint rejects include but still embeds
     // the relationship by default.
+    let encoded_identifier = percent_encode_component(&app_id.identifier);
     let queries = [
         format!(
-            "limit=100&filter[identifier]={}&include=bundleIdCapabilities",
-            app_id.identifier
+            "limit=100&filter[identifier]={encoded_identifier}&include=bundleIdCapabilities"
         ),
-        format!("limit=100&filter[identifier]={}", app_id.identifier),
+        format!("limit=100&filter[identifier]={encoded_identifier}"),
     ];
     let mut last_error = "响应未带可识别的 bundleIdCapabilities 关系".to_string();
     for query in queries {
@@ -974,11 +1095,19 @@ async fn fetch_enabled_capabilities(
             "teamId": team.team_id,
             "urlEncodedQueryParams": query,
         });
-        match auth::with_portal_timeout("读取 App ID capability", auth::PORTAL_EXTERNAL_TIMEOUT, session.v1_get(&endpoint, Some(body))).await {
+        let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT) else {
+            return Err(format!(
+                "{}: 读取 App ID capability 前刷新总期限已耗尽",
+                auth::PORTAL_EXTERNAL_TIMEOUT_CODE
+            ));
+        };
+        match auth::with_portal_timeout("读取 App ID capability", limit, session.v1_get(&endpoint, Some(body))).await {
             Ok(response) => {
-                if let Some(enabled) =
-                    parse_enabled_capabilities(&response, &app_id.identifier, known)
-                {
+                if let Some(enabled) = parse_enabled_capabilities_with_settings(
+                    &response,
+                    &app_id.identifier,
+                    known,
+                ) {
                     return Ok(enabled);
                 }
             }
@@ -986,6 +1115,59 @@ async fn fetch_enabled_capabilities(
         }
     }
     Err(last_error)
+}
+
+/// Build the replace-style bundleIds PATCH payload, resending each
+/// capability's existing settings verbatim (newly enabled ones get
+/// the empty list isideload would send, warned about by the
+/// planner). Pure so the settings-preservation is unit-testable.
+fn build_capability_patch_payload(
+    resource_id: &str,
+    identifier: &str,
+    seed_id: &str,
+    team_id: &str,
+    name: &str,
+    wildcard: bool,
+    capabilities: &[(String, Value)],
+) -> Value {
+    let bundle_id_capabilities: Vec<Value> = capabilities
+        .iter()
+        .map(|(capability_id, settings)| {
+            json!({
+                "type": "bundleIdCapabilities",
+                "attributes": {
+                    "enabled": true,
+                    "settings": settings,
+                },
+                "relationships": {
+                    "capability": {
+                        "data": {
+                            "type": "capabilities",
+                            "id": capability_id,
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    json!({
+        "data": {
+            "type": "bundleIds",
+            "id": resource_id,
+            "attributes": {
+                "identifier": identifier,
+                "seedId": seed_id,
+                "teamId": team_id,
+                "name": name,
+                "wildcard": wildcard,
+            },
+            "relationships": {
+                "bundleIdCapabilities": {
+                    "data": bundle_id_capabilities
+                }
+            }
+        }
+    })
 }
 
 /// Enable the capabilities this item's entitlement keys need.
@@ -1000,6 +1182,7 @@ async fn apply_entitlement_capabilities(
     wants_groups: bool,
     team_is_free: bool,
     caps_cache: &mut Option<Result<Vec<(String, Vec<String>)>, String>>,
+    budget: &DeadlineBudget,
 ) -> Vec<String> {
     let needs: Vec<&String> = item
         .entitlement_keys
@@ -1010,10 +1193,23 @@ async fn apply_entitlement_capabilities(
         return Vec::new();
     }
     if caps_cache.is_none() {
+        let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT) else {
+            let warning = format!(
+                "{}: 获取 capability 列表前刷新总期限已耗尽，未启用 {}",
+                auth::PORTAL_EXTERNAL_TIMEOUT_CODE,
+                needs
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
+            return vec![warning];
+        };
         *caps_cache = Some(
             auth::with_portal_timeout(
                 "获取 capability 列表",
-                auth::PORTAL_EXTERNAL_TIMEOUT,
+                limit,
                 session.v1_list_capabilities(team),
             )
             .await
@@ -1065,7 +1261,7 @@ async fn apply_entitlement_capabilities(
         // existing set cannot be read, skip the PATCH entirely
         // rather than risk clearing capabilities already enabled.
         let known: Vec<String> = capabilities.iter().map(|(id, _)| id.clone()).collect();
-        match fetch_enabled_capabilities(session, team, app_id, &known).await {
+        match fetch_enabled_capabilities(session, team, app_id, &known, budget).await {
             Err(e) => {
                 let warning = format!(
                     "entitlement capability 现有启用集合读取失败，未 PATCH 以免清掉已有 capability（{}）：{e}",
@@ -1075,29 +1271,123 @@ async fn apply_entitlement_capabilities(
                 warnings.push(warning);
             }
             Ok(existing) => {
-                let merged = merge_capabilities(&existing, &enable);
-                if merged == existing {
+                let existing_ids: Vec<String> =
+                    existing.iter().map(|(id, _)| id.clone()).collect();
+                let merged = merge_capabilities(&existing_ids, &enable);
+                if merged == existing_ids {
                     info!(
                         "API refresh-profiles: {} capabilities {:?} already enabled, no PATCH",
                         item.bundle_identifier, enable
                     );
+                } else if existing.iter().any(|(_, settings)| settings.is_none()) {
+                    // Settings of an already-enabled capability are
+                    // unknown in this response shape: a replace-style
+                    // PATCH would resend settings: [] and wipe them.
+                    // Fail closed, same as an unreadable existing set.
+                    let warning = format!(
+                        "entitlement capability 已有 settings 读取不到，未 PATCH 以免清掉已有配置（{}）",
+                        enable.join(", ")
+                    );
+                    warn!("API refresh-profiles: {} {warning}", item.bundle_identifier);
+                    warnings.push(warning);
                 } else {
-                    match auth::with_portal_timeout(
-                        "启用 App ID capability",
-                        auth::PORTAL_EXTERNAL_TIMEOUT,
-                        session.v1_update_app_id(team, app_id, merged.clone()),
-                    )
-                    .await
+                    // Own PATCH instead of isideload's v1_update_app_id
+                    // (which hardcodes settings: [] for every
+                    // capability): existing settings are resent
+                    // verbatim, only newly enabled ones start empty.
+                    let patch_caps: Vec<(String, Value)> = merged
+                        .iter()
+                        .map(|id| {
+                            let settings = existing
+                                .iter()
+                                .find(|(existing_id, _)| existing_id == id)
+                                .and_then(|(_, settings)| settings.clone())
+                                .unwrap_or_else(|| json!([]));
+                            (id.clone(), settings)
+                        })
+                        .collect();
+                    let resource = match budget
+                        .call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
                     {
-                        Ok(_) => info!(
-                            "API refresh-profiles: {} enabled capabilities {:?} (merged set {:?})",
-                            item.bundle_identifier, enable, merged
-                        ),
+                        Some(limit) => {
+                            auth::with_portal_timeout(
+                                "读取 App ID 资源",
+                                limit,
+                                session.v1_get_app_id(team, app_id),
+                            )
+                            .await
+                        }
+                        None => Err(format!(
+                            "{}: 读取 App ID 资源前刷新总期限已耗尽",
+                            auth::PORTAL_EXTERNAL_TIMEOUT_CODE
+                        )),
+                    };
+                    match resource {
+                        Ok(Some(resource)) => {
+                            let payload = build_capability_patch_payload(
+                                &resource.id,
+                                &resource.attributes.identifier,
+                                &resource.attributes.seed_id,
+                                &team.team_id,
+                                &resource.attributes.name,
+                                resource.attributes.wildcard,
+                                &patch_caps,
+                            );
+                            let endpoint = v1_dev_url(&format!(
+                                "bundleIds/{}",
+                                percent_encode_component(&resource.id)
+                            ));
+                            let patched = match budget
+                                .call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+                            {
+                                Some(limit) => {
+                                    auth::with_portal_timeout(
+                                        "启用 App ID capability",
+                                        limit,
+                                        session.v1_patch(&endpoint, payload),
+                                    )
+                                    .await
+                                }
+                                None => Err(format!(
+                                    "{}: 启用 App ID capability 前刷新总期限已耗尽",
+                                    auth::PORTAL_EXTERNAL_TIMEOUT_CODE
+                                )),
+                            };
+                            match patched {
+                                Ok(_) => info!(
+                                    "API refresh-profiles: {} enabled capabilities {:?} (merged set {:?}, existing settings preserved)",
+                                    item.bundle_identifier, enable, merged
+                                ),
+                                Err(e) => {
+                                    let warning = format!(
+                                        "entitlement capability 启用失败（{}）：{}",
+                                        enable.join(", "),
+                                        auth::redact_sensitive(&e)
+                                    );
+                                    warn!(
+                                        "API refresh-profiles: {} {warning}",
+                                        item.bundle_identifier
+                                    );
+                                    warnings.push(warning);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let warning = format!(
+                                "entitlement capability 启用失败（{}）：v1 App ID 资源不存在",
+                                enable.join(", ")
+                            );
+                            warn!(
+                                "API refresh-profiles: {} {warning}",
+                                item.bundle_identifier
+                            );
+                            warnings.push(warning);
+                        }
                         Err(e) => {
                             let warning = format!(
                                 "entitlement capability 启用失败（{}）：{}",
                                 enable.join(", "),
-                                auth::redact_sensitive(&e.to_string())
+                                auth::redact_sensitive(&e)
                             );
                             warn!(
                                 "API refresh-profiles: {} {warning}",
@@ -1258,15 +1548,29 @@ fn store_cached_profile(
     if valid_until <= auth::now() {
         return;
     }
+    // Byte cap as well as entry cap: 256 profiles of unbounded
+    // size must not pin arbitrary memory. One oversized profile
+    // is simply not cached.
+    const PROFILE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
+    if profile_b64.len() > 1024 * 1024
+        || warnings.iter().map(|w| w.len()).sum::<usize>() > 64 * 1024
+    {
+        return;
+    }
     let mut cache = profile_cache().lock().unwrap_or_else(|p| p.into_inner());
     cache.retain(|_, e| e.valid_until > auth::now());
-    if cache.len() >= 256 && !cache.contains_key(&key) {
-        if let Some(oldest) = cache
+    cache.remove(&key);
+    let mut total: usize = cache.values().map(|e| e.profile_b64.len()).sum();
+    while cache.len() >= 256 || total + profile_b64.len() > PROFILE_CACHE_CAP_BYTES {
+        let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, e)| e.valid_until)
             .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
+        else {
+            break;
+        };
+        if let Some(evicted) = cache.remove(&oldest) {
+            total = total.saturating_sub(evicted.profile_b64.len());
         }
     }
     cache.insert(
@@ -1286,11 +1590,36 @@ fn sign_cache_generation() -> &'static std::sync::atomic::AtomicU64 {
     GEN.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
 }
 
+/// Move a cache directory aside atomically (rename) so deletion
+/// can happen off the caller's thread/lock without racing new
+/// commits recreating the same path: the trash path is unique and
+/// nothing new is ever written into it. Returns the trash path.
+fn retire_dir(dir: &PathBuf) -> Option<PathBuf> {
+    let trash = dir.with_extension(format!("trash-{}", uuid::Uuid::new_v4()));
+    std::fs::rename(dir, &trash).ok()?;
+    Some(trash)
+}
+
 pub(crate) fn clear_sign_cache(state: &AppState) {
     // Bump first: a cache hit copying concurrently with a revocation
     // observes the generation change and discards the stale package.
     sign_cache_generation().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _ = std::fs::remove_dir_all(sign_cache_dir(state));
+    // Never recursively delete synchronously: callers hold the
+    // portal lock. Rename is O(1); the recursive delete runs on a
+    // blocking thread (or inline only when no runtime exists,
+    // e.g. early startup).
+    if let Some(trash) = retire_dir(&sign_cache_dir(state)) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(trash);
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(trash);
+            }
+        }
+    }
 }
 
 /// Per-device + global sign admission: concurrent jobs, hourly rate,
@@ -1316,12 +1645,54 @@ fn sign_slot_reservations() -> &'static Mutex<HashMap<String, usize>> {
     RES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Total bytes reserved by admitted-but-not-terminal sign jobs
+/// (P1-B2). Admission checks free space against waterline +
+/// already-reserved + new reservation atomically under this lock,
+/// so N concurrent admissions cannot each pass a bare 1GB check
+/// and then write N packages into the same last gigabyte.
+fn sign_disk_reserved() -> &'static Mutex<u64> {
+    static RESERVED: OnceLock<Mutex<u64>> = OnceLock::new();
+    RESERVED.get_or_init(|| Mutex::new(0))
+}
+
+fn disk_reserved_total() -> u64 {
+    *sign_disk_reserved()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Pure admission arithmetic (unit-tested): free space must cover
+/// the waterline, every existing reservation, and the new one.
+fn disk_admission_ok(free: u64, reserved: u64, new_reserve: u64) -> bool {
+    free >= DISK_WATERLINE_BYTES
+        .saturating_add(reserved)
+        .saturating_add(new_reserve)
+}
+
 pub(crate) struct SignSlotGuard {
     who: String,
+    disk_bytes: u64,
+    /// False once the reservation has been transferred to the
+    /// queued job (which releases it at its terminal transition).
+    disk_armed: bool,
+}
+
+impl SignSlotGuard {
+    /// Transfer the byte reservation to the created job; the job
+    /// releases it when it reaches a terminal state.
+    fn disarm_disk(&mut self) {
+        self.disk_armed = false;
+    }
 }
 
 impl Drop for SignSlotGuard {
     fn drop(&mut self) {
+        if self.disk_armed && self.disk_bytes > 0 {
+            let mut total = sign_disk_reserved()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *total = total.saturating_sub(self.disk_bytes);
+        }
         let mut map = sign_slot_reservations()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1334,10 +1705,11 @@ impl Drop for SignSlotGuard {
     }
 }
 
-fn reserve_sign_slot(
+async fn reserve_sign_slot(
     state: &AppState,
     udid: Option<&str>,
     kind: &str,
+    reserve_bytes: u64,
 ) -> Result<SignSlotGuard, Response> {
     let (max_per_hour, bucket) = sign_rate_bucket(udid, kind);
     if !auth::rate_limit_check(&bucket, max_per_hour, 3600) {
@@ -1347,14 +1719,38 @@ fn reserve_sign_slot(
             "签名太频繁，稍后再试",
         ));
     }
-    if let Some(free) = free_disk_bytes(&PathBuf::from(&state.config.storage.ipa_dir)) {
-        if free < 1024 * 1024 * 1024 {
+    // df runs on a blocking thread with its own timeout inside;
+    // admission never forks/waits on an async worker.
+    let ipa_dir = PathBuf::from(&state.config.storage.ipa_dir);
+    let free = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || free_disk_bytes(&ipa_dir)),
+    )
+    .await
+    .ok()
+    .and_then(|joined| joined.ok())
+    .flatten();
+    if let Some(free) = free {
+        // Check-and-reserve atomically: the cached free figure is
+        // shared, the reservation total is what serializes us.
+        let mut reserved = sign_disk_reserved()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !disk_admission_ok(free, *reserved, reserve_bytes) {
             return Err(api_error(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "disk_full",
-                "服务器磁盘空间不足（剩余不到 1GB），请管理员清理",
+                "服务器磁盘空间不足（预留后剩余不到 1GB），请管理员清理",
             ));
         }
+        *reserved = reserved.saturating_add(reserve_bytes);
+    } else {
+        // Free space unknown (df failed/timed out): still account
+        // the reservation so later admissions see it.
+        let mut reserved = sign_disk_reserved()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *reserved = reserved.saturating_add(reserve_bytes);
     }
     let who = udid.unwrap_or("management").to_string();
     // Count active jobs + reservations under both locks so two
@@ -1375,6 +1771,14 @@ fn reserve_sign_slot(
             active.len() + reserved_total,
         )
     };
+    if mine >= 2 || total >= 8 {
+        // Queue-full rejection must not leak the byte reservation.
+        let mut reserved = sign_disk_reserved()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *reserved = reserved.saturating_sub(reserve_bytes);
+        drop(reserved);
+    }
     if mine >= 2 {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1390,7 +1794,11 @@ fn reserve_sign_slot(
         ));
     }
     *reservations.entry(who.clone()).or_insert(0) += 1;
-    Ok(SignSlotGuard { who })
+    Ok(SignSlotGuard {
+        who,
+        disk_bytes: reserve_bytes,
+        disk_armed: true,
+    })
 }
 
 /// Record the hourly sign quota once a validated leader sign is
@@ -1421,15 +1829,29 @@ pub(crate) fn active_sign_job_for_udid(udid: &str) -> bool {
 fn free_disk_bytes(path: &PathBuf) -> Option<u64> {
     // Cached 30s: admission must not fork df per request.
     static CACHE: OnceLock<Mutex<Option<(i64, PathBuf, u64)>>> = OnceLock::new();
+    // Single-flight: concurrent cache misses share one df run
+    // (double-checked after acquiring), instead of each forking.
+    static DF_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((at, cached_path, free)) = cache
+    let cached = |cache: &Mutex<Option<(i64, PathBuf, u64)>>| -> Option<u64> {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .filter(|(at, cached_path, _)| {
+                cached_path == path && auth::now() - at < 30
+            })
+            .map(|(_, _, free)| free)
+    };
+    if let Some(free) = cached(cache) {
+        return Some(free);
+    }
+    let _df_guard = DF_LOCK
+        .get_or_init(|| Mutex::new(()))
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-    {
-        if cached_path == *path && auth::now() - at < 30 {
-            return Some(free);
-        }
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(free) = cached(cache) {
+        return Some(free);
     }
     let free = free_disk_bytes_uncached(path)?;
     *cache.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1445,15 +1867,40 @@ fn free_disk_bytes_uncached(path: &PathBuf) -> Option<u64> {
     while !probe.exists() {
         probe = probe.parent()?;
     }
-    let out = std::process::Command::new("df")
+    // Hard 2s bound: a wedged df (stuck mount) must not wedge
+    // admission; on timeout the child is killed and free space is
+    // reported unknown.
+    let mut child = std::process::Command::new("df")
         .arg("-Pk")
         .arg(probe)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    use std::io::Read;
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
     let line = text.lines().nth(1)?;
     let avail_kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
-    Some(avail_kb * 1024)
+    Some(avail_kb.saturating_mul(1024))
 }
 
 fn download_semaphore() -> &'static tokio::sync::Semaphore {
@@ -1605,6 +2052,12 @@ fn async_stream_with_permit(
     struct Held {
         inner: tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>,
         _permit: tokio::sync::SemaphorePermit<'static>,
+        /// Idle bound: a client that stops reading must not hold
+        /// one of the 4 download permits forever.
+        idle: std::pin::Pin<Box<tokio::time::Sleep>>,
+        /// Total bound for the whole transfer.
+        total: std::pin::Pin<Box<tokio::time::Sleep>>,
+        done: bool,
     }
     impl futures_core::Stream for Held {
         type Item = Result<axum::body::Bytes, std::io::Error>;
@@ -1612,12 +2065,45 @@ fn async_stream_with_permit(
             mut self: std::pin::Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Option<Self::Item>> {
-            std::pin::Pin::new(&mut self.inner).poll_next(cx)
+            use std::future::Future as _;
+            if self.done {
+                return std::task::Poll::Ready(None);
+            }
+            match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+                std::task::Poll::Ready(Some(item)) => {
+                    self.idle
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
+                    if item.is_err() {
+                        self.done = true;
+                    }
+                    std::task::Poll::Ready(Some(item))
+                }
+                std::task::Poll::Ready(None) => {
+                    self.done = true;
+                    std::task::Poll::Ready(None)
+                }
+                std::task::Poll::Pending => {
+                    if self.idle.as_mut().poll(cx).is_ready()
+                        || self.total.as_mut().poll(cx).is_ready()
+                    {
+                        self.done = true;
+                        return std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "download timed out",
+                        ))));
+                    }
+                    std::task::Poll::Pending
+                }
+            }
         }
     }
     Held {
         inner: tokio_util::io::ReaderStream::new(file),
         _permit: permit,
+        idle: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(120))),
+        total: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(30 * 60))),
+        done: false,
     }
 }
 
@@ -1662,11 +2148,30 @@ async fn refresh_failure(state: &AppState, context: &str, err: impl std::fmt::Di
 const ROLLBACK_TOTAL_BUDGET: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
 
-struct RollbackBudget {
+/// Total budget for the normal refresh segment (P1-B1): every
+/// Apple call inside it is clipped to min(remaining, per-call
+/// cap) instead of each getting a fresh per-call timeout past
+/// the 10-minute total. Rollback keeps its own independent
+/// 5-minute budget (P2-1), started only when rollback begins.
+const REFRESH_TOTAL_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
+
+fn refresh_deadline_response() -> Response {
+    api_error(
+        StatusCode::GATEWAY_TIMEOUT,
+        auth::PORTAL_EXTERNAL_TIMEOUT_CODE,
+        "刷新 profile 总时长超过 10 分钟，已放弃并释放门户锁；已创建的 App ID 将回滚，远端状态请核对后再重试",
+    )
+}
+
+struct DeadlineBudget {
     deadline: tokio::time::Instant,
 }
 
-impl RollbackBudget {
+/// Backwards-compatible name for the rollback segment's budget.
+type RollbackBudget = DeadlineBudget;
+
+impl DeadlineBudget {
     fn new(total: std::time::Duration) -> Self {
         Self {
             deadline: tokio::time::Instant::now() + total,
@@ -1694,6 +2199,15 @@ impl RollbackBudget {
         per_call_cap: std::time::Duration,
     ) -> Option<std::time::Duration> {
         self.call_timeout_at(tokio::time::Instant::now(), per_call_cap)
+    }
+
+    fn remaining(&self) -> std::time::Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    fn expired(&self) -> bool {
+        self.remaining().is_zero()
     }
 }
 
@@ -1808,17 +2322,36 @@ async fn refresh_profiles(
         return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
     }
 
+    // Refresh rate limit is checked BEFORE queueing for the portal
+    // lock: an over-quota caller must get its 429 immediately, not
+    // after waiting behind a 10-minute refresh. Peek only here and
+    // under the lock; the quota is recorded after a successful
+    // fetch (below), so cache hits and failed refreshes do not
+    // burn it. Concurrent callers all passing the peek are still
+    // serialized by the lock and re-peeked inside it.
+    let refresh_rate_key = format!(
+        "refresh-profiles:{}",
+        device_udid.as_deref().unwrap_or("management")
+    );
+    if !auth::rate_limit_check(&refresh_rate_key, 30, 3600) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "刷新太频繁，稍后再试",
+        );
+    }
     let _portal_guard = match acquire_portal_lock().await {
         Ok(guard) => guard,
         Err(_) => return auth::portal_busy_response(),
     };
-    // SB-SRV-03 total bound for the whole refresh segment: each
-    // Apple call below has its own deadline, and this caps their
-    // sum (up to 20 items) so the portal lock is never held by one
-    // refresh past 10 minutes. Checked before each item/retry;
-    // expiry goes through the normal rollback path.
-    let refresh_deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(10 * 60);
+    // SB-SRV-03 / P1-B1 total bound for the whole refresh segment:
+    // every Apple call below (session, team, list, create, groups,
+    // capabilities, download, retries) is clipped to
+    // min(remaining budget, per-call cap), so their sum can never
+    // hold the portal lock past 10 minutes. Exhaustion goes
+    // through the normal rollback path, which gets its own
+    // independent 5-minute budget (P2-1).
+    let budget = DeadlineBudget::new(REFRESH_TOTAL_BUDGET);
     // Re-check the cache under the portal lock: concurrent
     // duplicates all missed above and queued here; the leader has
     // since stored fresh profiles, so followers must not each
@@ -1836,31 +2369,24 @@ async fn refresh_profiles(
         let warnings = collect_profile_warnings(&profiles);
         return Json(json!({ "profiles": profiles, "warnings": warnings })).into_response();
     }
-    // Any real portal fetch (even a partial-cache one) counts
-    // against the per-device refresh quota; pure cache hits above
-    // do not.
-    if !auth::rate_limit_ok(
-        &format!(
-            "refresh-profiles:{}",
-            device_udid.as_deref().unwrap_or("management")
-        ),
-        30,
-        3600,
-    ) {
+    // Re-peek under the lock (a concurrent refresh may have
+    // recorded quota while this one queued); recording happens
+    // only after success, below.
+    if !auth::rate_limit_check(&refresh_rate_key, 30, 3600) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
             "刷新太频繁，稍后再试",
         );
     }
-    let mut session = match dev_session(&state, &row, &encrypted_spd).await {
+    let mut session = match dev_session_within(&state, &row, &encrypted_spd, Some(&budget)).await {
         Ok(s) => s,
         Err(resp) => {
             ops::record_client_refresh_failure(&state.db, "刷新失败：开发者会话失效，请重新登录 Apple ID").await;
             return resp;
         }
     };
-    let team = match fetch_team(&mut session, &row).await {
+    let team = match fetch_team_within(&mut session, &row, Some(&budget)).await {
         Ok(t) => t,
         Err(resp) => {
             ops::record_client_refresh_failure(&state.db, "刷新失败：获取团队失败").await;
@@ -1892,9 +2418,16 @@ async fn refresh_profiles(
     let mut team_max_quantity: Option<u64> = None;
     let mut list_err = None;
     for attempt in 1..=3u32 {
+        let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT) else {
+            list_err = Some(format!(
+                "{}: 列出 App ID 前刷新总期限已耗尽，远端状态请核对后再重试",
+                auth::PORTAL_EXTERNAL_TIMEOUT_CODE
+            ));
+            break;
+        };
         match auth::with_portal_timeout(
             "列出 App ID",
-            auth::PORTAL_EXTERNAL_TIMEOUT,
+            limit,
             session.list_app_ids(&team, DeveloperDeviceType::Ios),
         )
         .await
@@ -1915,15 +2448,17 @@ async fn refresh_profiles(
             Err(e) => {
                 let retryable = is_transient_portal_error(&e.to_string());
                 list_err = Some(e);
-                if attempt < 3
-                    && retryable
-                    && tokio::time::Instant::now() < refresh_deadline
-                {
-                    // Backoff while holding the portal lock (2-4s):
+                if attempt < 3 && retryable && !budget.expired() {
+                    // Backoff while holding the portal lock (2-4s),
+                    // clipped to the remaining total budget:
                     // dropping it let a concurrent revoke/register
                     // invalidate this session/team mid-refresh, and
                     // a busy re-acquire rolled back created AppIDs.
-                    tokio::time::sleep(std::time::Duration::from_secs(2 * attempt as u64)).await;
+                    tokio::time::sleep(
+                        std::time::Duration::from_secs(2 * attempt as u64)
+                            .min(budget.remaining()),
+                    )
+                    .await;
                 } else {
                     break;
                 }
@@ -1959,12 +2494,8 @@ async fn refresh_profiles(
             if profiles[index].is_some() {
                 continue;
             }
-            if tokio::time::Instant::now() >= refresh_deadline {
-                break 'items Err(api_error(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    auth::PORTAL_EXTERNAL_TIMEOUT_CODE,
-                    "刷新 profile 总时长超过 10 分钟，已放弃并释放门户锁；已创建的 App ID 将回滚，远端状态请核对后再重试",
-                ));
+            if budget.expired() {
+                break 'items Err(refresh_deadline_response());
             }
         let mut app_id = match existing
             .iter()
@@ -2006,9 +2537,13 @@ async fn refresh_profiles(
                 } else {
                     item.name.as_str()
                 };
+                let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+                else {
+                    break 'items Err(refresh_deadline_response());
+                };
                 match auth::with_portal_timeout(
                     "创建 App ID",
-                    auth::PORTAL_EXTERNAL_TIMEOUT,
+                    limit,
                     session.add_app_id(
                         &team,
                         name,
@@ -2054,9 +2589,13 @@ async fn refresh_profiles(
                 .get("APG3427HIY")
                 .and_then(|v| v.as_boolean())
                 .unwrap_or(false);
+            let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+            else {
+                break 'items Err(refresh_deadline_response());
+            };
             if let Err(e) = auth::with_portal_timeout(
                 "启用 App Groups 功能",
-                auth::PORTAL_EXTERNAL_TIMEOUT,
+                limit,
                 app_id.ensure_group_feature(&mut session, &team),
             )
             .await
@@ -2077,9 +2616,14 @@ async fn refresh_profiles(
                 // List once so groups created by this request are
                 // known for rollback accounting.
                 if known_groups.is_none() {
+                    let Some(limit) =
+                        budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+                    else {
+                        break 'items Err(refresh_deadline_response());
+                    };
                     match auth::with_portal_timeout(
                         "列出 App Groups",
-                        auth::PORTAL_EXTERNAL_TIMEOUT,
+                        limit,
                         session.list_app_groups(&team, DeveloperDeviceType::Ios),
                     )
                     .await
@@ -2096,9 +2640,13 @@ async fn refresh_profiles(
                         }
                     }
                 }
+                let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+                else {
+                    break 'items Err(refresh_deadline_response());
+                };
                 let group = match auth::with_portal_timeout(
                     "创建/确认 App Group",
-                    auth::PORTAL_EXTERNAL_TIMEOUT,
+                    limit,
                     session.ensure_app_group(
                         &team,
                         group_name,
@@ -2127,9 +2675,13 @@ async fn refresh_profiles(
                         )
                     }
                 };
+                let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+                else {
+                    break 'items Err(refresh_deadline_response());
+                };
                 if let Err(e) = auth::with_portal_timeout(
                     "分配 App Group",
-                    auth::PORTAL_EXTERNAL_TIMEOUT,
+                    limit,
                     session.assign_app_group(
                         &team,
                         &group,
@@ -2171,15 +2723,30 @@ async fn refresh_profiles(
                     .unwrap_or(false),
             team_is_free,
             &mut caps_cache,
+            &budget,
         )
         .await;
+        // Capability work is clipped to the same total budget; if
+        // it consumed the rest, roll back instead of starting the
+        // download with no time left.
+        if budget.expired() {
+            break 'items Err(refresh_deadline_response());
+        }
 
         let mut profile = None;
         let mut profile_err = None;
         for attempt in 1..=3u32 {
+            let Some(limit) = budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+            else {
+                profile_err = Some(format!(
+                    "{}: 下载 provisioning profile 前刷新总期限已耗尽，远端状态请核对后再重试",
+                    auth::PORTAL_EXTERNAL_TIMEOUT_CODE
+                ));
+                break;
+            };
             match auth::with_portal_timeout(
                 "下载 provisioning profile",
-                auth::PORTAL_EXTERNAL_TIMEOUT,
+                limit,
                 session.download_team_provisioning_profile(
                     &team,
                     &app_id,
@@ -2196,15 +2763,14 @@ async fn refresh_profiles(
                 Err(e) => {
                     let retryable = is_transient_portal_error(&e.to_string());
                     profile_err = Some(e);
-                    if attempt < 3
-                        && retryable
-                        && tokio::time::Instant::now() < refresh_deadline
-                    {
-                        // Hold the lock across the short backoff
+                    if attempt < 3 && retryable && !budget.expired() {
+                        // Hold the lock across the short backoff,
+                        // clipped to the remaining total budget
                         // (see list_app_ids retry above).
-                        tokio::time::sleep(std::time::Duration::from_secs(
-                            2 * attempt as u64,
-                        ))
+                        tokio::time::sleep(
+                            std::time::Duration::from_secs(2 * attempt as u64)
+                                .min(budget.remaining()),
+                        )
                         .await;
                     } else {
                         break;
@@ -2304,6 +2870,10 @@ async fn refresh_profiles(
                     app_id.identifier,
                     auth::redact_sensitive(&e.to_string())
                 );
+                not_rolled_back.push(format!(
+                    "app-group feature off for {}",
+                    app_id.identifier
+                ));
             }
         }
         if !created_groups.is_empty() {
@@ -2315,6 +2885,10 @@ async fn refresh_profiles(
                 created_groups.len(),
                 created_groups.join(", ")
             );
+            not_rolled_back.push(format!(
+                "created app group(s) left reusable: {}",
+                created_groups.join(", ")
+            ));
         }
         // Roll back AppIDs created by this request so a half-failed
         // refresh does not leave orphan AppIDs behind.
@@ -2333,23 +2907,67 @@ async fn refresh_profiles(
             .await
             {
                 Ok(()) => info!("API refresh-profiles: rolled back AppID {bundle}"),
-                Err(e) => warn!(
-                    "API refresh-profiles: rollback delete AppID {bundle} failed: {}",
-                    auth::redact_sensitive(&e.to_string())
-                ),
+                Err(e) => {
+                    warn!(
+                        "API refresh-profiles: rollback delete AppID {bundle} failed: {}",
+                        auth::redact_sensitive(&e.to_string())
+                    );
+                    not_rolled_back.push(format!("delete created AppID {bundle}"));
+                }
             }
         }
         if !not_rolled_back.is_empty() {
             warn!(
-                "API refresh-profiles: rollback total budget ({}s) exhausted, {} item(s) NOT rolled back: {}; portal lock released, check remote state before retrying, do not blind-retry",
-                ROLLBACK_TOTAL_BUDGET.as_secs(),
+                "API refresh-profiles: rollback incomplete, {} item(s) NOT rolled back: {}; portal lock released, check remote state before retrying, do not blind-retry",
                 not_rolled_back.len(),
                 not_rolled_back.join(", ")
             );
+            // Tell the client, not just the log: an incomplete
+            // rollback means remote state differs from before the
+            // refresh and must be checked before retrying. The
+            // original error status/code/message are preserved and
+            // augmented, never replaced.
+            let (mut parts, body) = resp.into_parts();
+            if let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await {
+                if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(error) = value
+                        .get_mut("error")
+                        .and_then(|e| e.as_object_mut())
+                    {
+                        let message = error
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        error.insert(
+                            "message".to_string(),
+                            json!(format!(
+                                "{message}；回滚未完全完成（{}），远端状态请核对后再重试，不要盲目重试",
+                                not_rolled_back.join(", ")
+                            )),
+                        );
+                        error.insert("rollbackIncomplete".to_string(), json!(true));
+                        error.insert(
+                            "notRolledBack".to_string(),
+                            json!(not_rolled_back),
+                        );
+                    }
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    return Response::from_parts(
+                        parts,
+                        axum::body::Body::from(value.to_string()),
+                    );
+                }
+                return Response::from_parts(parts, axum::body::Body::from(bytes));
+            }
+            return Response::from_parts(parts, axum::body::Body::empty());
         }
         return resp;
     }
 
+    // Quota recorded only after a successful fetch (cache hits
+    // returned earlier and failures above never reach here).
+    auth::rate_limit_record(&refresh_rate_key);
     let profiles: Vec<Value> = profiles.into_iter().map(|p| p.unwrap()).collect();
     let warnings = collect_profile_warnings(&profiles);
     Json(json!({ "profiles": profiles, "warnings": warnings })).into_response()
@@ -2373,6 +2991,112 @@ struct SignJob {
     /// Package cache key, persisted so a resumed job dedupes the
     /// same way it did before the restart.
     cache_key: Option<String>,
+    /// Byte reservation held while queued/running (P1-B2),
+    /// released at the terminal transition. Afterwards it stays
+    /// as the retained-size estimate for terminal-cap eviction.
+    disk_reserved_bytes: u64,
+    reservation_released: bool,
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "done" | "failed" | "cancelled")
+}
+
+/// Pure transition rule (unit-tested): a terminal job never moves
+/// again — in particular a late worker/persist path must not
+/// resurrect it to queued/running or flip done<->failed.
+fn terminal_transition_allowed(old: &str, new: &str) -> bool {
+    !is_terminal_status(old) || old == new
+}
+
+/// Release a job's byte reservation exactly once (terminal
+/// transition, purge, or removal). Idempotent via the flag.
+fn release_job_reservation(job_id: &str) {
+    let bytes = {
+        let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        match jobs.get_mut(job_id) {
+            Some(job) if !job.reservation_released => {
+                job.reservation_released = true;
+                job.disk_reserved_bytes
+            }
+            _ => 0,
+        }
+    };
+    if bytes > 0 {
+        let mut total = sign_disk_reserved()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *total = total.saturating_sub(bytes);
+    }
+}
+
+/// Pure terminal-cap selection (unit-tested): oldest terminal
+/// jobs first, until both the count and retained-byte caps hold.
+/// `protect` (the job that just finished) is never evicted by its
+/// own completion. Entries: (id, created_at, status, estimate).
+fn terminal_eviction_ids(
+    jobs: &[(String, i64, &str, u64)],
+    protect: Option<&str>,
+) -> Vec<String> {
+    let mut terminal: Vec<&(String, i64, &str, u64)> = jobs
+        .iter()
+        .filter(|(_, _, status, _)| is_terminal_status(status))
+        .collect();
+    terminal.sort_by_key(|(_, created_at, _, _)| *created_at);
+    let mut count = terminal.len();
+    let mut bytes: u64 = terminal.iter().map(|(_, _, _, b)| *b).sum();
+    let mut evict = Vec::new();
+    for (id, _, _, estimate) in terminal {
+        if count <= TERMINAL_JOB_CAP_COUNT && bytes <= TERMINAL_JOB_CAP_BYTES {
+            break;
+        }
+        if protect == Some(id.as_str()) {
+            continue;
+        }
+        evict.push(id.clone());
+        count -= 1;
+        bytes = bytes.saturating_sub(*estimate);
+    }
+    evict
+}
+
+/// Enforce the global terminal-job cap: evict oldest terminal
+/// jobs (memory + DB row + directory) past the count/byte caps.
+async fn enforce_terminal_job_cap(protect: Option<&str>) {
+    let snapshot: Vec<(String, i64, &'static str, u64)> = sign_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(id, job)| {
+            (
+                id.clone(),
+                job.created_at,
+                job.status,
+                job.disk_reserved_bytes,
+            )
+        })
+        .collect();
+    let evict = terminal_eviction_ids(&snapshot, protect);
+    if evict.is_empty() {
+        return;
+    }
+    let mut dirs = Vec::new();
+    {
+        let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
+        for id in &evict {
+            if let Some(job) = jobs.remove(id) {
+                dirs.push(job.dir);
+            }
+        }
+    }
+    delete_persisted_sign_jobs(&evict).await;
+    for dir in dirs {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+    info!(
+        "API sign jobs: evicted {} oldest terminal job(s) past cap",
+        evict.len()
+    );
 }
 
 const JOB_NOT_FOUND_MSG: &str =
@@ -2406,6 +3130,7 @@ pub(crate) fn sign_job_cancel_requested(job_id: &str) -> bool {
 pub(crate) async fn purge_sign_jobs_for_udid(udid: &str) {
     let mut ids = Vec::new();
     let mut dirs = Vec::new();
+    let mut reserved_bytes: u64 = 0;
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.retain(|id, job| {
@@ -2413,9 +3138,19 @@ pub(crate) async fn purge_sign_jobs_for_udid(udid: &str) {
             if !keep {
                 ids.push(id.clone());
                 dirs.push(job.dir.clone());
+                if !job.reservation_released {
+                    reserved_bytes =
+                        reserved_bytes.saturating_add(job.disk_reserved_bytes);
+                }
             }
             keep
         });
+    }
+    if reserved_bytes > 0 {
+        let mut total = sign_disk_reserved()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *total = total.saturating_sub(reserved_bytes);
     }
     delete_persisted_sign_jobs(&ids).await;
     for dir in dirs {
@@ -2465,7 +3200,25 @@ fn sign_job_persist_lock() -> &'static tokio::sync::Mutex<()> {
 /// gone); creation paths must not answer 202 for a job a restart
 /// would lose. Transition paths only warn, as before.
 async fn persist_sign_job(job_id: &str) -> bool {
-    let Some(db) = sign_job_db() else { return false };
+    persist_sign_job_inner(job_id, false).await
+}
+
+/// `allow_terminal_overwrite` is only for startup restore, which
+/// legitimately rewrites a persisted done row whose package is
+/// gone into failed. Every runtime path is guarded in SQL: a
+/// terminal row is never overwritten by a different status, so a
+/// stale/racing persist cannot resurrect a finished job on the
+/// next restart. A failed terminal persist is not swallowed: it
+/// logs and retries in the background (bounded), because the DB
+/// still saying queued/running would resume a finished job.
+async fn persist_sign_job_inner(job_id: &str, allow_terminal_overwrite: bool) -> bool {
+    let Some(db) = sign_job_db() else {
+        warn!(
+            "API sign job {} persist skipped: no DB handle registered",
+            auth::mask_tail(job_id)
+        );
+        return false;
+    };
     let _persist_guard = sign_job_persist_lock().lock().await;
     // Scope the guard: it must not live across the await below or
     // every handler future awaiting this stops being Send.
@@ -2477,8 +3230,15 @@ async fn persist_sign_job(job_id: &str) -> bool {
             .cloned()
     };
     let Some(job) = job else { return false };
-    let error = job.error.as_ref().map(|e| e.to_string());
-    let result = sqlx::query(
+    let terminal = is_terminal_status(job.status);
+    let error = sanitize_job_error(job.error.clone()).map(|e| e.to_string());
+    let guard_clause = if allow_terminal_overwrite {
+        ""
+    } else {
+        " WHERE sign_jobs.status NOT IN ('done', 'failed', 'cancelled') \
+          OR sign_jobs.status = excluded.status"
+    };
+    let sql = format!(
         "INSERT INTO sign_jobs (id, status, error, bundle_id, created_at, \
          updated_at, kind, udid, confirm_cert_risk, cancel_requested, cache_key) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -2486,31 +3246,93 @@ async fn persist_sign_job(job_id: &str) -> bool {
          error = excluded.error, bundle_id = excluded.bundle_id, \
          updated_at = excluded.updated_at, \
          cancel_requested = excluded.cancel_requested, \
-         cache_key = excluded.cache_key",
-    )
-    .bind(job_id)
-    .bind(job.status)
-    .bind(error)
-    .bind(&job.bundle_id)
-    .bind(job.created_at)
-    .bind(auth::now())
-    .bind(job.kind)
-    .bind(&job.udid)
-    .bind(job.confirm_cert_risk as i64)
-    .bind(job.cancel_requested as i64)
-    .bind(&job.cache_key)
-    .execute(&db)
-    .await;
+         cache_key = excluded.cache_key{guard_clause}"
+    );
+    let result = sqlx::query(&sql)
+        .bind(job_id)
+        .bind(job.status)
+        .bind(error)
+        .bind(&job.bundle_id)
+        .bind(job.created_at)
+        .bind(auth::now())
+        .bind(job.kind)
+        .bind(&job.udid)
+        .bind(job.confirm_cert_risk as i64)
+        .bind(job.cancel_requested as i64)
+        .bind(&job.cache_key)
+        .execute(&db)
+        .await;
     match result {
-        Ok(_) => true,
+        Ok(done) => {
+            if done.rows_affected() == 0 {
+                warn!(
+                    "API sign job {} persist blocked by terminal-row guard (snapshot status {})",
+                    auth::mask_tail(job_id),
+                    job.status
+                );
+            }
+            true
+        }
         Err(e) => {
             warn!(
-                "API sign job {} persist failed: {e}",
-                auth::mask_tail(job_id)
+                "API sign job {} persist failed (status {}): {e}",
+                auth::mask_tail(job_id),
+                job.status
             );
+            drop(_persist_guard);
+            if terminal {
+                spawn_persist_retry(job_id.to_string());
+            }
             false
         }
     }
+}
+
+/// Bounded background retry for a terminal job whose persist
+/// failed; one retry loop per job at a time. Each attempt
+/// re-snapshots under the persist lock, so it always writes the
+/// newest state and the SQL terminal guard still applies.
+fn spawn_persist_retry(job_id: String) {
+    static RETRYING: OnceLock<Mutex<std::collections::HashSet<String>>> =
+        OnceLock::new();
+    let retrying = RETRYING.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut set = retrying.lock().unwrap_or_else(|p| p.into_inner());
+        if !set.insert(job_id.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        for attempt in 1..=60u32 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let still_terminal = sign_jobs()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&job_id)
+                .map(|job| is_terminal_status(job.status))
+                .unwrap_or(false);
+            if !still_terminal {
+                break;
+            }
+            if persist_sign_job(&job_id).await {
+                info!(
+                    "API sign job {} terminal persist recovered on retry {attempt}",
+                    auth::mask_tail(&job_id)
+                );
+                break;
+            }
+            if attempt == 60 {
+                warn!(
+                    "API sign job {} terminal persist still failing after {attempt} retries; DB row may resume it after restart",
+                    auth::mask_tail(&job_id)
+                );
+            }
+        }
+        retrying
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job_id);
+    });
 }
 
 async fn delete_persisted_sign_jobs(ids: &[String]) {
@@ -2529,9 +3351,16 @@ async fn delete_persisted_sign_jobs(ids: &[String]) {
     }
 }
 
-async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) {
+async fn set_job_persist(job_id: &str, update: impl FnOnce(&mut SignJob)) -> bool {
     set_job(job_id, update);
-    persist_sign_job(job_id).await;
+    let persisted = persist_sign_job(job_id).await;
+    if !persisted {
+        warn!(
+            "API sign job {} state transition not persisted (see persist failure above)",
+            auth::mask_tail(job_id)
+        );
+    }
+    persisted
 }
 
 /// Startup: register the DB handle, reload persisted jobs, resume
@@ -2568,7 +3397,8 @@ pub async fn init_sign_jobs(state: &AppState) {
         }
     };
     let now = auth::now();
-    let mut resume: Vec<(String, PathBuf, PathBuf, Option<String>, bool)> = Vec::new();
+    // (job_id, input, dir, confirm_cert_risk, udid)
+    let mut resume: Vec<(String, PathBuf, PathBuf, bool, Option<String>)> = Vec::new();
     let mut expired_ids: Vec<String> = Vec::new();
     let mut expired_dirs: Vec<PathBuf> = Vec::new();
     let mut restored = 0usize;
@@ -2598,9 +3428,10 @@ pub async fn init_sign_jobs(state: &AppState) {
             "cancelled" => "cancelled",
             _ => "failed",
         };
-        let mut error: Option<Value> = row
-            .get::<Option<String>, _>("error")
-            .and_then(|text| serde_json::from_str(&text).ok());
+        let mut error: Option<Value> = sanitize_job_error(
+            row.get::<Option<String>, _>("error")
+                .and_then(|text| serde_json::from_str(&text).ok()),
+        );
         let cancel_requested: bool = row.get::<i64, _>("cancel_requested") != 0;
         let confirm_cert_risk: bool = row.get::<i64, _>("confirm_cert_risk") != 0;
         // Restored keys are untrusted input: only the minted
@@ -2670,8 +3501,8 @@ pub async fn init_sign_jobs(state: &AppState) {
                         id.clone(),
                         input,
                         dir.clone(),
-                        None,
                         confirm_cert_risk,
+                        row.get::<Option<String>, _>("udid"),
                     ));
                 } else {
                     status = "failed";
@@ -2682,6 +3513,30 @@ pub async fn init_sign_jobs(state: &AppState) {
                 }
             }
             _ => {}
+        }
+        // Byte reservation accounting across the restart (P1-B2):
+        // resumed jobs re-reserve input+signed estimate so new
+        // admissions see them; terminal jobs only carry their
+        // retained-size estimate for cap eviction.
+        let terminal_now = is_terminal_status(status);
+        let file_len = |name: &str| {
+            std::fs::metadata(dir.join(name))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        let disk_reserved_bytes = if terminal_now {
+            file_len("input.ipa").saturating_add(file_len("signed.ipa"))
+        } else {
+            file_len("input.ipa")
+                .saturating_mul(2)
+                .saturating_add(16 * 1024 * 1024)
+                .min(2 * SIGN_UPLOAD_LIMIT as u64 + 16 * 1024 * 1024)
+        };
+        if !terminal_now && disk_reserved_bytes > 0 {
+            let mut total = sign_disk_reserved()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *total = total.saturating_add(disk_reserved_bytes);
         }
         let job = SignJob {
             status,
@@ -2694,13 +3549,20 @@ pub async fn init_sign_jobs(state: &AppState) {
             confirm_cert_risk,
             cancel_requested,
             cache_key,
+            disk_reserved_bytes,
+            reservation_released: terminal_now,
         };
         sign_jobs()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), job);
         restored += 1;
-        persist_sign_job(&id).await;
+        if !persist_sign_job_inner(&id, true).await {
+            warn!(
+                "Sign job {} restore persist failed; in-memory state kept",
+                auth::mask_tail(&id)
+            );
+        }
     }
     delete_persisted_sign_jobs(&expired_ids).await;
     for dir in expired_dirs {
@@ -2712,23 +3574,73 @@ pub async fn init_sign_jobs(state: &AppState) {
             resume.len()
         );
     }
-    for (job_id, input, dir, cache_key, confirm_cert_risk) in resume {
+    // Restored terminal jobs obey the same global cap as live ones.
+    enforce_terminal_job_cap(None).await;
+    // In-flight de-duplication across the restart: resumed jobs
+    // register under the same package key a fresh duplicate would
+    // compute at admission (account + team + UDID + IPA hash), so
+    // two resumed copies of one package — or a resumed job and a
+    // new submission of it — share one leader instead of signing
+    // twice. Without a stored team, fall back to a UDID+hash key
+    // that still dedupes resumed copies among themselves.
+    let account_row = match first_account(state).await {
+        Ok(Some((row, _))) => Some(row),
+        _ => None,
+    };
+    for (job_id, input, dir, confirm_cert_risk, udid) in resume {
         // SideBridge-resign job dirs may have been cleaned while
         // the stored IPA survived; signing writes into the dir.
         let _ = tokio::fs::create_dir_all(&dir).await;
-        let inflight = register_sign_inflight(
-            cache_key.clone().unwrap_or_else(|| format!("job:{job_id}")),
-            confirm_cert_risk,
-        );
+        let input_len = tokio::fs::metadata(&input)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let inflight_key = if input_len == 0 || input_len > SIGN_UPLOAD_LIMIT as u64 {
+            None
+        } else {
+            match &account_row {
+            Some(row) if row.team_id.is_some() => {
+                ipa_cache_key(&row.apple_id, row.team_id.as_deref(), udid.as_deref(), &input)
+                    .await
+            }
+                _ => ipa_cache_key("", None, udid.as_deref(), &input).await,
+            }
+        }
+        .unwrap_or_else(|| format!("job:{job_id}"));
+        let inflight = register_sign_inflight(inflight_key, confirm_cert_risk);
         tokio::spawn(run_sign_job(
             state.clone(),
             job_id,
             input,
             dir,
             Some(inflight),
-            cache_key,
+            None,
         ));
     }
+    spawn_periodic_cleanup(state);
+}
+
+/// Periodic cleanup independent of request traffic (expired jobs,
+/// orphan dirs, sign-cache cap, terminal-job cap): request-driven
+/// cleanup alone never runs on an idle server, so retained
+/// packages would sit past their retention until the next sign.
+fn spawn_periodic_cleanup(state: &AppState) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let state = state.clone();
+    STARTED.call_once(move || {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                cleanup_expired_jobs().await;
+                enforce_terminal_job_cap(None).await;
+                let state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_orphan_dirs(&state);
+                })
+                .await;
+            }
+        });
+    });
 }
 
 /// In-flight sign registry keyed by package cache key + confirm
@@ -3027,19 +3939,32 @@ pub fn cleanup_orphan_dirs(state: &AppState) {
 const SIGN_CACHE_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn dir_size(path: &PathBuf) -> u64 {
+    dir_size_bounded(path, 0)
+}
+
+/// Depth- and breadth-bounded: a planted deep/wide tree inside the
+/// cache must not make cap enforcement recurse or scan unbounded.
+/// Past the bounds the size is a lower bound, which only makes
+/// eviction more conservative for the entries actually counted.
+fn dir_size_bounded(path: &PathBuf, depth: usize) -> u64 {
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 4096;
+    if depth > MAX_DEPTH {
+        return 0;
+    }
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(MAX_ENTRIES) {
             // symlink_metadata: never follow links out of the cache.
             if let Ok(meta) = entry.path().symlink_metadata() {
                 if meta.file_type().is_symlink() {
                     continue;
                 }
-                total += if meta.is_dir() {
-                    dir_size(&entry.path())
+                total = total.saturating_add(if meta.is_dir() {
+                    dir_size_bounded(&entry.path(), depth + 1)
                 } else {
                     meta.len()
-                };
+                });
             }
         }
     }
@@ -3053,6 +3978,7 @@ fn enforce_sign_cache_cap(state: &AppState) {
     };
     let mut dirs: Vec<(i64, u64, PathBuf)> = entries
         .flatten()
+        .take(4096)
         .filter(|e| !e.file_type().map(|t| t.is_symlink()).unwrap_or(false))
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -3080,19 +4006,30 @@ async fn cleanup_expired_jobs() {
     let now = chrono::Utc::now().timestamp();
     let mut expired_ids = Vec::new();
     let mut expired_dirs = Vec::new();
+    let mut reserved_bytes: u64 = 0;
     {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
         jobs.retain(|id, job| {
             // Only terminal jobs expire; queued/running are never
             // deleted out from under the worker by age.
-            let terminal = matches!(job.status, "done" | "failed" | "cancelled");
+            let terminal = is_terminal_status(job.status);
             let keep = !terminal || now - job.created_at < SIGN_JOB_RETENTION_SECS;
             if !keep {
                 expired_ids.push(id.clone());
                 expired_dirs.push(job.dir.clone());
+                if !job.reservation_released {
+                    reserved_bytes =
+                        reserved_bytes.saturating_add(job.disk_reserved_bytes);
+                }
             }
             keep
         });
+    }
+    if reserved_bytes > 0 {
+        let mut total = sign_disk_reserved()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *total = total.saturating_sub(reserved_bytes);
     }
     delete_persisted_sign_jobs(&expired_ids).await;
     for dir in expired_dirs {
@@ -3103,7 +4040,17 @@ async fn cleanup_expired_jobs() {
 fn set_job(job_id: &str, update: impl FnOnce(&mut SignJob)) {
     let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(job) = jobs.get_mut(job_id) {
+        let before = job.clone();
         update(job);
+        if !terminal_transition_allowed(before.status, job.status) {
+            warn!(
+                "API sign job {} refused terminal transition {} -> {}",
+                auth::mask_tail(job_id),
+                before.status,
+                job.status
+            );
+            *job = before;
+        }
     }
 }
 
@@ -3154,9 +4101,12 @@ async fn sign(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    // Reserve a queue slot up front (invalid uploads cannot pile
-    // up), but the hourly quota is recorded only after validation.
-    let _slot = match reserve_sign_slot(&state, udid.as_deref(), "upload") {
+    // Reserve a queue slot + byte budget up front (invalid uploads
+    // cannot pile up; input + signed package are both bounded by
+    // the upload limit), but the hourly quota is recorded only
+    // after validation.
+    let reserve_bytes = 2 * SIGN_UPLOAD_LIMIT as u64;
+    let mut slot = match reserve_sign_slot(&state, udid.as_deref(), "upload", reserve_bytes).await {
         Ok(guard) => guard,
         Err(resp) => return resp,
     };
@@ -3199,7 +4149,8 @@ async fn sign(
             );
         }
         let next = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(120)
+                .min(upload_deadline.saturating_duration_since(tokio::time::Instant::now())),
             multipart.next_field(),
         )
         .await;
@@ -3258,7 +4209,10 @@ async fn sign(
                         );
                     }
                     let chunk = match tokio::time::timeout(
-                        std::time::Duration::from_secs(120),
+                        std::time::Duration::from_secs(120).min(
+                            upload_deadline
+                                .saturating_duration_since(tokio::time::Instant::now()),
+                        ),
                         field.chunk(),
                     )
                     .await
@@ -3286,13 +4240,35 @@ async fn sign(
                                     "IPA 太大，超过上传上限",
                                 );
                             }
-                            if let Err(e) = file.write_all(&chunk).await {
-                                let _ = tokio::fs::remove_dir_all(&dir).await;
-                                return api_error(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "internal",
-                                    format!("write input file: {e}"),
-                                );
+                            // Disk write is bounded by the same total
+                            // upload deadline (a wedged disk must not
+                            // hold the slot past it).
+                            let write_result = tokio::time::timeout(
+                                upload_deadline.saturating_duration_since(
+                                    tokio::time::Instant::now(),
+                                ),
+                                file.write_all(&chunk),
+                            )
+                            .await;
+                            match write_result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                                    return api_error(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "internal",
+                                        format!("write input file: {e}"),
+                                    );
+                                }
+                                Err(_) => {
+                                    drop(file);
+                                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                                    return api_error(
+                                        StatusCode::REQUEST_TIMEOUT,
+                                        "upload_timeout",
+                                        "上传超时，请重试",
+                                    );
+                                }
                             }
                         }
                         Ok(None) => break,
@@ -3363,8 +4339,21 @@ async fn sign(
     // (and before the cert check, which takes the portal lock), so a
     // concurrent/duplicate request never queues behind the first sign
     // only to hit portal_busy.
-    let cache_key =
-        ipa_cache_key(&account_row.apple_id, account_row.team_id.as_deref(), udid.as_deref(), &ipa_path).await;
+    if tokio::time::Instant::now() >= upload_deadline {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return api_error(
+            StatusCode::REQUEST_TIMEOUT,
+            "upload_timeout",
+            "上传超时，请重试",
+        );
+    }
+    let cache_key = tokio::time::timeout(
+        upload_deadline.saturating_duration_since(tokio::time::Instant::now()),
+        ipa_cache_key(&account_row.apple_id, account_row.team_id.as_deref(), udid.as_deref(), &ipa_path),
+    )
+    .await
+    .ok()
+    .flatten();
     // No stored team = no stable cache identity (see
     // sign_ipa_guarded); the key still dedupes in-flight below.
     if account_row.team_id.is_some() {
@@ -3392,6 +4381,11 @@ async fn sign(
                         confirm_cert_risk,
                         cancel_requested: false,
                         cache_key: cache_key.clone(),
+                        // Terminal at birth: reservation released
+                        // when the admission guard drops; the
+                        // estimate only feeds terminal-cap eviction.
+                        disk_reserved_bytes: reserve_bytes,
+                        reservation_released: true,
                     },
                 );
             }
@@ -3407,6 +4401,7 @@ async fn sign(
                     "签名任务落库失败，请重试",
                 );
             }
+            enforce_terminal_job_cap(Some(&job_id)).await;
             return (
                 StatusCode::ACCEPTED,
                 Json(json!({ "jobId": job_id, "status": "done", "cached": true })),
@@ -3469,6 +4464,8 @@ async fn sign(
                 confirm_cert_risk,
                 cancel_requested: false,
                 cache_key: cache_key.clone(),
+                disk_reserved_bytes: reserve_bytes,
+                reservation_released: false,
             },
         );
     }
@@ -3486,6 +4483,9 @@ async fn sign(
             "签名任务落库失败，请重试",
         );
     }
+    // Reservation now belongs to the queued job; it releases at
+    // the job's terminal transition, not when this handler returns.
+    slot.disarm_disk();
     info!("API sign job {} queued", auth::mask_tail(&job_id));
     tokio::spawn(run_sign_job(
         state,
@@ -3514,6 +4514,8 @@ fn transition_job_unless_cancelled(
 ) -> bool {
     let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
     match jobs.get_mut(job_id) {
+        // Already terminal: never resurrect or flip it.
+        Some(job) if is_terminal_status(job.status) => false,
         Some(job) if !job.cancel_requested => {
             update(job);
             true
@@ -3537,14 +4539,26 @@ async fn run_sign_job(
     if !transition_job_unless_cancelled(&job_id, |j| j.status = "running") {
         // Cancelled while queued (or purged): never resurrect to
         // running, never sign.
-        persist_sign_job(&job_id).await;
+        if !persist_sign_job(&job_id).await {
+            warn!(
+                "API sign job {} cancelled-state persist failed; background retry scheduled if terminal",
+                auth::mask_tail(&job_id)
+            );
+        }
+        release_job_reservation(&job_id);
         if let Some(guard) = inflight.as_mut() {
             guard.finish(&Err("sign_cancelled".to_string()));
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
+        enforce_terminal_job_cap(Some(&job_id)).await;
         return;
     }
-    persist_sign_job(&job_id).await;
+    if !persist_sign_job(&job_id).await {
+        warn!(
+            "API sign job {} running-state persist failed; job continues in memory",
+            auth::mask_tail(&job_id)
+        );
+    }
     let job = get_job(&job_id);
     let confirm_cert_risk = job.as_ref().map(|j| j.confirm_cert_risk).unwrap_or(false);
     let rate = job.as_ref().map(|j| {
@@ -3589,9 +4603,16 @@ async fn run_sign_job(
                 j.status = "done";
                 j.bundle_id = Some(bundle_id.clone());
             });
-            persist_sign_job(&job_id).await;
+            if !persist_sign_job(&job_id).await {
+                warn!(
+                    "API sign job {} done-state persist failed; background retry scheduled",
+                    auth::mask_tail(&job_id)
+                );
+            }
+            release_job_reservation(&job_id);
             if !applied {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
+                enforce_terminal_job_cap(Some(&job_id)).await;
                 return;
             }
             info!(
@@ -3599,10 +4620,13 @@ async fn run_sign_job(
                 auth::mask_tail(&job_id)
             );
             record_sb_resign(&state, &job_id, &bundle_id).await;
+            enforce_terminal_job_cap(Some(&job_id)).await;
         }
         Err(message) if message == "sign_cancelled" => {
             set_job_persist(&job_id, |j| j.status = "cancelled").await;
+            release_job_reservation(&job_id);
             let _ = tokio::fs::remove_dir_all(&dir).await;
+            enforce_terminal_job_cap(Some(&job_id)).await;
         }
         Err(message) => {
             warn!("API sign job {} failed: {}", auth::mask_tail(&job_id), auth::redact_sensitive(&message));
@@ -3612,10 +4636,17 @@ async fn run_sign_job(
                 j.status = "failed";
                 j.error = Some(json!({ "code": code, "message": message }));
             });
-            persist_sign_job(&job_id).await;
+            if !persist_sign_job(&job_id).await {
+                warn!(
+                    "API sign job {} failed-state persist failed; background retry scheduled",
+                    auth::mask_tail(&job_id)
+                );
+            }
+            release_job_reservation(&job_id);
             if !applied {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
             }
+            enforce_terminal_job_cap(Some(&job_id)).await;
         }
     }
 }
@@ -3733,15 +4764,62 @@ pub(crate) async fn ipa_cache_key(
 /// sign_ipa): renewing must produce a newly signed package.
 /// Write via a temp file + rename so readers never see a partial file.
 async fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    tokio::fs::write(&tmp, bytes).await?;
-    match tokio::fs::rename(&tmp, path).await {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            Err(e)
+    let write_result = async {
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        file.write_all(bytes).await?;
+        // fsync before rename: a crash must not leave a renamed but
+        // empty/torn signed_at.txt or bundle_id.txt behind.
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, path).await?;
+        // fsync the parent directory so the rename itself is durable.
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = tokio::fs::File::open(parent).await {
+                let _ = dir.sync_all().await;
+            }
         }
+        Ok::<(), std::io::Error>(())
     }
+    .await;
+    if write_result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    write_result
+}
+
+/// Metadata-only cache probe (no package copy): used under the
+/// portal lock so the lock is never held across a full-package
+/// copy. Returns the bundle id when a same-day entry exists.
+async fn sign_cache_peek(state: &AppState, key: &str) -> Option<String> {
+    if !valid_sign_cache_key(key) {
+        return None;
+    }
+    let cache_dir = sign_cache_dir(state).join(key);
+    let signed_at: i64 = tokio::fs::read_to_string(cache_dir.join("signed_at.txt"))
+        .await
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if !same_cst_day(signed_at, auth::now()) {
+        return None;
+    }
+    if tokio::fs::metadata(cache_dir.join("signed.ipa"))
+        .await
+        .map(|m| m.len() == 0)
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let bundle_id = tokio::fs::read_to_string(cache_dir.join("bundle_id.txt"))
+        .await
+        .ok()?;
+    if bundle_id.trim().is_empty() {
+        return None;
+    }
+    Some(bundle_id.trim().to_string())
 }
 
 async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<String> {
@@ -3765,15 +4843,30 @@ async fn sign_cache_hit(state: &AppState, key: &str, dir: &PathBuf) -> Option<St
     if bundle_id.trim().is_empty() {
         return None;
     }
-    // Stream-copy via temp + rename; never whole package in memory.
+    // Stream-copy via temp + rename; never whole package in
+    // memory, and bounded so a wedged disk cannot hold the caller
+    // (or, on the pre-lock path, the admission slot) forever.
     let tmp = dir.join(format!("signed.ipa.tmp-{}", uuid::Uuid::new_v4()));
-    tokio::fs::copy(cache_dir.join("signed.ipa"), &tmp).await.ok()?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::fs::copy(cache_dir.join("signed.ipa"), &tmp),
+    )
+    .await
+    .ok()?
+    .ok()?;
     // A revocation clearing the cache mid-copy invalidates the hit.
     if sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst) != generation {
         let _ = tokio::fs::remove_file(&tmp).await;
         return None;
     }
     tokio::fs::rename(&tmp, dir.join("signed.ipa")).await.ok()?;
+    // Re-check after the rename as well: a clear landing between
+    // the check above and the rename must not leave a stale
+    // (possibly revoked-cert) package as this job's result.
+    if sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst) != generation {
+        let _ = tokio::fs::remove_file(dir.join("signed.ipa")).await;
+        return None;
+    }
     info!("API sign cache hit {}", auth::mask_tail(key));
     Some(bundle_id.trim().to_string())
 }
@@ -3804,6 +4897,11 @@ pub(crate) async fn sign_ipa_guarded(
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
+    // Cache generation at sign start: a clear (revocation / device
+    // registration) landing while this sign runs means the result
+    // must not be committed into the fresh cache afterwards.
+    let mut cache_generation_at_sign =
+        sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst);
     let (row, encrypted_spd) = first_account(state)
         .await
         .map_err(|_| "failed to load account".to_string())?
@@ -3940,16 +5038,36 @@ pub(crate) async fn sign_ipa_guarded(
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
-    let _portal_guard = acquire_portal_lock()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut portal_guard = Some(
+        acquire_portal_lock()
+            .await
+            .map_err(|e| e.to_string())?,
+    );
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
     if use_cache {
         if let Some(key) = &cache_key {
-            if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
-                return Ok(bundle_id);
+            // Under the portal lock only probe cache metadata; the
+            // full-package copy happens after dropping the lock so
+            // local disk work never blocks other portal users. If
+            // the copy then fails, re-acquire and really sign.
+            if sign_cache_peek(state, key).await.is_some() {
+                drop(portal_guard.take());
+                if let Some(bundle_id) = sign_cache_hit(state, key, dir).await {
+                    return Ok(bundle_id);
+                }
+                if cancelled() {
+                    return Err("sign_cancelled".to_string());
+                }
+                portal_guard = Some(
+                    acquire_portal_lock()
+                        .await
+                        .map_err(|e| e.to_string())?,
+                );
+                if cancelled() {
+                    return Err("sign_cancelled".to_string());
+                }
             }
         }
     }
@@ -4020,6 +5138,10 @@ pub(crate) async fn sign_ipa_guarded(
     .await
     .map_err(|e| format!("sign_app: {e}"))?;
 
+    // Apple work is done: release the portal lock before all
+    // local work (zip, info read, cache clear/commit copy) so it
+    // never blocks other portal users behind disk I/O.
+    drop(portal_guard.take());
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
@@ -4033,9 +5155,16 @@ pub(crate) async fn sign_ipa_guarded(
     .map_err(|e| format!("zip task panicked: {e}"))?
     .map_err(|e| format!("create signed IPA: {e}"))?;
 
-    let bundle_id = sideload::read_ipa_info_file(&signed_ipa_path)
-        .map(|info| info.bundle_id)
-        .unwrap_or_default();
+    let bundle_id = {
+        let path = signed_ipa_path.clone();
+        tokio::task::spawn_blocking(move || {
+            sideload::read_ipa_info_file(&path)
+                .map(|info| info.bundle_id)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    };
     if bundle_id.trim().is_empty() {
         return Err("signed IPA has no bundle identifier".to_string());
     }
@@ -4048,6 +5177,10 @@ pub(crate) async fn sign_ipa_guarded(
         // whether it did is not reported back, so assume it may have
         // and drop everything cached under the old certificate set.
         clear_portal_caches(state);
+        // Our own clear is expected; re-baseline so the commit
+        // below is not aborted by it.
+        cache_generation_at_sign =
+            sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst);
     }
     // Commit only under the team that actually signed; the key
     // was minted from the stored preference, so any mismatch
@@ -4057,18 +5190,72 @@ pub(crate) async fn sign_ipa_guarded(
         row.team_id.is_some() && row.team_id == actual_team_id
     });
     if let Some(key) = &cache_key {
+        // Pre-commit waterline recheck (P1-B2): the cache copy is
+        // extra retained bytes beyond the job's reservation, so it
+        // only lands when free space still covers the waterline,
+        // every live reservation, and this package. Skipping the
+        // cache never fails the sign itself.
+        let signed_len = tokio::fs::metadata(&signed_ipa_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let ipa_dir = PathBuf::from(&state.config.storage.ipa_dir);
+        let free = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || free_disk_bytes(&ipa_dir)),
+        )
+        .await
+        .ok()
+        .and_then(|joined| joined.ok())
+        .flatten();
+        // This job's own reservation is already partly consumed
+        // (input + signed are on disk and reflected in `free`);
+        // other jobs' reservations are future writes and count.
+        let own_reserved = job_id
+            .and_then(get_job)
+            .filter(|job| !job.reservation_released)
+            .map(|job| job.disk_reserved_bytes)
+            .unwrap_or(0);
+        let others_reserved = disk_reserved_total().saturating_sub(own_reserved);
+        let commit_allowed = signed_len > 0
+            && signed_len <= SIGN_CACHE_CAP_BYTES
+            && sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst)
+                == cache_generation_at_sign
+            && free
+                .map(|free| disk_admission_ok(free, others_reserved, signed_len))
+                .unwrap_or(false);
+        if !commit_allowed {
+            warn!(
+                "API sign cache commit skipped: signed_len={signed_len} free={free:?} reserved={}",
+                disk_reserved_total()
+            );
+        }
         let cache_dir = sign_cache_dir(state).join(key);
+        if commit_allowed {
         // Commit protocol: signed_at.txt is written last and only
         // when the package copy AND bundle id both landed. Any
         // failure removes the whole cache entry so a stale package
         // can never be served as today's fresh sign.
+        let commit_generation =
+            sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst);
         let committed: Result<(), std::io::Error> = async {
             tokio::fs::create_dir_all(&cache_dir).await?;
             // Invalidate any previous commit before replacing files.
             let _ = tokio::fs::remove_file(cache_dir.join("signed_at.txt")).await;
             let tmp_cache =
                 cache_dir.join(format!("signed.ipa.tmp-{}", uuid::Uuid::new_v4()));
-            let copy_result = tokio::fs::copy(&signed_ipa_path, &tmp_cache).await;
+            let copy_result = match tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                tokio::fs::copy(&signed_ipa_path, &tmp_cache),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "sign cache copy timed out",
+                )),
+            };
             if let Err(e) = copy_result {
                 let _ = tokio::fs::remove_file(&tmp_cache).await;
                 return Err(e);
@@ -4080,11 +5267,30 @@ pub(crate) async fn sign_ipa_guarded(
                 return Err(e);
             }
             write_atomic(&cache_dir.join("bundle_id.txt"), bundle_id.as_bytes()).await?;
+            // A cache clear (revocation) landing mid-commit aborts
+            // it: signed_at.txt is the commit marker and must not
+            // be written for a package from before the clear.
+            if sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst)
+                != commit_generation
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "sign cache cleared during commit",
+                ));
+            }
             write_atomic(
                 &cache_dir.join("signed_at.txt"),
                 auth::now().to_string().as_bytes(),
             )
             .await?;
+            if sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst)
+                != commit_generation
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "sign cache cleared during commit",
+                ));
+            }
             Ok(())
         }
         .await;
@@ -4096,8 +5302,16 @@ pub(crate) async fn sign_ipa_guarded(
             }
             Err(e) => {
                 warn!("API sign cache commit failed, dropping entry: {e}");
-                let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+                // Only drop the entry if no clear intervened: after
+                // a clear this path may hold a fresh entry committed
+                // by another sign, which is not ours to delete.
+                if sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst)
+                    == commit_generation
+                {
+                    let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+                }
             }
+        }
         }
     }
 
@@ -4129,6 +5343,20 @@ fn get_job(job_id: &str) -> Option<SignJob> {
         .cloned()
 }
 
+/// Job visibility for status/download/cancel. A device-token
+/// caller sees its own UDID's jobs; management jobs (udid None,
+/// created via the management channel / restored without a UDID)
+/// are visible to any authenticated caller holding the unguessable
+/// job id — previously the `udid.is_some()` filter made them
+/// permanently unqueryable and undownloadable. Another device's
+/// job stays invisible (404, not 403).
+fn job_visible_to(job_udid: Option<&str>, caller_udid: Option<&str>) -> bool {
+    match job_udid {
+        None => true,
+        Some(owner) => caller_udid == Some(owner),
+    }
+}
+
 async fn sign_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4138,11 +5366,13 @@ async fn sign_status(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    match get_job(&job_id).filter(|job| job.udid.is_some() && job.udid == udid) {
+    match get_job(&job_id)
+        .filter(|job| job_visible_to(job.udid.as_deref(), udid.as_deref()))
+    {
         Some(job) => Json(json!({
             "jobId": job_id,
             "status": job.status,
-            "error": job.error,
+            "error": sanitize_job_error(job.error),
             "bundleId": job.bundle_id,
             "createdAt": job.created_at,
         }))
@@ -4164,7 +5394,9 @@ async fn sign_download(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let Some(job) = get_job(&job_id).filter(|job| job.udid.is_some() && job.udid == udid) else {
+    let Some(job) = get_job(&job_id)
+        .filter(|job| job_visible_to(job.udid.as_deref(), udid.as_deref()))
+    else {
         return api_error(
             StatusCode::NOT_FOUND,
             "job_not_found",
@@ -4182,8 +5414,9 @@ async fn sign_download(
         .unwrap_or_else(|resp| resp)
 }
 
-/// Cancel a sign job. Device-token callers can only cancel their
-/// own UDID's jobs; management-channel callers only management jobs.
+/// Cancel a sign job. Device-token callers can cancel their own
+/// UDID's jobs and management (udid-less) jobs, never another
+/// device's.
 /// Queued jobs cancel immediately; running jobs are flagged and the
 /// worker stops at the next checkpoint (status becomes cancelled).
 async fn sign_cancel(
@@ -4199,7 +5432,10 @@ async fn sign_cancel(
     let mut cancel_applied = false;
     let response = {
         let mut jobs = sign_jobs().lock().unwrap_or_else(|p| p.into_inner());
-        match jobs.get_mut(&job_id).filter(|job| job.udid == udid) {
+        match jobs
+            .get_mut(&job_id)
+            .filter(|job| job_visible_to(job.udid.as_deref(), udid.as_deref()))
+        {
             None => api_error(
                 StatusCode::NOT_FOUND,
                 "job_not_found",
@@ -4260,7 +5496,11 @@ async fn sign_cancel(
     }
 
     if let Some(dir) = queued_dir_to_remove {
+        // Queued job reached its terminal state here: release its
+        // byte reservation and enforce the terminal cap.
+        release_job_reservation(&job_id);
         let _ = tokio::fs::remove_dir_all(dir).await;
+        enforce_terminal_job_cap(Some(&job_id)).await;
     }
     response
 }
@@ -4364,19 +5604,36 @@ async fn resign_sb(
         Err(resp) => return resp,
     }
     let ipa_path = sidebridge_ipa_path(&state);
-    if tokio::fs::metadata(&ipa_path).await.is_err() {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "sidebridge_ipa_missing",
-            "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
-        );
-    }
-    // Validated: now reserve a queue slot (hourly quota recorded
-    // below, leader only).
-    let _slot = match reserve_sign_slot(&state, udid.as_deref(), "sidebridge") {
-        Ok(guard) => guard,
-        Err(resp) => return resp,
+    let ipa_len = match tokio::fs::metadata(&ipa_path).await {
+        Ok(meta) if meta.len() > 0 && meta.len() <= SIGN_UPLOAD_LIMIT as u64 => {
+            meta.len()
+        }
+        Ok(_) => {
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "服务器上的 SideBridge 安装包为空或超过上限，请管理员检查",
+            )
+        }
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sidebridge_ipa_missing",
+                "服务器上没有未签名的 SideBridge 安装包，请管理员先放好",
+            )
+        }
     };
+    // Validated: now reserve a queue slot + byte budget sized to
+    // the actual package (snapshot + signed), hourly quota
+    // recorded below, leader only.
+    let reserve_bytes = ipa_len
+        .saturating_mul(2)
+        .saturating_add(16 * 1024 * 1024);
+    let mut slot =
+        match reserve_sign_slot(&state, udid.as_deref(), "sidebridge", reserve_bytes).await {
+            Ok(guard) => guard,
+            Err(resp) => return resp,
+        };
     spawn_background_cleanup(&state);
     let job_id = uuid::Uuid::new_v4().to_string();
     let dir = PathBuf::from(&state.config.storage.ipa_dir)
@@ -4394,13 +5651,29 @@ async fn resign_sb(
     // or resumes after a restart, and the job must sign the
     // version it was created for, never whatever is current then.
     let snapshot_path = dir.join("input.ipa");
-    if let Err(e) = tokio::fs::copy(&ipa_path, &snapshot_path).await {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("snapshot SideBridge IPA: {e}"),
-        );
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        tokio::fs::copy(&ipa_path, &snapshot_path),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("snapshot SideBridge IPA: {e}"),
+            );
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_timeout",
+                "复制 SideBridge 安装包超时，请重试",
+            );
+        }
     }
     let ipa_path = snapshot_path;
     // Duplicate concurrent self-resigns dedupe via the registry.
@@ -4409,11 +5682,14 @@ async fn resign_sb(
         _ => None,
     };
     let inflight_key = match &account_row {
-        Some(row) => {
-            ipa_cache_key(&row.apple_id, row.team_id.as_deref(), udid.as_deref(), &ipa_path)
-                .await
-                .unwrap_or_else(|| format!("job:{job_id}"))
-        }
+        Some(row) => tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            ipa_cache_key(&row.apple_id, row.team_id.as_deref(), udid.as_deref(), &ipa_path),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| format!("job:{job_id}")),
         None => format!("job:{job_id}"),
     };
     let inflight = register_sign_inflight(inflight_key.clone(), true);
@@ -4439,6 +5715,8 @@ async fn resign_sb(
                 confirm_cert_risk: true,
                 cancel_requested: false,
                 cache_key: Some(inflight_key.clone()),
+                disk_reserved_bytes: reserve_bytes,
+                reservation_released: false,
             },
         );
     }
@@ -4454,6 +5732,7 @@ async fn resign_sb(
             "签名任务落库失败，请重试",
         );
     }
+    slot.disarm_disk();
     info!(
         "API SideBridge resign job {} queued",
         auth::mask_tail(&job_id)
@@ -4800,5 +6079,259 @@ mod rollback_budget_tests {
             budget.call_timeout_at(start + Duration::from_secs(3600), Duration::from_secs(120)),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn refresh_budget_clips_every_step_to_remaining_total() {
+        // P1-B1: the 10-minute total is shared by every step; a
+        // step starting near the end gets only what is left, and
+        // an exhausted budget starts no new Apple call at all
+        // (caller rolls back under the separate 5-minute budget).
+        let start = tokio::time::Instant::now();
+        let budget = DeadlineBudget {
+            deadline: start + REFRESH_TOTAL_BUDGET,
+        };
+        assert_eq!(
+            budget.call_timeout_at(start, auth::PORTAL_EXTERNAL_TIMEOUT),
+            Some(auth::PORTAL_EXTERNAL_TIMEOUT)
+        );
+        assert_eq!(
+            budget.call_timeout_at(
+                start + Duration::from_secs(590),
+                auth::PORTAL_EXTERNAL_TIMEOUT
+            ),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            budget.call_timeout_at(
+                start + REFRESH_TOTAL_BUDGET,
+                auth::PORTAL_EXTERNAL_TIMEOUT
+            ),
+            None
+        );
+        assert_eq!(
+            budget.call_timeout_at(
+                start + REFRESH_TOTAL_BUDGET + Duration::from_secs(3600),
+                auth::PORTAL_EXTERNAL_TIMEOUT
+            ),
+            None
+        );
+        // Simulate 20 items each consuming its full clipped
+        // timeout against a silent peer: total never exceeds the
+        // 10-minute budget.
+        let mut now = start;
+        let mut started = 0usize;
+        for _ in 0..20 {
+            match budget.call_timeout_at(now, auth::PORTAL_EXTERNAL_TIMEOUT) {
+                Some(limit) => {
+                    now += limit;
+                    started += 1;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(now, start + REFRESH_TOTAL_BUDGET);
+        assert!(started < 20);
+    }
+
+    #[test]
+    fn management_jobs_visible_own_jobs_visible_others_hidden() {
+        // Management (udid-less) jobs: queryable/downloadable/
+        // cancellable by an authenticated caller.
+        assert!(job_visible_to(None, Some("UDID-A")));
+        assert!(job_visible_to(None, None));
+        // Own job visible, another device's hidden.
+        assert!(job_visible_to(Some("UDID-A"), Some("UDID-A")));
+        assert!(!job_visible_to(Some("UDID-A"), Some("UDID-B")));
+        assert!(!job_visible_to(Some("UDID-A"), None));
+    }
+
+    #[test]
+    fn inflight_dedupe_one_leader_one_follower() {
+        // Restart-resumed duplicates register under the same
+        // package key: exactly one leader signs.
+        let key = format!("test-dedupe-{}", uuid::Uuid::new_v4());
+        let mut leader = register_sign_inflight(key.clone(), true);
+        let follower = register_sign_inflight(key.clone(), true);
+        assert!(leader.leader);
+        assert!(!follower.leader);
+        // A different confirm flag is a different generation.
+        let other = register_sign_inflight(key, false);
+        assert!(other.leader);
+        leader.finish(&Ok("com.example.app".to_string()));
+    }
+
+    #[test]
+    fn disk_reservation_admission_arithmetic() {
+        let gb = 1024 * 1024 * 1024;
+        // Bare waterline check would pass all of these; byte
+        // reservations must not.
+        assert!(disk_admission_ok(3 * gb, 0, gb));
+        assert!(!disk_admission_ok(3 * gb, gb, gb + 1));
+        assert!(disk_admission_ok(3 * gb, gb, gb));
+        // Second concurrent admission sees the first reservation.
+        assert!(!disk_admission_ok(2 * gb, gb, gb));
+        assert!(!disk_admission_ok(gb - 1, 0, 0));
+        assert!(disk_admission_ok(gb, 0, 0));
+    }
+
+    #[test]
+    fn terminal_cap_evicts_oldest_first_and_protects_newest() {
+        let gb = 1024 * 1024 * 1024;
+        let mut jobs: Vec<(String, i64, &str, u64)> = (0..40)
+            .map(|i| (format!("job-{i}"), i as i64, "done", gb / 4))
+            .collect();
+        jobs.push(("running".to_string(), 0, "running", 8 * gb));
+        let evict = terminal_eviction_ids(&jobs, Some("job-39"));
+        // Count cap 32 evicts the 8 oldest; byte cap (40 * 256MB
+        // = 10GB > 4GB) evicts more, oldest first, never the
+        // protected just-finished job or the running one.
+        assert!(evict.len() > 8);
+        assert_eq!(evict[0], "job-0");
+        assert!(!evict.iter().any(|id| id == "job-39" || id == "running"));
+        let remaining = 40 - evict.len();
+        assert!(remaining <= TERMINAL_JOB_CAP_COUNT);
+        assert!((remaining as u64) * (gb / 4) <= TERMINAL_JOB_CAP_BYTES);
+        // Under both caps: nothing evicted.
+        let small: Vec<(String, i64, &str, u64)> =
+            vec![("a".to_string(), 1, "done", gb)];
+        assert!(terminal_eviction_ids(&small, None).is_empty());
+    }
+
+    #[test]
+    fn cache_generation_retire_moves_dir_aside() {
+        // Clearing renames the cache dir to a unique trash path:
+        // new commits recreate the original path and can never be
+        // deleted by the pending recursive delete of the trash.
+        let base = std::env::temp_dir().join(format!(
+            "signbridge-cache-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache = base.join("sign-cache");
+        std::fs::create_dir_all(cache.join("entry")).unwrap();
+        std::fs::write(cache.join("entry/signed.ipa"), b"old").unwrap();
+        let trash = retire_dir(&cache).expect("retire existing dir");
+        assert!(!cache.exists());
+        assert!(trash.join("entry/signed.ipa").exists());
+        // A fresh commit recreates the cache path independently.
+        std::fs::create_dir_all(cache.join("entry")).unwrap();
+        std::fs::write(cache.join("entry/signed.ipa"), b"new").unwrap();
+        std::fs::remove_dir_all(&trash).unwrap();
+        assert_eq!(
+            std::fs::read(cache.join("entry/signed.ipa")).unwrap(),
+            b"new"
+        );
+        // Retiring a missing dir is a no-op.
+        assert!(retire_dir(&base.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn capability_settings_preserved_in_patch_payload() {
+        let known = vec!["APP_GROUPS".to_string(), "ICLOUD".to_string()];
+        let response = json!({
+            "data": [{
+                "type": "bundleIds",
+                "id": "RES1",
+                "attributes": {"identifier": "com.example.app"},
+                "relationships": {"bundleIdCapabilities": {"data": [
+                    {"type": "bundleIdCapabilities",
+                     "attributes": {"enabled": true, "settings": [
+                         {"key": "ICLOUD_VERSION", "options": [{"key": "XCODE_6"}]}
+                     ]},
+                     "relationships": {"capability": {"data": {"type": "capabilities", "id": "ICLOUD"}}}}
+                ]}}
+            }]
+        });
+        let existing =
+            parse_enabled_capabilities_with_settings(&response, "com.example.app", &known)
+                .unwrap();
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].0, "ICLOUD");
+        let settings = existing[0].1.clone().expect("settings carried");
+        assert_eq!(settings[0]["key"], "ICLOUD_VERSION");
+        // The PATCH payload resends those settings verbatim and
+        // only the newly enabled capability starts empty.
+        let payload = build_capability_patch_payload(
+            "RES1",
+            "com.example.app",
+            "SEED",
+            "TEAM",
+            "App",
+            false,
+            &[
+                ("ICLOUD".to_string(), settings),
+                ("APP_GROUPS".to_string(), json!([])),
+            ],
+        );
+        let caps = payload["data"]["relationships"]["bundleIdCapabilities"]["data"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            caps[0]["attributes"]["settings"][0]["key"],
+            "ICLOUD_VERSION"
+        );
+        assert_eq!(caps[1]["attributes"]["settings"], json!([]));
+        // Linkage-only shape: settings unknown (None), so the
+        // caller fails closed instead of wiping them.
+        let linkage = json!({
+            "data": [{
+                "type": "bundleIds",
+                "id": "RES1",
+                "attributes": {"identifier": "com.example.app"},
+                "relationships": {"bundleIdCapabilities": {"data": [
+                    {"type": "bundleIdCapabilities", "id": "RES1_ICLOUD"}
+                ]}}
+            }]
+        });
+        let parsed =
+            parse_enabled_capabilities_with_settings(&linkage, "com.example.app", &known)
+                .unwrap();
+        assert_eq!(parsed, vec![("ICLOUD".to_string(), None)]);
+    }
+
+    #[test]
+    fn identifier_percent_encoding() {
+        assert_eq!(
+            percent_encode_component("com.example.app"),
+            "com.example.app"
+        );
+        assert_eq!(
+            percent_encode_component("a/b?c=d&e f"),
+            "a%2Fb%3Fc%3Dd%26e%20f"
+        );
+    }
+
+    #[test]
+    fn terminal_jobs_never_resurrect() {
+        assert!(terminal_transition_allowed("queued", "running"));
+        assert!(terminal_transition_allowed("running", "done"));
+        assert!(terminal_transition_allowed("done", "done"));
+        assert!(!terminal_transition_allowed("done", "running"));
+        assert!(!terminal_transition_allowed("failed", "queued"));
+        assert!(!terminal_transition_allowed("cancelled", "done"));
+        assert!(!terminal_transition_allowed("done", "failed"));
+    }
+
+    #[test]
+    fn job_error_sanitized_on_the_way_out() {
+        let dirty = json!({
+            "code": "internal",
+            "message": "fail user@example.com token=supersecretvalue",
+            "extra": "dropped",
+        });
+        let clean = sanitize_job_error(Some(dirty)).unwrap();
+        let text = clean.to_string();
+        assert!(!text.contains("user@example.com"));
+        assert!(!text.contains("supersecretvalue"));
+        assert!(!text.contains("extra"));
+        assert_eq!(clean["code"], "internal");
+        assert!(sanitize_job_error(None).is_none());
     }
 }

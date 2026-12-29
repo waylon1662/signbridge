@@ -39,7 +39,7 @@ use axum::{
 use rand::RngCore;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::server::state::AppState;
 
@@ -93,8 +93,13 @@ pub fn redact_sensitive(text: &str) -> String {
                 .collect();
             out.push_str("***");
             out.push_str(&trail);
-        } else if prev_was_secret_key && !word.is_empty() {
-            // JSON value after `"password":` / `'token':`.
+        } else if prev_was_secret_key && (word == "=" || word == ":") {
+            // `password = hunter2`: the separator is its own token;
+            // the value is the next one (flag kept below).
+            out.push_str(word);
+        } else if prev_was_secret_key && !word.is_empty() && !is_prose_word(word) {
+            // Value after `"password":`, `'token':`, or a bare
+            // space-separated key (`password hunter2`).
             let lead: String = word.chars().take_while(|c| matches!(c, '"' | '\'')).collect();
             let trail: String = word
                 .chars()
@@ -117,23 +122,41 @@ pub fn redact_sensitive(text: &str) -> String {
                 .as_str(),
             "bearer" | "basic"
         );
-        prev_was_secret_key = is_secret_key_token(word);
+        prev_was_secret_key = (prev_was_secret_key && (word == "=" || word == ":"))
+            || is_secret_key_token(word);
     }
     out
 }
 
-/// True for a bare secret key token ending in `:`/`=`, quoted or not:
-/// `"password":`, `'api_key':`, `token=`.
+/// True for a secret key token, quoted or not, with an optional
+/// trailing `:`/`=`: `"password":`, `'api_key':`, `token=`, or the
+/// bare key of a space-separated pair (`password hunter2`).
 fn is_secret_key_token(word: &str) -> bool {
     let w = word.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '[' | '('));
-    let Some(key) = w.strip_suffix([':', '=']) else {
-        return false;
-    };
+    let key = w.strip_suffix([':', '=']).unwrap_or(w);
     let key = key.trim_matches(|c| matches!(c, '"' | '\'')).to_ascii_lowercase();
     matches!(
         key.as_str(),
         "password" | "passwd" | "token" | "secret" | "authorization" | "cookie"
             | "api_key" | "apikey" | "access_token" | "refresh_token"
+    )
+}
+
+/// Ordinary prose that may follow a bare secret key in a diagnostic
+/// sentence (`token expired`, `password mismatch`): not a value, so
+/// keep it readable. Anything else after the key is treated as the
+/// secret value and redacted.
+fn is_prose_word(word: &str) -> bool {
+    let w = word
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_lowercase();
+    matches!(
+        w.as_str(),
+        "is" | "was" | "are" | "not" | "no" | "expired" | "invalid" | "required"
+            | "mismatch" | "wrong" | "failed" | "failure" | "missing" | "issued"
+            | "changed" | "reset" | "rejected" | "verification" | "authentication"
+            | "login" | "error" | "check" | "attempt" | "attempts" | "please"
+            | "again" | "for" | "the" | "a" | "an" | "to" | "of" | "in" | "on"
     )
 }
 
@@ -627,31 +650,38 @@ pub fn validate_anisette_url(raw: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("Anisette 地址不能带账号密码".into());
     }
-    // Bracketed IPv6 authority: validate the optional :port too
-    // (valid_host only runs for non-IP hosts below).
-    if let Some(rest) = authority.strip_prefix('[') {
-        let tail = rest.split_once(']').map(|(_, t)| t).unwrap_or("?");
-        let port_ok = tail.is_empty()
-            || tail
-                .strip_prefix(':')
-                .map(|p| {
-                    !p.is_empty()
-                        && p.len() <= 5
-                        && p.chars().all(|c| c.is_ascii_digit())
-                        && p.parse::<u32>()
-                            .map(|n| (1..=65535).contains(&n))
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false);
-        if !port_ok {
+    // Validate the optional :port for every authority shape.
+    // valid_host only runs for non-IP hosts below, so without this
+    // an IPv4 authority skipped port validation entirely
+    // (`https://1.2.3.4:99999`, `:0`, `:abc`, extra colons).
+    fn valid_port(port: &str) -> bool {
+        !port.is_empty()
+            && port.len() <= 5
+            && port.chars().all(|c| c.is_ascii_digit())
+            && !(port.len() > 1 && port.starts_with('0'))
+            && port
+                .parse::<u32>()
+                .map(|n| (1..=65535).contains(&n))
+                .unwrap_or(false)
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        // Bracketed IPv6 authority.
+        let Some((inside, tail)) = rest.split_once(']') else {
+            return Err("Anisette 地址不合法".into());
+        };
+        if !(tail.is_empty() || tail.strip_prefix(':').map(valid_port).unwrap_or(false)) {
             return Err("Anisette 地址端口不合法".into());
         }
-    }
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|r| r.split(']').next())
-        .unwrap_or_else(|| authority.split(':').next().unwrap_or_default())
-        .to_ascii_lowercase();
+        inside.to_ascii_lowercase()
+    } else if let Some((host, port)) = authority.split_once(':') {
+        // A second colon lands in `port` and fails the digit check.
+        if !valid_port(port) {
+            return Err("Anisette 地址端口不合法".into());
+        }
+        host.to_ascii_lowercase()
+    } else {
+        authority.to_ascii_lowercase()
+    };
     if host.is_empty() || host == "metadata.google.internal" {
         return Err("Anisette 地址不合法".into());
     }
@@ -840,10 +870,20 @@ pub async fn acquire_portal_lock(
 /// Non-queueing acquire for status probes: never jumps ahead of
 /// queued waiters.
 pub fn try_acquire_portal_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
-    if portal_waiters().load(std::sync::atomic::Ordering::SeqCst) > 0 {
+    use std::sync::atomic::Ordering;
+    if portal_waiters().load(Ordering::SeqCst) > 0 {
         return None;
     }
-    portal_lock().try_lock().ok()
+    let guard = portal_lock().try_lock().ok()?;
+    // A waiter may have registered between the check and the
+    // try_lock (e.g. while the previous holder was releasing):
+    // hand the lock back instead of jumping the queue. A waiter
+    // registering after this recheck queues behind us fairly.
+    if portal_waiters().load(Ordering::SeqCst) > 0 {
+        drop(guard);
+        return None;
+    }
+    Some(guard)
 }
 
 /// RAII return of one portal-queue waiter slot (SB-SRV-01).
@@ -1033,7 +1073,15 @@ pub async fn issue_device_token(
     info!("Device token issued for UDID {}", mask_tail(udid));
     Ok(Some(token))
 }
-pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String> {
+/// Verify a device token, distinguishing a database failure
+/// (`Err`) from an invalid/expired/revoked token (`Ok(None)`):
+/// callers must not tell the user their token is wrong — or, worse,
+/// treat the request as unauthenticated-but-fine — when the lookup
+/// itself failed.
+pub async fn verify_device_token_result(
+    state: &AppState,
+    token: &str,
+) -> Result<Option<String>, String> {
     let udid: Option<String> = sqlx::query_scalar(
         "SELECT udid FROM device_tokens WHERE token_hash = ? AND revoked_at IS NULL \
          AND (expires_at IS NULL OR expires_at > ?)",
@@ -1042,11 +1090,12 @@ pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String
     .bind(now())
     .fetch_optional(&state.db)
     .await
-    .ok()
-    .flatten();
+    .map_err(|e| e.to_string())?;
     if let Some(udid) = &udid {
         // Throttled last-used stamp: polling must not write per call.
-        let _ = sqlx::query(
+        // A failed stamp does not invalidate a verified token, but
+        // it is logged instead of silently swallowed.
+        if let Err(e) = sqlx::query(
             "UPDATE device_tokens SET last_used_at = ? WHERE udid = ? \
              AND (last_used_at IS NULL OR last_used_at < ?)",
         )
@@ -1054,9 +1103,26 @@ pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String
         .bind(udid)
         .bind(now() - 60)
         .execute(&state.db)
-        .await;
+        .await
+        {
+            warn!("device token last_used_at update failed: {}", redact_sensitive(&e.to_string()));
+        }
     }
-    udid
+    Ok(udid)
+}
+
+/// Compatibility wrapper for callers that only need valid/invalid.
+/// A database error still fails closed (`None`) but is logged, so
+/// it is never indistinguishable from a bad token in the logs.
+/// Prefer `verify_device_token_result` in new code.
+pub async fn verify_device_token(state: &AppState, token: &str) -> Option<String> {
+    match verify_device_token_result(state, token).await {
+        Ok(udid) => udid,
+        Err(e) => {
+            warn!("device token verification DB error (failing closed): {}", redact_sensitive(&e));
+            None
+        }
+    }
 }
 
 /// Revoke a device's token (self-service or helper-driven). Returns
@@ -1084,13 +1150,21 @@ pub async fn require_device_auth(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     match presented {
-        Some(token) => match verify_device_token(state, &token).await {
-            Some(udid) => Ok(Some(udid)),
-            None => Err(api_error(
+        Some(token) => match verify_device_token_result(state, &token).await {
+            Ok(Some(udid)) => Ok(Some(udid)),
+            Ok(None) => Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "device_token_invalid",
                 "设备令牌不对、已过期或已被更换，请在向导页重新生成并填进 SideBridge",
             )),
+            Err(e) => {
+                warn!("device token verification DB error: {}", redact_sensitive(&e));
+                Err(api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "device_token_check_failed",
+                    "服务器暂时无法校验设备令牌，请稍后重试",
+                ))
+            }
         },
         // Device token is required on every channel, management included.
         None => Err(api_error(
@@ -1109,14 +1183,47 @@ pub async fn require_device_auth(
 
 const RATE_LIMIT_SHARDS: usize = 16;
 const RATE_LIMIT_MAX_KEYS_PER_SHARD: usize = 1024;
+/// Longest quota window in use (7 days, AppID creation). Buckets
+/// carry their own window, so this is only the default retention
+/// for `rate_limit_record`, not a global prune floor.
+const RATE_LIMIT_LONGEST_WINDOW_SECS: i64 = 7 * 86400;
 
-fn attempts() -> &'static [Mutex<HashMap<String, Vec<i64>>>; RATE_LIMIT_SHARDS] {
-    static ATTEMPTS: OnceLock<[Mutex<HashMap<String, Vec<i64>>>; RATE_LIMIT_SHARDS]> =
-        OnceLock::new();
+/// One rate-limit bucket. The bucket carries its own window: a
+/// short-window caller's cleanup must never erase a 7-day quota
+/// bucket's older entries and reset its quota early, and a
+/// short-window bucket must not linger for 7 days occupying shard
+/// capacity. `bound_count_key` is set on `rate_limit_ok_once_per`
+/// once-buckets so a once-key counted under one count-key cannot
+/// be replayed as "already counted" under another. `reservations`
+/// holds (timestamp, expiry) of outstanding `rate_limit_reserve`
+/// calls so `rate_limit_clear` refunds the caller's own entry
+/// instead of whichever stamp happens to be newest.
+struct Bucket {
+    window_secs: i64,
+    stamps: Vec<i64>,
+    bound_count_key: Option<String>,
+    reservations: std::collections::VecDeque<(i64, i64)>,
+}
+
+impl Bucket {
+    fn new(window_secs: i64) -> Self {
+        Bucket {
+            window_secs: window_secs.max(1),
+            stamps: Vec::new(),
+            bound_count_key: None,
+            reservations: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+type ShardMap = HashMap<String, Bucket>;
+
+fn attempts() -> &'static [Mutex<ShardMap>; RATE_LIMIT_SHARDS] {
+    static ATTEMPTS: OnceLock<[Mutex<ShardMap>; RATE_LIMIT_SHARDS]> = OnceLock::new();
     ATTEMPTS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))
 }
 
-fn shard_for(key: &str) -> (usize, &'static Mutex<HashMap<String, Vec<i64>>>) {
+fn shard_for(key: &str) -> (usize, &'static Mutex<ShardMap>) {
     // FNV-1a; only spreads keys across shards, not a security hash.
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in key.as_bytes() {
@@ -1127,133 +1234,292 @@ fn shard_for(key: &str) -> (usize, &'static Mutex<HashMap<String, Vec<i64>>>) {
     (idx, &attempts()[idx])
 }
 
-/// Amortized per-shard cleanup: full prune at most once a minute per
-/// shard (plus whenever the shard is at capacity), never on every
-/// call, so key-spraying cannot force O(n) work per request or evict
-/// live buckets — a full shard refuses *new* keys instead.
-fn maybe_prune(shard_idx: usize, map: &mut HashMap<String, Vec<i64>>, cutoff: i64) {
+/// Stamps still inside `window_secs` (the caller's window, which
+/// may be shorter than the bucket's own retention window).
+fn live_count(bucket: &Bucket, now_ts: i64, window_secs: i64) -> usize {
+    let cutoff = now_ts.saturating_sub(window_secs);
+    bucket.stamps.iter().filter(|t| **t > cutoff).count()
+}
+
+/// Drop stamps/reservations past this bucket's own window.
+fn prune_bucket(bucket: &mut Bucket, now_ts: i64) {
+    let cutoff = now_ts.saturating_sub(bucket.window_secs.max(1));
+    bucket.stamps.retain(|t| *t > cutoff);
+    bucket.reservations.retain(|(_, expiry)| *expiry > now_ts);
+}
+
+/// Window-aware cleanup of every bucket in a shard: each bucket
+/// keeps stamps inside its own window (a 7-day AppID bucket keeps
+/// 7 days; a 10-minute failure bucket keeps 10 minutes), and
+/// buckets left empty are removed so expired keys never occupy
+/// capacity forever.
+fn prune_shard(map: &mut ShardMap, now_ts: i64) {
+    map.retain(|_, bucket| {
+        prune_bucket(bucket, now_ts);
+        !bucket.stamps.is_empty() || !bucket.reservations.is_empty()
+    });
+}
+
+/// Amortized per-shard cleanup: full prune at most once a minute
+/// per shard, and at capacity at most once every 5 seconds, so
+/// key-spraying cannot force an O(n) scan per request against a
+/// full shard or evict live buckets — a full shard refuses *new*
+/// keys instead (fail closed, no eviction of the oldest).
+fn maybe_prune(shard_idx: usize, map: &mut ShardMap, now_ts: i64) {
     static LAST_PRUNE: OnceLock<[std::sync::atomic::AtomicI64; RATE_LIMIT_SHARDS]> =
         OnceLock::new();
     let last = LAST_PRUNE
         .get_or_init(|| std::array::from_fn(|_| std::sync::atomic::AtomicI64::new(0)));
     let idx = shard_idx.min(RATE_LIMIT_SHARDS - 1);
-    let now = now();
-    let due = now - last[idx].load(std::sync::atomic::Ordering::Relaxed) >= 60;
-    if due || map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
-        last[idx].store(now, std::sync::atomic::Ordering::Relaxed);
-        // Never prune tighter than the longest quota window
-        // (7 days, AppID creation): a short-window caller's prune
-        // must not erase another bucket's older entries and reset
-        // its quota early.
-        let cutoff = cutoff.min(now - 7 * 86400);
-        map.retain(|_, v| {
-            v.retain(|t| *t > cutoff);
-            !v.is_empty()
-        });
+    let elapsed = now_ts - last[idx].load(std::sync::atomic::Ordering::Relaxed);
+    if elapsed >= 60 || (map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD && elapsed >= 5) {
+        last[idx].store(now_ts, std::sync::atomic::Ordering::Relaxed);
+        prune_shard(map, now_ts);
     }
+}
+
+/// Degenerate parameters fail closed instead of silently becoming
+/// "unlimited" (max == 0 used to reject everything only by
+/// accident of `len >= 0`; window <= 0 made every stamp instantly
+/// expire and disabled the limit).
+fn rate_params_ok(max: usize, window_secs: i64) -> bool {
+    max > 0 && window_secs > 0
 }
 
 /// Record an attempt under `key`; false when the budget is exhausted.
 /// For quotas where every call counts (session creation, Apple-login
 /// starts). Credential checks use the failure-only trio below.
 pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
+    rate_limit_ok_at(key, max, window_secs, now(), false)
+}
+
+fn rate_limit_ok_at(
+    key: &str,
+    max: usize,
+    window_secs: i64,
+    now_ts: i64,
+    record_reservation: bool,
+) -> bool {
+    if !rate_params_ok(max, window_secs) {
+        return false;
+    }
     let (idx, shard) = shard_for(key);
     let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-    maybe_prune(idx, &mut map, now() - window_secs.max(3600));
-    if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
-        return false;
+    maybe_prune(idx, &mut map, now_ts);
+    // Read-only verdict first: a rejected attempt writes nothing
+    // (no fresh empty bucket occupying capacity).
+    match map.get(key) {
+        Some(bucket) if live_count(bucket, now_ts, window_secs) >= max => return false,
+        None if map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD => return false,
+        _ => {}
     }
-    let cutoff = now() - window_secs;
-    let entry = map.entry(key.to_string()).or_default();
-    entry.retain(|t| *t > cutoff);
-    if entry.len() >= max {
-        return false;
+    let bucket = map.entry(key.to_string()).or_insert_with(|| Bucket::new(window_secs));
+    bucket.window_secs = bucket.window_secs.max(window_secs);
+    prune_bucket(bucket, now_ts);
+    bucket.stamps.push(now_ts);
+    if record_reservation && bucket.reservations.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        bucket
+            .reservations
+            .push_back((now_ts, now_ts.saturating_add(window_secs)));
     }
-    entry.push(now());
     true
 }
 
 /// Count one attempt against `count_key`'s budget only the first
 /// time `once_key` is seen within the window; repeats of the same
-/// `once_key` are admitted without counting again. For multi-step
-/// flows that legitimately present several requests for one
-/// logical operation (known-device recovery uploads two pairing
-/// files in one wizard session): the operation must consume one
-/// budget slot, and a retry of the second step inside the same
-/// session must not be locked out by the first step's count.
-/// Distinct `once_key`s (new sessions) still each count, so
-/// repeated fresh attempts remain rate-limited. Both buckets are
-/// updated under their shard locks (acquired in shard order) so
-/// concurrent first presentations of one `once_key` count once.
+/// `once_key` (bound to the same `count_key`) are admitted without
+/// counting again. For multi-step flows that legitimately present
+/// several requests for one logical operation (known-device
+/// recovery uploads two pairing files in one wizard session): the
+/// operation must consume one budget slot, and a retry of the
+/// second step inside the same session must not be locked out by
+/// the first step's count. Distinct `once_key`s (new sessions)
+/// still each count, so repeated fresh attempts remain
+/// rate-limited.
+///
+/// Atomicity: both shard locks are held for the whole decision
+/// (acquired in ascending shard-index order; one lock when both
+/// keys share a shard), the budget verdict and the capacity
+/// precheck for *both* buckets happen before any write, and both
+/// stamps commit with the same timestamp. A full shard therefore
+/// rejects with zero writes — never a count stamp without its
+/// once stamp (which would double-count the retry) or vice versa
+/// (which would admit the operation for free) — and concurrent
+/// first presentations of one `once_key` count exactly once.
 pub fn rate_limit_ok_once_per(
     count_key: &str,
     once_key: &str,
     max: usize,
     window_secs: i64,
 ) -> bool {
-    let (count_idx, count_shard) = shard_for(count_key);
-    let (once_idx, once_shard) = shard_for(once_key);
-    // Lock in shard-index order to avoid deadlock when the two
-    // keys land on different shards.
-    let (mut first, mut second) = if count_idx <= once_idx {
-        let a = count_shard.lock().unwrap_or_else(|p| p.into_inner());
-        let b = if once_idx == count_idx {
-            None
-        } else {
-            Some(once_shard.lock().unwrap_or_else(|p| p.into_inner()))
-        };
-        (a, b)
-    } else {
-        let b = once_shard.lock().unwrap_or_else(|p| p.into_inner());
-        let a = count_shard.lock().unwrap_or_else(|p| p.into_inner());
-        (a, Some(b))
-    };
-    // `first` is always the count shard's map; `second`, when
-    // present, is the once shard's map. When both keys share a
-    // shard, both live in `first`.
-    let cutoff = now() - window_secs;
-    let already_counted = {
-        let map = second.as_deref_mut().unwrap_or(&mut first);
-        match map.get_mut(once_key) {
-            Some(entry) => {
-                entry.retain(|t| *t > cutoff);
-                !entry.is_empty()
-            }
-            None => false,
-        }
-    };
-    if already_counted {
-        return true;
-    }
-    if !first.contains_key(count_key) && first.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
+    if !rate_params_ok(max, window_secs) {
         return false;
     }
-    {
-        let entry = first.entry(count_key.to_string()).or_default();
-        entry.retain(|t| *t > cutoff);
-        if entry.len() >= max {
+    let (count_idx, count_shard) = shard_for(count_key);
+    let (once_idx, once_shard) = shard_for(once_key);
+    let now_ts = now();
+    if count_idx == once_idx {
+        let mut map = count_shard.lock().unwrap_or_else(|p| p.into_inner());
+        maybe_prune(count_idx, &mut map, now_ts);
+        rate_limit_ok_once_per_in(
+            &mut map,
+            None,
+            count_key,
+            once_key,
+            max,
+            window_secs,
+            now_ts,
+            RATE_LIMIT_MAX_KEYS_PER_SHARD,
+        )
+    } else if count_idx < once_idx {
+        let mut count_map = count_shard.lock().unwrap_or_else(|p| p.into_inner());
+        let mut once_map = once_shard.lock().unwrap_or_else(|p| p.into_inner());
+        maybe_prune(count_idx, &mut count_map, now_ts);
+        maybe_prune(once_idx, &mut once_map, now_ts);
+        rate_limit_ok_once_per_in(
+            &mut count_map,
+            Some(&mut once_map),
+            count_key,
+            once_key,
+            max,
+            window_secs,
+            now_ts,
+            RATE_LIMIT_MAX_KEYS_PER_SHARD,
+        )
+    } else {
+        // Ascending shard order regardless of which key is which.
+        let mut once_map = once_shard.lock().unwrap_or_else(|p| p.into_inner());
+        let mut count_map = count_shard.lock().unwrap_or_else(|p| p.into_inner());
+        maybe_prune(once_idx, &mut once_map, now_ts);
+        maybe_prune(count_idx, &mut count_map, now_ts);
+        rate_limit_ok_once_per_in(
+            &mut count_map,
+            Some(&mut once_map),
+            count_key,
+            once_key,
+            max,
+            window_secs,
+            now_ts,
+            RATE_LIMIT_MAX_KEYS_PER_SHARD,
+        )
+    }
+}
+
+/// Core of `rate_limit_ok_once_per` over already-locked maps.
+/// `once_map == None` means both keys live in `count_map` (same
+/// shard) and capacity must cover both new buckets at once.
+fn rate_limit_ok_once_per_in(
+    count_map: &mut ShardMap,
+    once_map: Option<&mut ShardMap>,
+    count_key: &str,
+    once_key: &str,
+    max: usize,
+    window_secs: i64,
+    now_ts: i64,
+    capacity: usize,
+) -> bool {
+    if !rate_params_ok(max, window_secs) {
+        return false;
+    }
+    if count_key == once_key {
+        // Degenerate single-bucket case: one slot, one stamp.
+        match count_map.get(count_key) {
+            Some(bucket) => {
+                if bucket.bound_count_key.as_deref() == Some(count_key)
+                    && live_count(bucket, now_ts, window_secs) > 0
+                {
+                    return true;
+                }
+                if live_count(bucket, now_ts, window_secs) >= max {
+                    return false;
+                }
+            }
+            None if count_map.len() >= capacity => return false,
+            None => {}
+        }
+        let bucket = count_map
+            .entry(count_key.to_string())
+            .or_insert_with(|| Bucket::new(window_secs));
+        bucket.window_secs = bucket.window_secs.max(window_secs);
+        prune_bucket(bucket, now_ts);
+        bucket.bound_count_key = Some(count_key.to_string());
+        bucket.stamps.push(now_ts);
+        return true;
+    }
+    // Phase 1 (read-only): already counted under this count_key?
+    // The binding check stops a once-key counted under a cheap
+    // count-key from being replayed as pre-counted under another.
+    let once_ref: &ShardMap = match once_map.as_deref() {
+        Some(map) => map,
+        None => count_map,
+    };
+    if let Some(bucket) = once_ref.get(once_key) {
+        if bucket.bound_count_key.as_deref() == Some(count_key)
+            && live_count(bucket, now_ts, window_secs) > 0
+        {
+            return true;
+        }
+    }
+    // Phase 2 (read-only): budget verdict.
+    if let Some(bucket) = count_map.get(count_key) {
+        if live_count(bucket, now_ts, window_secs) >= max {
             return false;
         }
-        entry.push(now());
     }
-    let map = second.as_deref_mut().unwrap_or(&mut first);
-    if map.contains_key(once_key) || map.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD {
-        map.entry(once_key.to_string()).or_default().push(now());
+    // Phase 3 (read-only): capacity precheck for both buckets
+    // before writing either. Same shard needs both slots at once.
+    let need_count = usize::from(!count_map.contains_key(count_key));
+    let need_once = usize::from(!once_ref.contains_key(once_key));
+    let fits = match &once_map {
+        None => count_map.len() + need_count + need_once <= capacity,
+        Some(map) => {
+            count_map.len() + need_count <= capacity && map.len() + need_once <= capacity
+        }
+    };
+    if !fits {
+        return false;
+    }
+    // Phase 4: commit both stamps with the same timestamp. From
+    // here nothing can fail, so the pair is never half-written.
+    {
+        let bucket = count_map
+            .entry(count_key.to_string())
+            .or_insert_with(|| Bucket::new(window_secs));
+        bucket.window_secs = bucket.window_secs.max(window_secs);
+        prune_bucket(bucket, now_ts);
+        // A count bucket is not a once bucket: if this key was
+        // previously (mis)used as a once-key, drop the stale
+        // binding so it cannot later claim "already counted".
+        bucket.bound_count_key = None;
+        bucket.stamps.push(now_ts);
+    }
+    let once_map: &mut ShardMap = match once_map {
+        Some(map) => map,
+        None => count_map,
+    };
+    {
+        let bucket = once_map
+            .entry(once_key.to_string())
+            .or_insert_with(|| Bucket::new(window_secs));
+        bucket.window_secs = bucket.window_secs.max(window_secs);
+        prune_bucket(bucket, now_ts);
+        bucket.bound_count_key = Some(count_key.to_string());
+        bucket.stamps.push(now_ts);
     }
     true
 }
 
 /// Failure-only limiting: peek before verifying a credential…
 pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
+    if !rate_params_ok(max, window_secs) {
+        return false;
+    }
+    let now_ts = now();
     let (idx, shard) = shard_for(key);
     let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-    maybe_prune(idx, &mut map, now() - window_secs.max(3600));
-    let cutoff = now() - window_secs;
-    match map.get_mut(key) {
-        Some(entry) => {
-            entry.retain(|t| *t > cutoff);
-            entry.len() < max
-        }
+    maybe_prune(idx, &mut map, now_ts);
+    match map.get(key) {
+        Some(bucket) => live_count(bucket, now_ts, window_secs) < max,
         // Unknown key on a saturated shard: fail closed rather than
         // evicting someone else's failure bucket.
         None => map.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD,
@@ -1266,14 +1532,36 @@ pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
 /// check before any failure is recorded. On success the caller
 /// clears the bucket (except shared IP buckets for pairing codes,
 /// where clearing would let an attacker reset their own budget).
+/// The reservation is remembered so `rate_limit_clear` refunds
+/// this caller's own stamp.
 pub fn rate_limit_reserve(key: &str, max: usize, window_secs: i64) -> bool {
-    rate_limit_ok(key, max, window_secs)
+    rate_limit_ok_at(key, max, window_secs, now(), true)
 }
 
 /// Record one attempt after the fact (quota consumed only once the
 /// operation actually happens, e.g. an AppID was really created).
+/// Retained for the longest quota window (7 days).
 pub fn rate_limit_record(key: &str) {
-    rate_limit_record_failure(key);
+    rate_limit_record_at(key, RATE_LIMIT_LONGEST_WINDOW_SECS, now());
+}
+
+fn rate_limit_record_at(key: &str, window_secs: i64, now_ts: i64) {
+    if window_secs <= 0 {
+        return;
+    }
+    let (idx, shard) = shard_for(key);
+    let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+    maybe_prune(idx, &mut map, now_ts);
+    if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        return;
+    }
+    let bucket = map.entry(key.to_string()).or_insert_with(|| Bucket::new(window_secs));
+    bucket.window_secs = bucket.window_secs.max(window_secs);
+    prune_bucket(bucket, now_ts);
+    // Never let a single bucket grow without bound between prunes.
+    if bucket.stamps.len() < 10_000 {
+        bucket.stamps.push(now_ts);
+    }
 }
 
 static KDF_INFLIGHT: std::sync::atomic::AtomicUsize =
@@ -1328,38 +1616,44 @@ where
 
 /// …record only when verification actually failed…
 pub fn rate_limit_record_failure(key: &str) {
-    let (idx, shard) = shard_for(key);
-    let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-    maybe_prune(idx, &mut map, now() - 3600);
-    if !map.contains_key(key) && map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
-        return;
-    }
-    let entry = map.entry(key.to_string()).or_default();
-    // Longest quota window is 7 days (AppID creation); never let a
-    // single bucket grow without bound between prunes.
-    let cutoff = now() - 7 * 86400;
-    entry.retain(|t| *t > cutoff);
-    if entry.len() < 10_000 {
-        entry.push(now());
-    }
+    rate_limit_record_at(key, 3600, now());
 }
 
-/// …and refund the reservation on success. Only the caller's
-/// own (most recent) entry is removed, never the whole bucket:
-/// buckets are keyed by client IP, so clearing everything let a
-/// successful login from a shared NAT/tailnet address wipe an
-/// attacker's recorded failures from the same address and reset
-/// their guessing budget. Prior failures stay until they age out.
+/// …and refund the reservation on success. Only the caller's own
+/// reserved stamp is removed, never the whole bucket and never
+/// whichever stamp is newest: buckets are keyed by client IP, so
+/// clearing everything (or popping the newest stamp, which may be
+/// a co-located attacker's just-recorded failure) would refund
+/// the attacker and reset their guessing budget. Reservations are
+/// refunded FIFO; a clear with no outstanding reservation removes
+/// the oldest stamp. Prior failures stay until they age out.
 pub fn rate_limit_clear(key: &str) {
+    rate_limit_clear_at(key, now());
+}
+
+fn rate_limit_clear_at(key: &str, now_ts: i64) {
     let mut map = shard_for(key)
         .1
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(entry) = map.get_mut(key) {
-        entry.pop();
-        if entry.is_empty() {
-            map.remove(key);
+    let Some(bucket) = map.get_mut(key) else {
+        return;
+    };
+    prune_bucket(bucket, now_ts);
+    match bucket.reservations.pop_front() {
+        Some((reserved_at, _)) => {
+            if let Some(pos) = bucket.stamps.iter().position(|t| *t == reserved_at) {
+                bucket.stamps.remove(pos);
+            }
         }
+        None => {
+            if let Some((pos, _)) = bucket.stamps.iter().enumerate().min_by_key(|(_, t)| *t) {
+                bucket.stamps.remove(pos);
+            }
+        }
+    }
+    if bucket.stamps.is_empty() && bucket.reservations.is_empty() {
+        map.remove(key);
     }
 }
 
@@ -1591,5 +1885,216 @@ mod tests {
         assert!(!rate_limit_ok_once_per(&count, &format!("{uniq}:s3"), 2, 3600));
         // …while retries inside an already-counted session still pass.
         assert!(rate_limit_ok_once_per(&count, &format!("{uniq}:s1"), 2, 3600));
+    }
+    #[test]
+    fn rate_limit_once_per_same_and_different_shard() {
+        // Find one key pair sharing a shard and one pair split
+        // across shards; both must count a session exactly once.
+        let uniq = format!("test-shard-{}-{}", std::process::id(), now());
+        let count = format!("{uniq}:count");
+        let count_idx = shard_for(&count).0;
+        let mut same = None;
+        let mut different = None;
+        for i in 0..10_000 {
+            let candidate = format!("{uniq}:session-{i}");
+            if shard_for(&candidate).0 == count_idx {
+                same.get_or_insert(candidate);
+            } else {
+                different.get_or_insert(candidate);
+            }
+            if same.is_some() && different.is_some() {
+                break;
+            }
+        }
+        let same = same.expect("same-shard session key");
+        let different = different.expect("different-shard session key");
+        assert!(rate_limit_ok_once_per(&count, &same, 2, 3600));
+        assert!(rate_limit_ok_once_per(&count, &same, 2, 3600));
+        assert!(rate_limit_ok_once_per(&count, &different, 2, 3600));
+        assert!(rate_limit_ok_once_per(&count, &different, 2, 3600));
+        // Budget of 2 is now exactly consumed by the two sessions.
+        assert!(!rate_limit_ok_once_per(&count, &format!("{uniq}:session-new"), 2, 3600));
+    }
+
+    #[test]
+    fn rate_limit_once_per_binds_once_key_to_count_key() {
+        let uniq = format!("test-bind-{}-{}", std::process::id(), now());
+        let count_a = format!("{uniq}:count-a");
+        let count_b = format!("{uniq}:count-b");
+        let session = format!("{uniq}:session");
+        assert!(rate_limit_ok_once_per(&count_a, &session, 1, 3600));
+        assert!(rate_limit_ok_once_per(&count_a, &session, 1, 3600));
+        // The same once-key under a different count-key is not
+        // "already counted" there: it counts against B too.
+        assert!(rate_limit_ok_once_per(&count_b, &session, 1, 3600));
+        assert!(rate_limit_ok_once_per(&count_b, &session, 1, 3600));
+        // Rebound to B, so presenting it under A again counts
+        // against A — whose budget of 1 is already spent.
+        assert!(!rate_limit_ok_once_per(&count_a, &session, 1, 3600));
+    }
+
+    #[test]
+    fn rate_limit_once_per_capacity_full_writes_nothing() {
+        let now_ts = 1_700_000_000;
+        let filler = |map: &mut ShardMap, keys: &[&str]| {
+            for key in keys {
+                let mut bucket = Bucket::new(3600);
+                bucket.stamps.push(now_ts);
+                map.insert(key.to_string(), bucket);
+            }
+        };
+        // Count shard full, once shard empty: reject, and the
+        // once bucket must not be written on its own.
+        let mut count_map = ShardMap::new();
+        let mut once_map = ShardMap::new();
+        filler(&mut count_map, &["f1", "f2"]);
+        assert!(!rate_limit_ok_once_per_in(
+            &mut count_map, Some(&mut once_map), "count", "once", 5, 3600, now_ts, 2
+        ));
+        assert_eq!(count_map.len(), 2);
+        assert!(!count_map.contains_key("count"));
+        assert!(once_map.is_empty());
+        // Once shard full, count shard empty: reject, and the
+        // count stamp must not be written on its own (the old
+        // half-completion double-counted the retry).
+        let mut count_map = ShardMap::new();
+        let mut once_map = ShardMap::new();
+        filler(&mut once_map, &["f1", "f2"]);
+        assert!(!rate_limit_ok_once_per_in(
+            &mut count_map, Some(&mut once_map), "count", "once", 5, 3600, now_ts, 2
+        ));
+        assert!(count_map.is_empty());
+        assert_eq!(once_map.len(), 2);
+        assert!(!once_map.contains_key("once"));
+        // Same shard with only one free slot but two new buckets
+        // needed: reject with zero writes.
+        let mut map = ShardMap::new();
+        filler(&mut map, &["f1"]);
+        assert!(!rate_limit_ok_once_per_in(
+            &mut map, None, "count", "once", 5, 3600, now_ts, 2
+        ));
+        assert_eq!(map.len(), 1);
+        assert!(!map.contains_key("count") && !map.contains_key("once"));
+        // Same shard with both slots free: both stamps commit
+        // with the same timestamp.
+        let mut map = ShardMap::new();
+        assert!(rate_limit_ok_once_per_in(
+            &mut map, None, "count", "once", 5, 3600, now_ts, 2
+        ));
+        assert_eq!(map["count"].stamps, vec![now_ts]);
+        assert_eq!(map["once"].stamps, vec![now_ts]);
+        assert_eq!(map["once"].bound_count_key.as_deref(), Some("count"));
+    }
+
+    #[test]
+    fn rate_limit_prune_keeps_seven_day_bucket() {
+        let now_ts = 1_700_000_000;
+        let mut map = ShardMap::new();
+        // 7-day AppID quota bucket: a 6-day-old stamp is still
+        // inside its window and must survive cleanup driven by
+        // short-window traffic.
+        let mut appid = Bucket::new(7 * 86400);
+        appid.stamps = vec![now_ts - 6 * 86400, now_ts - 3600];
+        map.insert("appid-new:device".to_string(), appid);
+        // Expired short-window bucket: removed, freeing capacity.
+        let mut stale = Bucket::new(600);
+        stale.stamps = vec![now_ts - 3600];
+        map.insert("code:1.2.3.4".to_string(), stale);
+        // Live short-window bucket: kept.
+        let mut live = Bucket::new(600);
+        live.stamps = vec![now_ts - 10];
+        map.insert("code:5.6.7.8".to_string(), live);
+        prune_shard(&mut map, now_ts);
+        assert_eq!(
+            map["appid-new:device"].stamps,
+            vec![now_ts - 6 * 86400, now_ts - 3600]
+        );
+        assert!(!map.contains_key("code:1.2.3.4"));
+        assert_eq!(map["code:5.6.7.8"].stamps, vec![now_ts - 10]);
+    }
+
+    #[test]
+    fn rate_limit_once_per_concurrent_duplicates_count_once() {
+        let uniq = format!("test-conc-{}-{}", std::process::id(), now());
+        let count = format!("{uniq}:count");
+        let session = format!("{uniq}:session");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let count = count.clone();
+                let session = session.clone();
+                std::thread::spawn(move || {
+                    rate_limit_ok_once_per(&count, &session, 2, 3600)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap());
+        }
+        // Exactly one of the budget of 2 was consumed: one more
+        // distinct session fits, a third does not.
+        assert!(rate_limit_ok_once_per(&count, &format!("{uniq}:s2"), 2, 3600));
+        assert!(!rate_limit_ok_once_per(&count, &format!("{uniq}:s3"), 2, 3600));
+    }
+
+    #[test]
+    fn rate_limit_clear_refunds_own_reservation_only() {
+        let uniq = format!("test-clear-{}-{}", std::process::id(), now());
+        let key = format!("{uniq}:bucket");
+        let t0 = now();
+        // Own reservation at t0, then a co-located failure at t0+5.
+        assert!(rate_limit_ok_at(&key, 10, 600, t0, true));
+        rate_limit_record_at(&key, 600, t0 + 5);
+        rate_limit_clear_at(&key, t0 + 10);
+        let (_, shard) = shard_for(&key);
+        let map = shard.lock().unwrap_or_else(|p| p.into_inner());
+        // The failure stamp survives; only our reservation is gone.
+        assert_eq!(map[&key].stamps, vec![t0 + 5]);
+        drop(map);
+        // Cleanup so the global shard is left as found.
+        shard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+    }
+
+    #[test]
+    fn rate_limit_degenerate_params_fail_closed() {
+        let uniq = format!("test-params-{}-{}", std::process::id(), now());
+        let key = format!("{uniq}:bucket");
+        assert!(!rate_limit_ok(&key, 0, 3600));
+        assert!(!rate_limit_ok(&key, 5, 0));
+        assert!(!rate_limit_ok(&key, 5, -60));
+        assert!(!rate_limit_check(&key, 0, 3600));
+        assert!(!rate_limit_check(&key, 5, 0));
+        assert!(!rate_limit_ok_once_per(&key, &format!("{uniq}:once"), 0, 3600));
+        assert!(!rate_limit_ok_once_per(&key, &format!("{uniq}:once"), 5, -1));
+        // Nothing was written for the rejected calls.
+        let (_, shard) = shard_for(&key);
+        assert!(!shard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&key));
+    }
+
+    #[test]
+    fn redact_space_separated_pairs_and_ipv4_port() {
+        // Space-separated key/value pairs, with and without a
+        // standalone separator token.
+        assert!(!redact_sensitive("login failed password hunter2secret").contains("hunter2"));
+        assert!(!redact_sensitive("token abc123secret expired").contains("abc123secret"));
+        assert!(!redact_sensitive("password = hunter2secret").contains("hunter2"));
+        assert!(!redact_sensitive("api_key: abc123secret").contains("abc123secret"));
+        // Prose after a bare key stays readable.
+        assert!(redact_sensitive("device token expired").contains("expired"));
+        assert!(redact_sensitive("password mismatch").contains("mismatch"));
+        // IPv4 authorities get the same port validation as hosts.
+        assert!(validate_anisette_url("https://1.2.3.4:8443/").is_ok());
+        assert!(validate_anisette_url("https://1.2.3.4:99999/").is_err());
+        assert!(validate_anisette_url("https://1.2.3.4:0/").is_err());
+        assert!(validate_anisette_url("https://1.2.3.4:abc/").is_err());
+        assert!(validate_anisette_url("https://1.2.3.4:/").is_err());
+        assert!(validate_anisette_url("https://1.2.3.4:80:90/").is_err());
+        assert!(validate_anisette_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_anisette_url("http://127.0.0.1:99999").is_err());
     }
 }
