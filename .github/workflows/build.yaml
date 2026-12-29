@@ -73,3 +73,34 @@ jobs:
         with:
           name: jas-${{ runner.os }}-${{ runner.arch }}
           path: dist
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      # Targeted regression tests for the merge-blocking fixes:
+      # rollback total budget (P2-1) and recovery session rate
+      # limiting (P2-2). Then the full lib suite.
+      - name: Targeted tests (rollback budget, recovery rate limit)
+        run: |
+          cargo test --features ssr --lib rollback_budget -- --nocapture
+          cargo test --features ssr --lib rate_limit_once_per -- --nocapture
+
+      - name: Full lib test suite
+        run: cargo test --features ssr --lib

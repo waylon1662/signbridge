@@ -1127,14 +1127,36 @@ async fn store_pairing(
             }
         }
         // Recovery attempts are rare and destructive (old token
-        // revoked): budget them per administrator + device.
+        // revoked): budget them per administrator + device, but
+        // count one wizard session + UDID only once. A recovery
+        // uploads two pairing files (lockdown + rppairing); the
+        // old per-file counting burned two slots per recovery and
+        // could 429 the second file — or a retry after the first
+        // file succeeded and the second failed — leaving the
+        // device half-recovered with its old token already
+        // revoked. Retries inside the same session are admitted;
+        // each fresh session still counts against the budget.
         let actor_key = upload_auth
             .admin
             .as_ref()
             .map(|a| a.rate_key())
             .unwrap_or_default();
+        // Per-session attempt cap: same-session retries are free
+        // of the recovery budget above, but not unbounded.
         if !auth::rate_limit_ok(
+            &format!("pairing-recovery-attempts:{}:{udid}", session.id),
+            10,
+            3600,
+        ) {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "pairing_recovery_rate_limited",
+                "本次恢复会话尝试太频繁，请重新生成配对码后再试",
+            );
+        }
+        if !auth::rate_limit_ok_once_per(
             &format!("pairing-recovery:{actor_key}:{udid}"),
+            &format!("pairing-recovery-session:{}:{udid}", session.id),
             5,
             3600,
         ) {

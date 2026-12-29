@@ -1173,6 +1173,76 @@ pub fn rate_limit_ok(key: &str, max: usize, window_secs: i64) -> bool {
     true
 }
 
+/// Count one attempt against `count_key`'s budget only the first
+/// time `once_key` is seen within the window; repeats of the same
+/// `once_key` are admitted without counting again. For multi-step
+/// flows that legitimately present several requests for one
+/// logical operation (known-device recovery uploads two pairing
+/// files in one wizard session): the operation must consume one
+/// budget slot, and a retry of the second step inside the same
+/// session must not be locked out by the first step's count.
+/// Distinct `once_key`s (new sessions) still each count, so
+/// repeated fresh attempts remain rate-limited. Both buckets are
+/// updated under their shard locks (acquired in shard order) so
+/// concurrent first presentations of one `once_key` count once.
+pub fn rate_limit_ok_once_per(
+    count_key: &str,
+    once_key: &str,
+    max: usize,
+    window_secs: i64,
+) -> bool {
+    let (count_idx, count_shard) = shard_for(count_key);
+    let (once_idx, once_shard) = shard_for(once_key);
+    // Lock in shard-index order to avoid deadlock when the two
+    // keys land on different shards.
+    let (mut first, mut second) = if count_idx <= once_idx {
+        let a = count_shard.lock().unwrap_or_else(|p| p.into_inner());
+        let b = if once_idx == count_idx {
+            None
+        } else {
+            Some(once_shard.lock().unwrap_or_else(|p| p.into_inner()))
+        };
+        (a, b)
+    } else {
+        let b = once_shard.lock().unwrap_or_else(|p| p.into_inner());
+        let a = count_shard.lock().unwrap_or_else(|p| p.into_inner());
+        (a, Some(b))
+    };
+    // `first` is always the count shard's map; `second`, when
+    // present, is the once shard's map. When both keys share a
+    // shard, both live in `first`.
+    let cutoff = now() - window_secs;
+    let already_counted = {
+        let map = second.as_deref_mut().unwrap_or(&mut first);
+        match map.get_mut(once_key) {
+            Some(entry) => {
+                entry.retain(|t| *t > cutoff);
+                !entry.is_empty()
+            }
+            None => false,
+        }
+    };
+    if already_counted {
+        return true;
+    }
+    if !first.contains_key(count_key) && first.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        return false;
+    }
+    {
+        let entry = first.entry(count_key.to_string()).or_default();
+        entry.retain(|t| *t > cutoff);
+        if entry.len() >= max {
+            return false;
+        }
+        entry.push(now());
+    }
+    let map = second.as_deref_mut().unwrap_or(&mut first);
+    if map.contains_key(once_key) || map.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD {
+        map.entry(once_key.to_string()).or_default().push(now());
+    }
+    true
+}
+
 /// Failure-only limiting: peek before verifying a credential…
 pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
     let (idx, shard) = shard_for(key);
@@ -1492,5 +1562,34 @@ mod tests {
         assert!(normalize_udid("a".repeat(40).as_str()).is_some());
         assert!(normalize_udid("00008140-001A2B3C").is_none());
         assert!(normalize_udid("../../etc/passwd").is_none());
+    }
+
+    #[test]
+    fn rate_limit_once_per_counts_one_session_once() {
+        // Unique keys: the buckets are process-global.
+        let uniq = format!("test-once-{}", std::process::id());
+        let count = format!("{uniq}:count");
+        let session_a = format!("{uniq}:session-a");
+        let session_b = format!("{uniq}:session-b");
+        // Budget of 1: first presentation counts…
+        assert!(rate_limit_ok_once_per(&count, &session_a, 1, 3600));
+        // …the second pairing file / retry in the same session is
+        // admitted without counting again (no half-recovery lockout).
+        assert!(rate_limit_ok_once_per(&count, &session_a, 1, 3600));
+        assert!(rate_limit_ok_once_per(&count, &session_a, 1, 3600));
+        // A fresh session is a new attempt and is still limited.
+        assert!(!rate_limit_ok_once_per(&count, &session_b, 1, 3600));
+    }
+
+    #[test]
+    fn rate_limit_once_per_distinct_sessions_each_count() {
+        let uniq = format!("test-once2-{}", std::process::id());
+        let count = format!("{uniq}:count");
+        assert!(rate_limit_ok_once_per(&count, &format!("{uniq}:s1"), 2, 3600));
+        assert!(rate_limit_ok_once_per(&count, &format!("{uniq}:s2"), 2, 3600));
+        // Third distinct session exceeds the budget of 2…
+        assert!(!rate_limit_ok_once_per(&count, &format!("{uniq}:s3"), 2, 3600));
+        // …while retries inside an already-counted session still pass.
+        assert!(rate_limit_ok_once_per(&count, &format!("{uniq}:s1"), 2, 3600));
     }
 }

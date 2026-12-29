@@ -1645,6 +1645,58 @@ async fn refresh_failure(state: &AppState, context: &str, err: impl std::fmt::Di
     portal_error(context, err)
 }
 
+/// Shared total budget for the refresh-profiles rollback segment
+/// (P2-1). The normal refresh segment is capped at 10 minutes,
+/// but rollback used to run each step under its own
+/// PORTAL_EXTERNAL_TIMEOUT with no shared deadline: up to ~20
+/// app-group feature rollbacks plus created-AppID deletions
+/// against a silent peer could hold the portal lock for tens of
+/// minutes past the refresh deadline. Rollback now gets one
+/// total budget; each step's timeout is the smaller of the
+/// per-call cap and the remaining budget. When the budget is
+/// exhausted rollback stops — it does not blind-retry — the
+/// not-rolled-back items are logged, and the portal lock is
+/// released with the response. Remote state after a stopped
+/// rollback is explicitly "check before retrying", matching the
+/// SB-SRV-03 deadline semantics.
+const ROLLBACK_TOTAL_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
+
+struct RollbackBudget {
+    deadline: tokio::time::Instant,
+}
+
+impl RollbackBudget {
+    fn new(total: std::time::Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + total,
+        }
+    }
+
+    /// Timeout for the next rollback step at `now`: `None` when
+    /// the total budget is exhausted (stop, do not start another
+    /// remote call), otherwise the per-call cap clipped to the
+    /// remaining budget so one step cannot overrun the total.
+    fn call_timeout_at(
+        &self,
+        now: tokio::time::Instant,
+        per_call_cap: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let remaining = self.deadline.checked_duration_since(now)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        Some(remaining.min(per_call_cap))
+    }
+
+    fn call_timeout(
+        &self,
+        per_call_cap: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        self.call_timeout_at(tokio::time::Instant::now(), per_call_cap)
+    }
+}
+
 async fn refresh_profiles(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2217,9 +2269,24 @@ async fn refresh_profiles(
                 cache.remove(key);
             }
         }
+        // Rollback under one shared total budget (P2-1): see
+        // RollbackBudget. Steps that never start because the
+        // budget ran out are collected and logged as not rolled
+        // back; nothing is blind-retried.
+        let rollback_budget = RollbackBudget::new(ROLLBACK_TOTAL_BUDGET);
+        let mut not_rolled_back: Vec<String> = Vec::new();
         // Turn the app-group feature back off on pre-existing
         // AppIDs this request enabled it on.
         for app_id in &group_feature_enabled {
+            let Some(limit) =
+                rollback_budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+            else {
+                not_rolled_back.push(format!(
+                    "app-group feature off for {}",
+                    app_id.identifier
+                ));
+                continue;
+            };
             let mut features = plist::Dictionary::new();
             features.insert(
                 "APG3427HIY".to_string(),
@@ -2227,7 +2294,7 @@ async fn refresh_profiles(
             );
             if let Err(e) = auth::with_portal_timeout(
                 "回滚 App Groups 功能",
-                auth::PORTAL_EXTERNAL_TIMEOUT,
+                limit,
                 session.update_app_id(&team, app_id, features, DeveloperDeviceType::Ios),
             )
             .await
@@ -2252,9 +2319,15 @@ async fn refresh_profiles(
         // Roll back AppIDs created by this request so a half-failed
         // refresh does not leave orphan AppIDs behind.
         for (app_id_id, bundle) in created_app_ids {
+            let Some(limit) =
+                rollback_budget.call_timeout(auth::PORTAL_EXTERNAL_TIMEOUT)
+            else {
+                not_rolled_back.push(format!("delete created AppID {bundle}"));
+                continue;
+            };
             match auth::with_portal_timeout(
                 "回滚删除 App ID",
-                auth::PORTAL_EXTERNAL_TIMEOUT,
+                limit,
                 session.delete_app_id(&team, &app_id_id, DeveloperDeviceType::Ios),
             )
             .await
@@ -2265,6 +2338,14 @@ async fn refresh_profiles(
                     auth::redact_sensitive(&e.to_string())
                 ),
             }
+        }
+        if !not_rolled_back.is_empty() {
+            warn!(
+                "API refresh-profiles: rollback total budget ({}s) exhausted, {} item(s) NOT rolled back: {}; portal lock released, check remote state before retrying, do not blind-retry",
+                ROLLBACK_TOTAL_BUDGET.as_secs(),
+                not_rolled_back.len(),
+                not_rolled_back.join(", ")
+            );
         }
         return resp;
     }
@@ -4658,5 +4739,66 @@ mod entitlement_tests {
         );
         assert!(enable.is_empty());
         assert!(warnings.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rollback_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rollback_budget_clips_step_timeout_to_remaining() {
+        let start = tokio::time::Instant::now();
+        let budget = RollbackBudget {
+            deadline: start + Duration::from_secs(300),
+        };
+        // Plenty of budget: per-call cap applies.
+        assert_eq!(
+            budget.call_timeout_at(start, Duration::from_secs(120)),
+            Some(Duration::from_secs(120))
+        );
+        // Near the end: clipped to what is left, never the full cap.
+        assert_eq!(
+            budget.call_timeout_at(start + Duration::from_secs(270), Duration::from_secs(120)),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn rollback_budget_exhausted_stops_further_steps() {
+        let start = tokio::time::Instant::now();
+        let budget = RollbackBudget {
+            deadline: start + Duration::from_secs(300),
+        };
+        // Simulate a rollback loop against a silent peer: each
+        // step consumes its whole timeout. The loop must stop
+        // starting new steps once the total budget is spent and
+        // report the remainder as not rolled back.
+        let mut now = start;
+        let mut done = 0usize;
+        let mut not_rolled_back = 0usize;
+        for _ in 0..23 {
+            match budget.call_timeout_at(now, Duration::from_secs(120)) {
+                Some(limit) => {
+                    now += limit;
+                    done += 1;
+                }
+                None => not_rolled_back += 1,
+            }
+        }
+        // 120 + 120 + 60 = the 300s total, then stop.
+        assert_eq!(done, 3);
+        assert_eq!(not_rolled_back, 20);
+        assert_eq!(now, start + Duration::from_secs(300));
+        // At and past the deadline: no new step may start.
+        assert_eq!(
+            budget.call_timeout_at(start + Duration::from_secs(300), Duration::from_secs(120)),
+            None
+        );
+        assert_eq!(
+            budget.call_timeout_at(start + Duration::from_secs(3600), Duration::from_secs(120)),
+            None
+        );
     }
 }
