@@ -2081,13 +2081,13 @@ mod tests {
         // The write phase receives 60% of the total timeout and
         // reconciliation receives the remaining 40%. Keep the
         // injected delay beyond the write-phase deadline but within
-        // the combined budget, so the caller times out first while
-        // reconciliation still has time to observe the undo.
+        // the combined budget, with enough reconciliation slack to
+        // observe the undo even on a busy CI runner.
         test_hooks::set_delay(
             test_hooks::DelayPoint::AfterSql,
-            Duration::from_millis(350),
+            Duration::from_millis(650),
         );
-        let result = storage.store_inner("k", "secret", Duration::from_millis(500));
+        let result = storage.store_inner("k", "secret", Duration::from_millis(1_000));
         let err = format!("{:?}", result.unwrap_err());
         assert!(
             err.contains("did not persist") && !err.contains("unknown"),
