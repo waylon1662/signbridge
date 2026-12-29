@@ -1,0 +1,35 @@
+name: Build macOS ARM (non-gating supplement)
+
+# GitHub-hosted arm64 macOS runners repeatedly starve in queue
+# and get cancelled without a runner; kept in its own manual
+# workflow so a cancellation never reddens the gating Build.
+# Dispatch on the branch to record a real ARM result.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install cargo-leptos
+        uses: baptiste0928/cargo-install@8195d4f734a149db85385bb4102b42efcd373759
+        with:
+          crate: cargo-leptos
+          version: "0.3.14"
+          locked: "true"
+      - name: Fetch dependencies (locked)
+        run: cargo fetch --locked
+      - name: Build with leptos
+        run: cargo leptos build --release
