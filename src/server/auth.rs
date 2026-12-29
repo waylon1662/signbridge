@@ -2782,32 +2782,32 @@ mod tests {
 
     #[test]
     fn dns_rebinding_host_downgrades_management_channel() {
-        // Attacker name rebound to loopback: peer is loopback and
-        // Origin would equal Host, but ambient management trust
-        // must not apply to a non-management host name.
+        // A tailnet management peer using an attacker-controlled Host
+        // must be downgraded even when Origin would equal Host.
+        let management_peer = Some("100.101.102.103".parse().unwrap());
         let mut h = headers(&[("host", "evil.example.com")]);
-        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        normalize_channel(&mut h, management_peer);
         assert!(is_public_request(&h));
         // Only loopback/IP/localhost names receive ambient management
         // trust. Arbitrary mDNS and Tailscale-shaped suffixes must be
         // explicitly allowlisted by the operator.
         for host in ["localhost:8443", "100.101.102.103:8443", "[::1]:8443"] {
             let mut h = headers(&[("host", host)]);
-            normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+            normalize_channel(&mut h, management_peer);
             assert!(is_management_channel(&h), "host {host}");
         }
         for host in ["nas.local", "myhost.tail1234.ts.net"] {
             let mut h = headers(&[("host", host)]);
-            normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+            normalize_channel(&mut h, management_peer);
             assert!(is_public_request(&h), "unlisted host {host}");
         }
-        // Direct loopback without proxy headers remains management.
+        // A direct tailnet management peer without proxy headers remains management.
         let mut direct = headers(&[("host", "localhost")]);
-        normalize_channel(&mut direct, Some("127.0.0.1".parse().unwrap()));
+        normalize_channel(&mut direct, management_peer);
         assert!(is_management_channel(&direct));
         // Malformed host fails closed to public.
         let mut h = headers(&[("host", "bad host!")]);
-        normalize_channel(&mut h, Some("127.0.0.1".parse().unwrap()));
+        normalize_channel(&mut h, management_peer);
         assert!(is_public_request(&h));
     }
 
