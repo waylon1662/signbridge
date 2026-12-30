@@ -1,9 +1,8 @@
+# Carter 2026-12-30：关闭自动构建，推送/PR 不触发 GitHub 构建（本地构建更快），保留手动触发。
 name: Build
 
 on:
   workflow_dispatch:
-  push:
-  pull_request:
 
 # Least privilege: building and testing only needs to read the repo.
 # Artifact upload uses the runtime token, not contents write.

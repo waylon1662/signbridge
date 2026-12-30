@@ -1,9 +1,6 @@
+# Carter 2026-12-30：关闭自动构建，推送/PR 不触发 GitHub 构建（本地构建更快），保留手动触发。
 name: docker
 on:
-  push:
-    branches: [master]
-    paths-ignore:
-      - '.github/**'
   workflow_dispatch:
 permissions:
   contents: read
