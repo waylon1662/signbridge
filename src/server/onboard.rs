@@ -4093,7 +4093,13 @@ async fn install_ipa(
     // same range repeated without bound must not become a free
     // download channel.
     let resume_start = parse_resume_start(range_header.as_deref());
-    let counts = match resume_start {
+    // SB-X-15: count by what was actually served, not by what
+    // was asked for. An If-Range mismatch makes the stream
+    // ignore Range and serve the full body (200); counting
+    // that as an uncounted resume let bytes=1- plus a bogus
+    // If-Range fetch the whole package free inside the window.
+    let served_partial = resp.status() == StatusCode::PARTIAL_CONTENT;
+    let counts = match resume_start.filter(|_| served_partial) {
         None => true,
         Some(_) => {
             let last: Option<i64> = match sqlx::query_scalar(

@@ -964,6 +964,15 @@ pub async fn restore_account(
 
 const XCODE_TOKEN_KEY: &str = "xcode_auth_token_v1";
 
+/// Serializes cached-token writes with conditional deletes so a
+/// superseded login cannot delete its successor's token
+/// (SB-SRV-06).
+fn xcode_token_cache_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedXcodeToken {
     token: String,
@@ -999,6 +1008,7 @@ async fn cache_xcode_token(
         duration: token.duration,
     };
     let json = serde_json::to_vec(&cached)?;
+    let _guard = xcode_token_cache_lock().lock().await;
     storage
         .store_data(XCODE_TOKEN_KEY, &json)
         .map_err(|e| anyhow::anyhow!("Failed to cache xcode token: {e}"))?;
@@ -1087,6 +1097,33 @@ pub async fn delete_cached_xcode_token(
         .delete(XCODE_TOKEN_KEY)
         .map_err(|e| anyhow::anyhow!("Delete cached xcode token failed: {e}"))?;
     Ok(())
+}
+
+/// Delete the cached token only if it is still exactly the one
+/// this login minted. Returns whether a deletion happened.
+pub async fn delete_cached_xcode_token_if_matches(
+    pool: &SqlitePool,
+    apple_id: &str,
+    expected_token: &str,
+    crypto: &Crypto,
+) -> anyhow::Result<bool> {
+    let storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
+        .await
+        .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
+    let _guard = xcode_token_cache_lock().lock().await;
+    let matches = match storage.retrieve_data(XCODE_TOKEN_KEY) {
+        Ok(Some(blob)) => serde_json::from_slice::<CachedXcodeToken>(&blob)
+            .map(|cached| cached.token == expected_token)
+            .unwrap_or(false),
+        _ => false,
+    };
+    if !matches {
+        return Ok(false);
+    }
+    storage
+        .delete(XCODE_TOKEN_KEY)
+        .map_err(|e| anyhow::anyhow!("Delete cached xcode token failed: {e}"))?;
+    Ok(true)
 }
 
 /// Developer-session construction under a hard total deadline
@@ -1571,12 +1608,66 @@ fn read_bundle_id_from_app(app_path: &Path) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("CFBundleIdentifier missing from Info.plist"))
 }
 
+/// SB-SRV-10 (scheduler path): pure snapshot comparison for the
+/// under-lock account recheck.
+fn scheduler_account_unchanged(
+    snapshot_apple_id: &str,
+    snapshot_team: Option<&str>,
+    fresh_apple_id: &str,
+    fresh_team: Option<&str>,
+) -> bool {
+    snapshot_apple_id == fresh_apple_id && snapshot_team == fresh_team
+}
+
+/// Reload the job's account by id after the queue/tunnel wait and
+/// refuse to register/sign/refresh under a deleted or replaced
+/// account. Returns the fresh session blob. Call only while
+/// holding the portal lock, so the check and the Apple work that
+/// follows are serialized against account deletion/switching
+/// paths that take the same lock.
+async fn reload_scheduler_account(
+    pool: &SqlitePool,
+    account_id: &str,
+    snapshot_apple_id: &str,
+    snapshot_team: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT apple_id, session_blob, team_id FROM apple_accounts WHERE id = ?",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("account recheck failed: {e}"))?;
+    let Some(row) = row else {
+        return Err(anyhow::anyhow!(
+            "account_changed: 排队期间 Apple 账号已删除，请重新触发刷新"
+        ));
+    };
+    let fresh_apple_id: String = row.get("apple_id");
+    let fresh_team: Option<String> = row.get("team_id");
+    if !scheduler_account_unchanged(
+        snapshot_apple_id,
+        snapshot_team,
+        &fresh_apple_id,
+        fresh_team.as_deref(),
+    ) {
+        return Err(anyhow::anyhow!(
+            "account_changed: 排队期间 Apple 账号已变化，请重新触发刷新"
+        ));
+    }
+    Ok(row.get::<Vec<u8>, _>("session_blob"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn install_ipa(
     pool: &SqlitePool,
     crypto: &Crypto,
+    account_id: &str,
     apple_id: &str,
-    encrypted_spd: &[u8],
+    // Snapshot session blob, superseded by the under-lock reload
+    // (SB-SRV-10); kept in the signature for call-site symmetry.
+    _encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
     device_name: &str,
@@ -1616,6 +1707,12 @@ pub async fn install_ipa(
     // must surface the failure, not immediately re-sign blindly.
     let isolated = {
         let _portal_guard = acquire_portal_lock().await?;
+        // SB-SRV-10: snapshot predates the device-tunnel + portal
+        // queue waits; recheck under the lock and sign with the
+        // fresh session blob, never a deleted/replaced account.
+        let fresh_spd =
+            reload_scheduler_account(pool, account_id, apple_id, preferred_team_id).await?;
+        let encrypted_spd = &fresh_spd;
         stage(20 * 60, "sign app", async {
             let db_storage =
                 DbStorage::load(pool.clone(), &account_storage_prefix(apple_id), crypto)
@@ -1818,8 +1915,11 @@ async fn install_signed_app(
 pub async fn refresh_provisioning_profile(
     pool: &SqlitePool,
     crypto: &Crypto,
+    account_id: &str,
     apple_id: &str,
-    encrypted_spd: &[u8],
+    // Snapshot session blob, superseded by the under-lock reload
+    // (SB-SRV-10); kept in the signature for call-site symmetry.
+    _encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
     device_udid: &str,
@@ -1832,6 +1932,10 @@ pub async fn refresh_provisioning_profile(
     // SB-SRV-03: explicit 5-minute total for the Apple segment.
     let profile = {
         let _portal_guard = acquire_portal_lock().await?;
+        // SB-SRV-10: same under-lock recheck as install_ipa.
+        let fresh_spd =
+            reload_scheduler_account(pool, account_id, apple_id, preferred_team_id).await?;
+        let encrypted_spd = &fresh_spd;
         stage(5 * 60, "download provisioning profile", async {
             let mut dev_session =
                 get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
@@ -2262,5 +2366,44 @@ mod pairing_validation_tests {
         assert!(!udids_match(FIXTURE_UDID, "00008110-001A2B3C4D5E6F71"));
         assert!(!udids_match("", ""));
         assert!(!udids_match(FIXTURE_UDID, ""));
+    }
+}
+
+#[cfg(test)]
+mod srv10_scheduler_account_tests {
+    use super::scheduler_account_unchanged;
+
+    #[test]
+    fn unchanged_only_for_same_apple_and_team() {
+        assert!(scheduler_account_unchanged(
+            "me@example.com",
+            Some("TEAM1"),
+            "me@example.com",
+            Some("TEAM1")
+        ));
+        assert!(!scheduler_account_unchanged(
+            "me@example.com",
+            Some("TEAM1"),
+            "other@example.com",
+            Some("TEAM1")
+        ));
+        assert!(!scheduler_account_unchanged(
+            "me@example.com",
+            Some("TEAM1"),
+            "me@example.com",
+            Some("TEAM2")
+        ));
+        assert!(!scheduler_account_unchanged(
+            "me@example.com",
+            Some("TEAM1"),
+            "me@example.com",
+            None
+        ));
+        assert!(scheduler_account_unchanged(
+            "me@example.com",
+            None,
+            "me@example.com",
+            None
+        ));
     }
 }

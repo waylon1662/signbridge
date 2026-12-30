@@ -261,18 +261,18 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
 
         let ip_str = ip.to_string();
         if device.mdns_ip.as_deref() == Some(ip_str.as_str())
-            && device
-                .mdns_seen_at
-                .map(|seen| auth::now() - seen < 3600)
-                .unwrap_or(false)
+            && same_ip_recently_verified(device.mdns_seen_at, auth::now())
         {
-            // Same IP, recently handshake-verified: bump seen_at.
-            // SB-SRV-18: a replayed announcement must not keep a
-            // stale address alive forever — past an hour the
-            // same-IP path re-verifies by handshake below.
-            if let Err(e) = db::update_device_mdns_ip(&state.db, &device.id, &ip_str).await {
-                warn!("mDNS: update for {} failed: {e}", device.id);
-            }
+            // Same IP, recently handshake-verified: nothing to do.
+            // SB-SRV-18: mdns_seen_at is the *verified* time and
+            // must NOT be bumped by an announcement — authTag is
+            // replayable, so bumping it let a replay at least
+            // hourly keep a stale address "recently verified"
+            // forever and the handshake re-verification below
+            // never ran. Announcement time and verified time are
+            // separate; only verify_and_store refreshes the
+            // stored timestamp.
+            debug!("mDNS: {} still at {ip_str} (verified recently)", device.name);
         } else {
             // authTag is replayable: anyone who saw one announcement
             // can re-announce it from another address. A *changed*
@@ -290,6 +290,13 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
     }
 
     debug!("mDNS: no registered device matches identifier {identifier}");
+}
+
+/// Same-IP announcement may skip handshake re-verification only
+/// while the stored address was handshake-verified within the
+/// last hour. `seen_at` is written only by verify_and_store.
+fn same_ip_recently_verified(seen_at: Option<i64>, now: i64) -> bool {
+    seen_at.map(|seen| now - seen < 3600).unwrap_or(false)
 }
 
 fn pick_ip(info: &mdns_sd::ServiceInfo) -> Option<IpAddr> {
@@ -399,6 +406,13 @@ fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srv18_same_ip_skip_only_within_verified_hour() {
+        assert!(same_ip_recently_verified(Some(10_000), 10_000 + 3599));
+        assert!(!same_ip_recently_verified(Some(10_000), 10_000 + 3600));
+        assert!(!same_ip_recently_verified(None, 10_000));
+    }
 
     #[test]
     fn pick_ip_prefers_private_and_filters_link_local() {

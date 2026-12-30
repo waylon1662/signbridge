@@ -294,6 +294,34 @@ pub(crate) async fn account_still_current(
     Ok(Some((fresh, spd)))
 }
 
+/// SB-SRV-10 (sign path): pure snapshot comparison shared by the
+/// under-lock recheck below. Identity is id + apple_id + team:
+/// a primary switch, a re-login replacing the row, or a team
+/// change while queued all invalidate the snapshot (and any
+/// cert-risk confirmation taken against it).
+fn account_snapshot_unchanged(snapshot: &AccountRow, fresh: &AccountRow) -> bool {
+    snapshot.id == fresh.id
+        && snapshot.apple_id == fresh.apple_id
+        && snapshot.team_id == fresh.team_id
+}
+
+/// Reload the primary account after a queue wait (portal lock /
+/// inflight follower) and refuse to sign under a changed one,
+/// mirroring onboard::reload_account_unchanged. Returns the
+/// fresh row + session blob on success.
+async fn reload_primary_unchanged(
+    state: &AppState,
+    snapshot: &AccountRow,
+) -> Result<(AccountRow, Vec<u8>), String> {
+    match first_account(state).await {
+        Ok(Some((row, spd))) if account_snapshot_unchanged(snapshot, &row) => Ok((row, spd)),
+        Ok(_) => Err(
+            "account_changed: 排队期间 Apple 账号已变化，请重试签名".to_string(),
+        ),
+        Err(_) => Err("failed to reload account".to_string()),
+    }
+}
+
 /// Primary account row regardless of session blob presence, so a
 /// stored account whose session is missing is reported as existing
 /// (sessionMissing) instead of vanishing into "not logged in".
@@ -5705,7 +5733,7 @@ pub(crate) async fn sign_ipa_guarded(
     // must not be committed into the fresh cache afterwards.
     let mut cache_generation_at_sign =
         sign_cache_generation().load(std::sync::atomic::Ordering::SeqCst);
-    let (row, encrypted_spd) = first_account(state)
+    let (mut row, mut encrypted_spd) = first_account(state)
         .await
         .map_err(|_| "failed to load account".to_string())?
         .ok_or_else(|| "not_logged_in: no Apple ID account stored".to_string())?;
@@ -5769,6 +5797,12 @@ pub(crate) async fn sign_ipa_guarded(
         };
         match outcome {
             InflightState::Done { fresh } => {
+                // SB-SRV-10: the follower wait can be long; do not
+                // serve the leader's package (signed under the
+                // snapshot account) if the primary changed since.
+                let (fresh_row, fresh_spd) = reload_primary_unchanged(state, &row).await?;
+                row = fresh_row;
+                encrypted_spd = fresh_spd;
                 if use_cache || fresh {
                     if let Some(key) = &cache_key {
                         if let Some(bundle_id) =
@@ -5849,6 +5883,16 @@ pub(crate) async fn sign_ipa_guarded(
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
+    // SB-SRV-10: snapshot predates the follower + portal queue
+    // waits. Recheck under the lock before cache probe / Apple
+    // work so a switched/deleted primary (or changed team) is
+    // never signed under, and the cert-risk confirmation taken
+    // at admission cannot land on a different account.
+    {
+        let (fresh_row, fresh_spd) = reload_primary_unchanged(state, &row).await?;
+        row = fresh_row;
+        encrypted_spd = fresh_spd;
+    }
     if use_cache {
         if let Some(key) = &cache_key {
             // Under the portal lock only probe cache metadata; the
@@ -5871,6 +5915,11 @@ pub(crate) async fn sign_ipa_guarded(
                 if cancelled() {
                     return Err("sign_cancelled".to_string());
                 }
+                // SB-SRV-10: second queue wait, same recheck.
+                let (fresh_row, fresh_spd) =
+                    reload_primary_unchanged(state, &row).await?;
+                row = fresh_row;
+                encrypted_spd = fresh_spd;
             }
         }
     }
@@ -6594,6 +6643,48 @@ async fn resign_sb(
         Json(json!({ "jobId": job_id, "status": "queued" })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod srv10_account_snapshot_tests {
+    use super::{account_snapshot_unchanged, AccountRow};
+
+    fn row(id: &str, apple_id: &str, team: Option<&str>) -> AccountRow {
+        AccountRow {
+            id: id.to_string(),
+            apple_id: apple_id.to_string(),
+            team_id: team.map(str::to_string),
+            team_name: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_only_for_same_id_apple_and_team() {
+        let snap = row("a1", "me@example.com", Some("TEAM1"));
+        assert!(account_snapshot_unchanged(
+            &snap,
+            &row("a1", "me@example.com", Some("TEAM1"))
+        ));
+        // Primary switched to another account while queued.
+        assert!(!account_snapshot_unchanged(
+            &snap,
+            &row("a2", "other@example.com", Some("TEAM1"))
+        ));
+        // Same row re-logged-in as a different Apple ID.
+        assert!(!account_snapshot_unchanged(
+            &snap,
+            &row("a1", "other@example.com", Some("TEAM1"))
+        ));
+        // Team changed / cleared while queued.
+        assert!(!account_snapshot_unchanged(
+            &snap,
+            &row("a1", "me@example.com", Some("TEAM2"))
+        ));
+        assert!(!account_snapshot_unchanged(
+            &snap,
+            &row("a1", "me@example.com", None)
+        ));
+    }
 }
 
 #[cfg(test)]

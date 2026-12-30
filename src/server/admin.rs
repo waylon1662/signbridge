@@ -1018,7 +1018,7 @@ fn requires_strict_admin(path: &str) -> bool {
 fn upload_budget(path: &str) -> Option<(&'static str, u64, usize)> {
     const MB: u64 = 1024 * 1024;
     if path.starts_with("/api/install_ipa") {
-        Some(("install_ipa", 720 * MB, 2))
+        Some(("install_ipa", 720 * MB, 1))
     } else if path == "/sign" {
         Some(("sign", 512 * MB, 4))
     } else if path == "/admin/backup/import" {
@@ -1097,6 +1097,15 @@ fn upload_class_semaphore(class: &str, concurrency: usize) -> std::sync::Arc<tok
 /// onboard / device JSON, login forms) 2MB — the gate buffers
 /// with a hard limit so chunked bodies cannot materialize
 /// hundreds of MB in an extractor that has no route limit.
+/// Concurrent small-body buffering cap: each buffered body is
+/// up to 2MB in memory, so unbounded concurrency was its own
+/// memory-exhaustion path (SB-SRV-14 residual).
+fn small_body_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(32))
+}
+
 fn small_body_cap(path: &str) -> u64 {
     if path.starts_with("/api/") {
         1024 * 1024
@@ -1223,6 +1232,16 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
                 // materialize unbounded in an extractor with
                 // no route limit of its own.
                 let cap = small_body_cap(&path);
+                let _small_permit = match small_body_semaphore().try_acquire() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return auth::api_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "upload_busy",
+                            "同时请求太多，等当前请求完成再试",
+                        )
+                    }
+                };
                 if declared_len.map(|len| len > cap).unwrap_or(false) {
                     return auth::api_error(
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -1557,7 +1576,7 @@ mod tests {
         const MB: u64 = 1024 * 1024;
         assert_eq!(
             upload_budget("/api/install_ipa123"),
-            Some(("install_ipa", 720 * MB, 2))
+            Some(("install_ipa", 720 * MB, 1))
         );
         assert_eq!(upload_budget("/sign"), Some(("sign", 512 * MB, 4)));
         assert_eq!(

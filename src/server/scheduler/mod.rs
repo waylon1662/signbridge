@@ -742,6 +742,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         match crate::server::sideload::refresh_provisioning_profile(
             &state.db,
             &state.crypto,
+            &req.account_id,
             account_apple_id,
             account_session_blob,
             &device.ip,
@@ -788,6 +789,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
     crate::server::sideload::install_ipa(
         &state.db,
         &state.crypto,
+        &req.account_id,
         account_apple_id,
         account_session_blob,
         &device.ip,

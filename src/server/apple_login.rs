@@ -88,6 +88,22 @@ fn generation_current(generation: u64) -> bool {
     login_generation().load(std::sync::atomic::Ordering::SeqCst) == generation
 }
 
+/// SB-SRV-06: serializes every login-state write (identity save,
+/// anisette reset, cached-token delete, account finalize) with
+/// its generation check. Check-then-write across an await let a
+/// superseded login land its write after its successor's: the
+/// successor's write now waits for the older one and overwrites
+/// it, so the final state is always the newest generation's.
+fn login_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn login_write_allowed(cancelled: bool, generation: u64, current: u64) -> bool {
+    !cancelled && generation == current
+}
+
 /// Login-thread executor cap: a superseded login may still be
 /// unwinding, but unbounded threads must never pile up.
 fn active_login_threads() -> &'static std::sync::atomic::AtomicUsize {
@@ -650,18 +666,24 @@ pub async fn begin_login(
                             // 保存这次成功的身份，后续会话沿用同一套。
                             // A superseded/aborted login must not
                             // overwrite its successor's identity.
-                            if !pending_clone
-                                .cancelled
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                                && generation_current(pending_clone.generation)
                             {
-                                let _ = sideload::save_login_identity(
-                                    &state_clone.db,
-                                    &apple_id_clone,
-                                    &identity,
-                                    &state_clone.crypto,
-                                )
-                                .await;
+                                let _write_guard = login_write_lock().lock().await;
+                                if login_write_allowed(
+                                    pending_clone
+                                        .cancelled
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                    pending_clone.generation,
+                                    login_generation()
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                ) {
+                                    let _ = sideload::save_login_identity(
+                                        &state_clone.db,
+                                        &apple_id_clone,
+                                        &identity,
+                                        &state_clone.crypto,
+                                    )
+                                    .await;
+                                }
                             }
                             {
                                 let mut prog = pending_clone.progress.lock().unwrap();
@@ -715,21 +737,30 @@ pub async fn begin_login(
                             }
                             // SB-SRV-06: a superseded login must not
                             // reset its successor's anisette identity.
-                            if pending_clone
-                                .cancelled
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                                || !generation_current(pending_clone.generation)
+                            // Check + reset under the write lock so
+                            // the successor's save cannot land
+                            // between them and then be deleted.
                             {
-                                return Err("已取消登录".to_string());
+                                let _write_guard = login_write_lock().lock().await;
+                                if !login_write_allowed(
+                                    pending_clone
+                                        .cancelled
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                    pending_clone.generation,
+                                    login_generation()
+                                        .load(std::sync::atomic::Ordering::SeqCst),
+                                ) {
+                                    return Err("已取消登录".to_string());
+                                }
+                                *pending_clone.prompt.lock().unwrap() = None;
+                                sideload::reset_anisette_identity(
+                                    &state_clone.db,
+                                    &apple_id_clone,
+                                    &state_clone.crypto,
+                                )
+                                .await
+                                .map_err(|e| format!("Anisette 身份重置失败：{e}"))?;
                             }
-                            *pending_clone.prompt.lock().unwrap() = None;
-                            sideload::reset_anisette_identity(
-                                &state_clone.db,
-                                &apple_id_clone,
-                                &state_clone.crypto,
-                            )
-                            .await
-                            .map_err(|e| format!("Anisette 身份重置失败：{e}"))?;
                             // 有限间隔退避，避免连打 Apple 限流；
                             // 退避期间释放 portal 锁。
                             drop(guard_slot.lock().unwrap().take());
@@ -820,9 +851,12 @@ pub async fn begin_login(
                     // Aborted/superseded while minting: remove the
                     // token just cached so it cannot clobber the
                     // successor login's cache.
-                    let _ = sideload::delete_cached_xcode_token(
+                    // Conditional delete: only the token this
+                    // login minted, never a successor's.
+                    let _ = sideload::delete_cached_xcode_token_if_matches(
                         &state_clone.db,
                         &apple_id_clone,
+                        &xcode_token.token,
                         &state_clone.crypto,
                     )
                     .await;
@@ -942,6 +976,10 @@ async fn await_login_step(
             // that starts after an abort observes it and inserts
             // nothing.
             let _finalize_guard = pending.finalize_lock.lock().await;
+            // SB-SRV-06: generation check + account insert under
+            // the global write lock; a successor finalize waits
+            // and overwrites, never the other way round.
+            let _write_guard = login_write_lock().lock().await;
             if pending.cancelled.load(Ordering::SeqCst)
                 || !generation_current(pending.generation)
             {
@@ -1264,6 +1302,13 @@ pub async fn latest_login(state: &AppState) -> Option<LatestLogin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srv06_login_write_allowed_only_current_generation() {
+        assert!(login_write_allowed(false, 3, 3));
+        assert!(!login_write_allowed(false, 2, 3));
+        assert!(!login_write_allowed(true, 3, 3));
+    }
 
     /// Simulated login chain: a scripted sequence of Apple answers
     /// driven through the same classify/retry/backoff policy the

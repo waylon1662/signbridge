@@ -1600,6 +1600,32 @@ fn marker_hashes(marker: &serde_json::Value, has_ipa: bool) -> Option<(String, O
     Some((db, ipa))
 }
 
+/// SB-SRV-12 residual: verify_pending_db upgrades an older
+/// pending DB in place, changing its bytes after the marker hash
+/// was checked. Rewrite the marker with the post-upgrade hash
+/// (tmp + rename + dir sync, other fields preserved) before the
+/// swap, so a crash after the upgrade — or after the DB rename,
+/// where startup proves "applied" by hashing the live DB against
+/// the marker — is not misrecorded as a hash-mismatch failure.
+/// Returns the updated marker value for the stage-marker write.
+fn rewrite_marker_db_hash(
+    marker: &Path,
+    marker_json: &serde_json::Value,
+    new_db_hash: &str,
+) -> std::io::Result<serde_json::Value> {
+    let mut value = marker_json.clone();
+    value["dbSha256"] = serde_json::json!(new_db_hash);
+    let tmp = marker.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4()));
+    let result = write_private_file(&tmp, value.to_string().as_bytes())
+        .and_then(|()| std::fs::rename(&tmp, marker));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    crate::server::admin::sync_parent_dir(marker);
+    Ok(value)
+}
+
 fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -1741,7 +1767,7 @@ pub async fn apply_pending_import(config: &Config) {
     let ts = auth::now();
     // The marker is the commit point: without a valid one the
     // staged files are an interrupted upload, never applied.
-    let marker_json = std::fs::read_to_string(&marker)
+    let mut marker_json = std::fs::read_to_string(&marker)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
     let has_ipa = marker_json
@@ -1784,6 +1810,29 @@ pub async fn apply_pending_import(config: &Config) {
         verify_pending_db(&pending_db).await
     }
     .await;
+    // SB-SRV-12 residual: verification may have upgraded the
+    // pending DB in place; refresh the marker hash to the
+    // post-upgrade bytes before touching anything live. Failure
+    // here discards the pending import (live data untouched)
+    // rather than swapping under a stale marker.
+    let verify = verify.and_then(|()| {
+        let actual = file_sha256_hex(&pending_db).map_err(|e| e.to_string())?;
+        let current = marker_json
+            .as_ref()
+            .and_then(|v| marker_hashes(v, has_ipa))
+            .map(|(db, _)| db);
+        if current.as_deref() == Some(actual.as_str()) {
+            return Ok(());
+        }
+        let value = marker_json
+            .as_ref()
+            .ok_or_else(|| "pending marker vanished".to_string())?;
+        marker_json = Some(
+            rewrite_marker_db_hash(&marker, value, &actual)
+                .map_err(|e| format!("marker hash update after upgrade: {e}"))?,
+        );
+        Ok(())
+    });
     if let Err(e) = verify {
         tracing::error!("Backup import pending re-verification failed: {e}; discarding");
         let _ = std::fs::rename(
@@ -2127,6 +2176,42 @@ mod tests {
             ),
             Some((db_hash, Some(ipa_hash)))
         );
+    }
+
+    #[test]
+    fn marker_hash_rewrite_after_upgrade_matches_new_db_bytes() {
+        // SB-SRV-12 residual: pending DB upgraded in place ->
+        // marker must carry the new hash, other fields preserved,
+        // and marker_hashes must read back the new value (the
+        // crash-recovery "applied" proof hashes live DB vs it).
+        let dir = temp_dir("marker-rewrite");
+        let pending_db = dir.join("import-pending.db");
+        let marker = dir.join("import-pending.json");
+        std::fs::write(&pending_db, b"upgraded-db-bytes").unwrap();
+        let old_hash = "a".repeat(64);
+        let ipa_hash = "b".repeat(64);
+        let value = serde_json::json!({
+            "hasIpa": true,
+            "dbSha256": old_hash,
+            "ipaSha256": ipa_hash,
+        });
+        std::fs::write(&marker, value.to_string()).unwrap();
+        let new_hash = file_sha256_hex(&pending_db).unwrap();
+        assert_ne!(new_hash, old_hash);
+        let updated = rewrite_marker_db_hash(&marker, &value, &new_hash).unwrap();
+        assert_eq!(
+            marker_hashes(&updated, true),
+            Some((new_hash.clone(), Some(ipa_hash.clone())))
+        );
+        // On-disk marker is the updated one, hasIpa preserved.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(on_disk["hasIpa"], serde_json::json!(true));
+        assert_eq!(
+            marker_hashes(&on_disk, true),
+            Some((new_hash, Some(ipa_hash)))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
