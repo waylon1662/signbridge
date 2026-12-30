@@ -1374,7 +1374,7 @@ fn add_to_zip_inner<W: Write + std::io::Seek>(
             let remaining = IPA_TOTAL_UNCOMPRESSED_MAX
                 .saturating_sub(*total_bytes);
             let copied = std::io::copy(
-                &mut std::io::Read::by_ref(&mut file).take(remaining + 1),
+                &mut std::io::Read::take(&mut file, remaining + 1),
                 zip,
             )?;
             *total_bytes = total_bytes.saturating_add(copied);
