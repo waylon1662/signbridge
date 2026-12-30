@@ -2110,6 +2110,18 @@ fn free_disk_bytes_uncached(path: &PathBuf) -> Option<u64> {
     Some(avail_kb.saturating_mul(1024))
 }
 
+/// 下载流空闲上限：客户端停止读取不得永久占下载许可。
+/// 契约 fixture serverWorstSyncSecs.signDownloadIdle 与
+/// 此常量对齐（contract_tests 断言）。
+pub(crate) const DOWNLOAD_IDLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(120);
+/// 下载流总上限：整包传输天花板。iOS signDownload
+/// 预算须覆盖此值 + 余量（契约 fixture
+/// signDownloadTotal / timeoutBudgetsSecs.signDownload，
+/// contract_tests 断言；旧客户端 1500 < 1800 未覆盖）。
+pub(crate) const DOWNLOAD_TOTAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
 fn download_semaphore() -> &'static tokio::sync::Semaphore {
     static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
@@ -2301,7 +2313,7 @@ fn async_stream_with_permit(
                 std::task::Poll::Ready(Some(item)) => {
                     self.idle
                         .as_mut()
-                        .reset(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
+                        .reset(tokio::time::Instant::now() + DOWNLOAD_IDLE_TIMEOUT);
                     if item.is_err() {
                         self.done = true;
                     }
@@ -2329,8 +2341,8 @@ fn async_stream_with_permit(
     Held {
         inner: tokio_util::io::ReaderStream::new(file),
         _permit: permit,
-        idle: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(120))),
-        total: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(30 * 60))),
+        idle: Box::pin(tokio::time::sleep(DOWNLOAD_IDLE_TIMEOUT)),
+        total: Box::pin(tokio::time::sleep(DOWNLOAD_TOTAL_TIMEOUT)),
         done: false,
     }
 }

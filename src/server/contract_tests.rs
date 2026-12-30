@@ -110,6 +110,15 @@ fn contract_fixture_matches_server() {
             + 2 * worst("portalSegment"), "{key}");
     }
     assert!(budget("resource") >= budget("signSubmit"));
+    // sign 下载：fixture 最坏值与服务端真源常量对齐，
+    // iOS signDownload 覆盖服务端流总上限（旧 1500 <
+    // 1800 未覆盖），resource 覆盖最长单请求。
+    assert_eq!(worst("signDownloadTotal"),
+        crate::server::api::DOWNLOAD_TOTAL_TIMEOUT.as_secs());
+    assert_eq!(worst("signDownloadIdle"),
+        crate::server::api::DOWNLOAD_IDLE_TIMEOUT.as_secs());
+    assert!(budget("signDownload") > worst("signDownloadTotal"));
+    assert!(budget("resource") >= budget("signDownload"));
     // refresh 上限与服务端校验同口径（api.rs refresh_profiles_inner）。
     assert_eq!(u64_at(&f, &["refreshCaps", "itemsMax"]), 20);
     assert_eq!(u64_at(&f, &["refreshCaps", "nameMaxChars"]), 64);
