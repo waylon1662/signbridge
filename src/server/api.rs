@@ -722,6 +722,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
             "backup": notices["backup"].clone(),
             "refreshFailures": notices["refreshFailures"].clone(),
             "notices": notices["messages"].clone(),
+            "serverTime": auth::now(),
         }))
         .into_response();
     };
@@ -795,6 +796,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         "backup": notices["backup"].clone(),
         "refreshFailures": notices["refreshFailures"].clone(),
         "notices": notices["messages"].clone(),
+        "serverTime": auth::now(),
     }))
     .into_response()
 }

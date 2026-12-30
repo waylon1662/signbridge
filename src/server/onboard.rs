@@ -598,6 +598,7 @@ async fn create_session(State(state): State<AppState>, headers: HeaderMap) -> Re
         "pairingWindowSecs": PAIRING_UPLOAD_WINDOW_SECS,
         "pairingCodeExpiresAt": created.expires_at - SESSION_TTL_SECS + PAIRING_UPLOAD_WINDOW_SECS,
         "expiresAt": created.expires_at,
+        "serverTime": auth::now(),
     }))
     .into_response()
 }

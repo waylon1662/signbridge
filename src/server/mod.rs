@@ -14,3 +14,6 @@ pub mod ops;
 pub mod scheduler;
 pub mod sideload;
 pub mod state;
+
+#[cfg(test)]
+mod contract_tests;
