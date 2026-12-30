@@ -2589,7 +2589,7 @@ mod tests {
         );
         // Expired stamps do not count.
         assert_eq!(
-            retry_after_from_stamps(&[0, 150, 190], 2, 600, 700),
+            retry_after_from_stamps(&[0, 150, 190], 2, 600, 800),
             None
         );
         // Degenerate parameters never produce a wait.

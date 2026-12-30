@@ -2222,15 +2222,28 @@ mod pairing_validation_tests {
         let err = validate_zip_budget(&mut archive).unwrap_err();
         assert!(err.to_string().contains("zip bomb"), "{err}");
 
-        // Declared total over budget (central-directory size
-        // patched, as a crafted package would present it).
-        let mut bytes = make_zip(&[("Payload/X.app/a", b"hello".to_vec())]);
-        let cd = bytes
+        // Declared total over budget (central-directory sizes
+        // patched, as a crafted package would present them;
+        // each entry stays under the per-entry cap so the
+        // total budget is what fires).
+        let mut bytes = make_zip(&[
+            ("Payload/X.app/a", b"hello".to_vec()),
+            ("Payload/X.app/b", b"world".to_vec()),
+        ]);
+        let declared = (IPA_TOTAL_UNCOMPRESSED_MAX / 2 + 1) as u32;
+        let mut patched = 0;
+        let mut from = 0;
+        while let Some(rel) = bytes[from..]
             .windows(4)
             .position(|w| w == b"PK\x01\x02")
-            .expect("central directory");
-        let declared = (IPA_TOTAL_UNCOMPRESSED_MAX + 1) as u32;
-        bytes[cd + 24..cd + 28].copy_from_slice(&declared.to_le_bytes());
+        {
+            let cd = from + rel;
+            bytes[cd + 24..cd + 28]
+                .copy_from_slice(&declared.to_le_bytes());
+            patched += 1;
+            from = cd + 4;
+        }
+        assert_eq!(patched, 2);
         let mut archive =
             zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let err = validate_zip_budget(&mut archive).unwrap_err();
