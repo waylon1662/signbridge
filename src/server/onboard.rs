@@ -60,7 +60,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use tracing::{info, warn};
 
-use crate::server::{api, auth, helper, sideload, state::AppState};
+use crate::server::{admin, api, auth, helper, sideload, state::AppState};
 
 pub(crate) const SESSION_TTL_SECS: i64 = 2 * 3600;
 pub(crate) const PAIRING_UPLOAD_WINDOW_SECS: i64 = 15 * 60;
@@ -1220,9 +1220,11 @@ struct PairingUploadAuth {
 /// Resolve the administrator credential on a pairing upload.
 /// A presented `X-Helper-Admin-Token` must verify — an invalid
 /// one fails closed instead of silently degrading to code-only.
-/// Without it, a portal login (built-in admin, trusted-proxy
-/// identity, or the management channel, exactly as
-/// `portal_logged_in` defines it) counts; anything else is
+/// Without it, only the strict built-in admin login counts
+/// (E-1, same口径 as SB-SRV-04): management-channel presence
+/// or a proxy identity is not an administrator credential, so
+/// a tailnet peer / rebound browser cannot confirm a recovery
+/// overwrite or mark a pairing verified. Anything else is
 /// code-only and can never overwrite a known device.
 async fn resolve_pairing_admin(
     state: &AppState,
@@ -1232,7 +1234,7 @@ async fn resolve_pairing_admin(
         let id = helper::require_helper_admin(state, headers).await?;
         return Ok(Some(PairingAdmin::HelperAdmin(id)));
     }
-    if auth::portal_logged_in(headers).await {
+    if admin::admin_logged_in(headers).await {
         return Ok(Some(PairingAdmin::Portal));
     }
     Ok(None)
@@ -1592,7 +1594,7 @@ async fn store_pairing(
             return api_error(
                 StatusCode::FORBIDDEN,
                 "pairing_recovery_admin_required",
-                "覆盖已登记设备需要管理员凭据（小助手管理员登录或门户登录），配对码不能覆盖",
+                "覆盖已登记设备需要管理员凭据（小助手管理员登录或管理员密码登录门户，仅管理通道/代理身份不够），配对码不能覆盖",
             );
         }
         match upload_auth
@@ -2411,7 +2413,7 @@ async fn confirm_pairing(
     Query(q): Query<TokenQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
+    if let Err(resp) = helper::require_strict_admin_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let admin = match resolve_pairing_admin(&state, &headers).await {
@@ -2420,7 +2422,7 @@ async fn confirm_pairing(
             return api_error(
                 StatusCode::UNAUTHORIZED,
                 "pairing_recovery_admin_required",
-                "确认配对登记需要管理员凭据（小助手管理员登录或门户登录）",
+                "确认配对登记需要管理员凭据（小助手管理员登录或管理员密码登录门户，仅管理通道/代理身份不够）",
             )
         }
         Err(resp) => return resp,
@@ -2837,7 +2839,7 @@ async fn register_team(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
+    if let Err(resp) = helper::require_strict_admin_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
@@ -3023,7 +3025,7 @@ async fn issue_token(
     Query(q): Query<TokenQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
+    if let Err(resp) = helper::require_strict_admin_or_helper_admin(&state, &headers).await {
         return resp;
     }
     let session = match require_session(&state, &headers, q.token.as_deref()).await {
@@ -3436,7 +3438,7 @@ async fn sign_sb(
     Query(q): Query<TokenQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = helper::require_portal_or_helper_admin(&state, &headers).await {
+    if let Err(resp) = helper::require_strict_admin_or_helper_admin(&state, &headers).await {
         return resp;
     }
     recover_signing_sessions(&state).await;

@@ -835,6 +835,16 @@ impl DbStorage {
         value: &str,
         timeout: Duration,
     ) -> Result<(), rootcause::Report> {
+        // Values are certs/keys/tokens/anisette state (KBs).
+        // An unbounded value would bloat the DB, the shared
+        // cache and every load() snapshot; cap it well above
+        // any legit payload.
+        if value.len() > MAX_STORAGE_VALUE_BYTES {
+            return Err(rootcause::report!(
+                "DbStorage store refused: value too large ({} bytes)",
+                value.len()
+            ));
+        }
         let started = std::time::Instant::now();
         let scoped = self.scoped_key(key);
         if is_revoked_marker_key(&scoped) {
@@ -1173,10 +1183,6 @@ impl DbStorage {
         }
     }
 
-    fn read_raw(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
-        self.read_raw_within(key, BLOCKING_TIMEOUT)
-    }
-
     /// read_raw bounded by the caller's remaining total budget
     /// (P2-7): the post-write verification read must not add a
     /// second full BLOCKING_TIMEOUT on top of the write phase.
@@ -1201,10 +1207,6 @@ impl DbStorage {
         .map_err(|e| rootcause::report!("DbStorage read failed: {}", e.describe()))
     }
 
-    fn read_through(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
-        let raw = self.read_raw(key)?;
-        Ok(raw.and_then(|v| decode_value(&self.crypto, key, &v)))
-    }
 }
 
 /// Total budget for one synchronous storage operation as seen by
@@ -1212,6 +1214,7 @@ impl DbStorage {
 /// caller thread blocks — bound the whole operation, not each
 /// phase. Write phase gets 60%, reconcile the remainder.
 const BLOCKING_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_STORAGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 fn write_phase_timeout(total: Duration) -> Duration {
     total.mul_f64(0.6)
 }
@@ -1868,14 +1871,29 @@ impl SideloadingStorage for DbStorage {
         // Cache miss: adopt any persisted quarantine marker
         // first (fail closed on marker read error), then verify
         // against the DB (another writer may have stored it
-        // after this instance loaded) before answering.
-        let adopted =
-            self.refresh_quarantine_from_marker(&scoped, BLOCKING_TIMEOUT)?;
+        // after this instance loaded) before answering. Both
+        // blocking reads share ONE total budget: this sync
+        // trait runs on an async worker thread (isideload
+        // calls it inside sign_app), so the worst-case worker
+        // stall is BLOCKING_TIMEOUT, not one timeout per phase.
+        let started = std::time::Instant::now();
+        let adopted = self.refresh_quarantine_from_marker(
+            &scoped,
+            BLOCKING_TIMEOUT.saturating_sub(started.elapsed()),
+        )?;
         let (version_before, generation_before) = {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             (cache.version_of(&scoped), cache.generation)
         };
-        match self.read_through(&scoped)? {
+        let remaining = BLOCKING_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(rootcause::report!(
+                "DbStorage retrieve budget exhausted"
+            ));
+        }
+        let raw = self.read_raw_within(&scoped, remaining)?;
+        let decoded = raw.and_then(|v| decode_value(&self.crypto, &scoped, &v));
+        match decoded {
             Some(v) => {
                 let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                 if cache.quarantine_blocks(&scoped, &v) {
@@ -1962,6 +1980,22 @@ mod tests {
     // pool's connection tasks run on the test runtime (as on the
     // multi-thread server runtime); a current-thread runtime
     // would deadlock against itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_storage_rejects_oversize_value() {
+        let _hook = test_hooks::HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        test_hooks::clear();
+        let prefix = unique_prefix("oversize");
+        let (_pool, storage) = test_storage(&prefix).await;
+        let big = "x".repeat(MAX_STORAGE_VALUE_BYTES + 1);
+        assert!(storage.store("k", &big).is_err());
+        assert_eq!(storage.retrieve("k").unwrap(), None);
+        // Normal values still round-trip.
+        storage.store("k", "small").unwrap();
+        assert_eq!(storage.retrieve("k").unwrap().as_deref(), Some("small"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn db_storage_write_semantics() {
         // Serialize with hook tests: the shared worker + global

@@ -1047,7 +1047,9 @@ async fn import_backup(
         .unwrap_or(false);
     let fail = |status: StatusCode, code: &str, message: String| -> Response {
         if wants_html {
-            (
+            // X-P3-1: the HTML 429 carries Retry-After too
+            // (the JSON path gets it from auth::api_error).
+            let mut resp = (
                 status,
                 Html(format!(
                     "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">\
@@ -1056,7 +1058,15 @@ async fn import_backup(
                     message.replace('<', "&lt;")
                 )),
             )
-                .into_response()
+                .into_response();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait = auth::take_rate_limit_retry_after()
+                    .unwrap_or(auth::BUSY_RETRY_AFTER_SECS);
+                if let Ok(value) = wait.to_string().parse() {
+                    resp.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+            }
+            resp
         } else {
             auth::api_error(status, code, message)
         }

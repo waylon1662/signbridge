@@ -40,10 +40,63 @@ use tracing::{info, warn};
 
 use crate::server::state::AppState;
 
+/// X-P3-1: the rate-limit layer records the remaining wait of
+/// its most recent rejection on this thread; `api_error` is the
+/// single outlet that turns a 429 into a `Retry-After` header
+/// (plus `retryAfterSecs` in the body for clients that do not
+/// read headers). Thread-local is sound here because every
+/// rejection path builds its 429 response synchronously, with
+/// no await between the limit check and `api_error`; the gate
+/// clears any stale note at request entry, and notes older
+/// than a few seconds are ignored.
+thread_local! {
+    static RATE_LIMIT_RETRY_AFTER: std::cell::Cell<Option<(std::time::Instant, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn note_rate_limit_rejection(wait_secs: u64) {
+    RATE_LIMIT_RETRY_AFTER.with(|cell| {
+        cell.set(Some((std::time::Instant::now(), wait_secs.max(1))));
+    });
+}
+
+pub fn clear_rate_limit_rejection() {
+    RATE_LIMIT_RETRY_AFTER.with(|cell| cell.set(None));
+}
+
+/// Consume the fresh rejection wait, if any.
+pub fn take_rate_limit_retry_after() -> Option<u64> {
+    RATE_LIMIT_RETRY_AFTER.with(|cell| {
+        let (at, wait) = cell.take()?;
+        (at.elapsed() <= std::time::Duration::from_secs(5)).then_some(wait)
+    })
+}
+
+/// Default hint for 429s that are not window rate limits
+/// (concurrency/queue-full): no exact wait is known.
+pub const BUSY_RETRY_AFTER_SECS: u64 = 30;
+
 pub fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let message = redact_sensitive(&message.into());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let wait = take_rate_limit_retry_after().unwrap_or(BUSY_RETRY_AFTER_SECS);
+        let mut resp = (
+            status,
+            Json(json!({ "error": {
+                "code": code,
+                "message": message,
+                "retryAfterSecs": wait,
+            } })),
+        )
+            .into_response();
+        if let Ok(value) = wait.to_string().parse() {
+            resp.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return resp;
+    }
     (
         status,
-        Json(json!({ "error": { "code": code, "message": redact_sensitive(&message.into()) } })),
+        Json(json!({ "error": { "code": code, "message": message } })),
     )
         .into_response()
 }
@@ -1458,6 +1511,57 @@ fn live_count(bucket: &Bucket, now_ts: i64, window_secs: i64) -> usize {
     bucket.stamps.iter().filter(|t| **t > cutoff).count()
 }
 
+/// Seconds until this bucket admits another attempt: the
+/// (count - max + 1)-th oldest live stamp must age out of the
+/// window. None when the bucket is under budget. Pure, so the
+/// wait math is table-testable.
+fn retry_after_from_stamps(
+    stamps: &[i64],
+    max: usize,
+    window_secs: i64,
+    now_ts: i64,
+) -> Option<u64> {
+    if max == 0 || window_secs <= 0 {
+        return None;
+    }
+    let cutoff = now_ts.saturating_sub(window_secs);
+    let mut live: Vec<i64> = stamps.iter().copied().filter(|t| *t > cutoff).collect();
+    if live.len() < max {
+        return None;
+    }
+    live.sort_unstable();
+    let target = live[live.len() - max];
+    let wait = target
+        .saturating_add(window_secs)
+        .saturating_sub(now_ts)
+        .clamp(1, window_secs);
+    Some(wait as u64)
+}
+
+/// Record the remaining wait for a rejection on `key` so the
+/// 429 outlet can emit Retry-After (X-P3-1). A rejection with
+/// no full bucket behind it (shard capacity) gets a bounded
+/// generic hint instead of the whole window.
+fn rejection_wait_for(
+    key: &str,
+    max: usize,
+    window_secs: i64,
+    now_ts: i64,
+) -> Option<u64> {
+    let (_, shard) = shard_for(key);
+    let map = shard.lock().unwrap_or_else(|p| p.into_inner());
+    map.get(key).and_then(|bucket| {
+        retry_after_from_stamps(&bucket.stamps, max, window_secs, now_ts)
+    })
+}
+
+fn note_rejection_for(key: &str, max: usize, window_secs: i64, now_ts: i64) {
+    let wait = rejection_wait_for(key, max, window_secs, now_ts);
+    note_rate_limit_rejection(
+        wait.unwrap_or_else(|| (window_secs.max(1) as u64).min(BUSY_RETRY_AFTER_SECS)),
+    );
+}
+
 /// Drop stamps/reservations past this bucket's own window.
 fn prune_bucket(bucket: &mut Bucket, now_ts: i64) {
     let cutoff = now_ts.saturating_sub(bucket.window_secs.max(1));
@@ -1526,8 +1630,23 @@ fn rate_limit_ok_at(
     // Read-only verdict first: a rejected attempt writes nothing
     // (no fresh empty bucket occupying capacity).
     match map.get(key) {
-        Some(bucket) if live_count(bucket, now_ts, window_secs) >= max => return false,
-        None if map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD => return false,
+        Some(bucket) if live_count(bucket, now_ts, window_secs) >= max => {
+            let wait = retry_after_from_stamps(
+                &bucket.stamps,
+                max,
+                window_secs,
+                now_ts,
+            )
+            .unwrap_or(BUSY_RETRY_AFTER_SECS);
+            drop(map);
+            note_rate_limit_rejection(wait);
+            return false;
+        }
+        None if map.len() >= RATE_LIMIT_MAX_KEYS_PER_SHARD => {
+            drop(map);
+            note_rate_limit_rejection(BUSY_RETRY_AFTER_SECS);
+            return false;
+        }
         _ => {}
     }
     let bucket = map.entry(key.to_string()).or_insert_with(|| Bucket::new(window_secs));
@@ -1606,19 +1725,36 @@ pub fn rate_limit_reserve_pair(
         );
     }
     let now_ts = now();
-    let mut guards = lock_all_rate_shards(now_ts);
-    let mut maps: Vec<&mut ShardMap> = guards.iter_mut().map(|g| &mut **g).collect();
-    rate_limit_reserve_pair_in(
-        &mut maps,
-        key_a,
-        max_a,
-        window_a,
-        key_b,
-        max_b,
-        window_b,
-        now_ts,
-        RATE_LIMIT_MAX_KEYS_PER_SHARD,
-    )
+    let admitted = {
+        let mut guards = lock_all_rate_shards(now_ts);
+        let mut maps: Vec<&mut ShardMap> =
+            guards.iter_mut().map(|g| &mut **g).collect();
+        rate_limit_reserve_pair_in(
+            &mut maps,
+            key_a,
+            max_a,
+            window_a,
+            key_b,
+            max_b,
+            window_b,
+            now_ts,
+            RATE_LIMIT_MAX_KEYS_PER_SHARD,
+        )
+    };
+    if !admitted {
+        // The wait is whichever rejecting bucket frees last;
+        // a bucket that did not reject contributes nothing.
+        let wait = [
+            rejection_wait_for(key_a, max_a, window_a, now_ts),
+            rejection_wait_for(key_b, max_b, window_b, now_ts),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(BUSY_RETRY_AFTER_SECS);
+        note_rate_limit_rejection(wait);
+    }
+    admitted
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1693,19 +1829,34 @@ pub fn rate_limit_ok_attempt_and_once_per(
         return false;
     }
     let now_ts = now();
-    let mut guards = lock_all_rate_shards(now_ts);
-    let mut maps: Vec<&mut ShardMap> = guards.iter_mut().map(|g| &mut **g).collect();
-    rate_limit_attempt_and_once_in(
-        &mut maps,
-        attempt_key,
-        attempt_max,
-        count_key,
-        once_key,
-        once_max,
-        window_secs,
-        now_ts,
-        RATE_LIMIT_MAX_KEYS_PER_SHARD,
-    )
+    let admitted = {
+        let mut guards = lock_all_rate_shards(now_ts);
+        let mut maps: Vec<&mut ShardMap> =
+            guards.iter_mut().map(|g| &mut **g).collect();
+        rate_limit_attempt_and_once_in(
+            &mut maps,
+            attempt_key,
+            attempt_max,
+            count_key,
+            once_key,
+            once_max,
+            window_secs,
+            now_ts,
+            RATE_LIMIT_MAX_KEYS_PER_SHARD,
+        )
+    };
+    if !admitted {
+        let wait = [
+            rejection_wait_for(attempt_key, attempt_max, window_secs, now_ts),
+            rejection_wait_for(count_key, once_max, window_secs, now_ts),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(BUSY_RETRY_AFTER_SECS);
+        note_rate_limit_rejection(wait);
+    }
+    admitted
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1825,7 +1976,7 @@ pub fn rate_limit_ok_once_per(
     let (count_idx, count_shard) = shard_for(count_key);
     let (once_idx, once_shard) = shard_for(once_key);
     let now_ts = now();
-    if count_idx == once_idx {
+    let admitted = if count_idx == once_idx {
         let mut map = count_shard.lock().unwrap_or_else(|p| p.into_inner());
         maybe_prune(count_idx, &mut map, now_ts);
         rate_limit_ok_once_per_in(
@@ -1869,7 +2020,11 @@ pub fn rate_limit_ok_once_per(
             now_ts,
             RATE_LIMIT_MAX_KEYS_PER_SHARD,
         )
+    };
+    if !admitted {
+        note_rejection_for(count_key, max, window_secs, now_ts);
     }
+    admitted
 }
 
 /// Core of `rate_limit_ok_once_per` over already-locked maps.
@@ -1985,12 +2140,23 @@ pub fn rate_limit_check(key: &str, max: usize, window_secs: i64) -> bool {
     let (idx, shard) = shard_for(key);
     let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
     maybe_prune(idx, &mut map, now_ts);
-    match map.get(key) {
+    let admitted = match map.get(key) {
         Some(bucket) => live_count(bucket, now_ts, window_secs) < max,
         // Unknown key on a saturated shard: fail closed rather than
         // evicting someone else's failure bucket.
         None => map.len() < RATE_LIMIT_MAX_KEYS_PER_SHARD,
+    };
+    if !admitted {
+        let wait = map
+            .get(key)
+            .and_then(|bucket| {
+                retry_after_from_stamps(&bucket.stamps, max, window_secs, now_ts)
+            })
+            .unwrap_or(BUSY_RETRY_AFTER_SECS);
+        drop(map);
+        note_rate_limit_rejection(wait);
     }
+    admitted
 }
 
 /// Reserve one attempt up front (counts immediately). Credential
@@ -2403,6 +2569,77 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("查询参数"), "{err}");
+    }
+
+    #[test]
+    fn retry_after_wait_math() {
+        // Under budget: no wait.
+        assert_eq!(retry_after_from_stamps(&[100], 2, 600, 200), None);
+        // Full: oldest stamp (100) leaves the 600s window at
+        // 700, so at 200 the wait is 500.
+        assert_eq!(
+            retry_after_from_stamps(&[100, 150], 2, 600, 200),
+            Some(500)
+        );
+        // Over-full (recorded failures): count-max+1 stamps
+        // must age out; the second-oldest governs.
+        assert_eq!(
+            retry_after_from_stamps(&[100, 150, 190], 2, 600, 200),
+            Some(550)
+        );
+        // Expired stamps do not count.
+        assert_eq!(
+            retry_after_from_stamps(&[0, 150, 190], 2, 600, 700),
+            None
+        );
+        // Degenerate parameters never produce a wait.
+        assert_eq!(retry_after_from_stamps(&[100], 0, 600, 200), None);
+        assert_eq!(retry_after_from_stamps(&[100], 1, 0, 200), None);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_429_carries_retry_after_header_and_body() {
+        let uniq = format!("test-retry-after-{}", std::process::id());
+        clear_rate_limit_rejection();
+        assert!(rate_limit_ok(&uniq, 1, 600));
+        assert!(!rate_limit_ok(&uniq, 1, 600));
+        let resp = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "太频繁",
+        );
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let header_wait: u64 = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("429 must carry Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // One stamp in a 600s window: wait is (just under) 600.
+        assert!((590..=600).contains(&header_wait), "{header_wait}");
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["error"]["retryAfterSecs"].as_u64(),
+            Some(header_wait)
+        );
+        // Consumed: a second unrelated 429 falls back to the
+        // busy hint, and non-429 errors carry no header.
+        let resp = api_error(StatusCode::TOO_MANY_REQUESTS, "upload_busy", "忙");
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            BUSY_RETRY_AFTER_SECS.to_string()
+        );
+        let resp = api_error(StatusCode::BAD_REQUEST, "bad_request", "x");
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
     }
 
     #[test]

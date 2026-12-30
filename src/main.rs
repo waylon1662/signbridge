@@ -1,5 +1,11 @@
 #[cfg(feature = "ssr")]
-#[tokio::main]
+// Worker floor above the 2C deployment's core count: the
+// sync DbStorage trait (isideload calls it inside sign_app)
+// can block its worker for up to its 10s total budget, and
+// portal signing is serialized — with only core-count
+// workers that stall would starve HTTP handling. Extra
+// workers are idle threads, not CPU.
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     use axum::Router;
     use leptos::prelude::*;

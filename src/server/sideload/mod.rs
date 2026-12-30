@@ -1273,13 +1273,22 @@ fn write_ipa_zip<W: Write + std::io::Seek>(app_path: &Path, out: W) -> anyhow::R
     Ok(())
 }
 
+/// Total uncompressed byte budget for one IPA, enforced on
+/// both sides: reading (declared zip sizes, before isideload
+/// extracts anything) and writing (bytes actually copied
+/// into the signed package). Input IPAs are capped at
+/// 512MB; a legit app bundle decompresses well under this,
+/// a zip bomb does not.
+pub const IPA_TOTAL_UNCOMPRESSED_MAX: u64 = 1536 * 1024 * 1024;
+const IPA_ENTRY_UNCOMPRESSED_MAX: u64 = 1024 * 1024 * 1024;
+
 fn add_to_zip<W: Write + std::io::Seek>(
     zip: &mut zip::ZipWriter<W>,
     dir: &Path,
     prefix: &str,
     root: &Path,
 ) -> anyhow::Result<()> {
-    add_to_zip_inner(zip, dir, prefix, root, 0, &mut 0usize)
+    add_to_zip_inner(zip, dir, prefix, root, 0, &mut 0usize, &mut 0u64)
 }
 
 fn add_to_zip_inner<W: Write + std::io::Seek>(
@@ -1289,6 +1298,7 @@ fn add_to_zip_inner<W: Write + std::io::Seek>(
     root: &Path,
     depth: usize,
     count: &mut usize,
+    total_bytes: &mut u64,
 ) -> anyhow::Result<()> {
     if depth > 32 {
         return Err(anyhow::anyhow!("app bundle nesting too deep"));
@@ -1352,12 +1362,28 @@ fn add_to_zip_inner<W: Write + std::io::Seek>(
         if file_type.is_dir() {
             zip.add_directory(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to add directory to IPA zip: {e}"))?;
-            add_to_zip_inner(zip, &path, &zip_path, root, depth + 1, count)?;
+            add_to_zip_inner(zip, &path, &zip_path, root, depth + 1, count, total_bytes)?;
         } else {
             zip.start_file(&zip_path, options)
                 .map_err(|e| anyhow::anyhow!("Failed to start file in IPA zip: {e}"))?;
             let mut file = std::fs::File::open(&path)?;
-            std::io::copy(&mut file, zip)?;
+            // Hard total budget while copying: a bundle that
+            // decompressed past the cap (or grew on disk since
+            // validation) must not fill the disk via the
+            // signed-package write either.
+            let remaining = IPA_TOTAL_UNCOMPRESSED_MAX
+                .saturating_sub(*total_bytes);
+            let copied = std::io::copy(
+                &mut std::io::Read::by_ref(&mut file).take(remaining + 1),
+                zip,
+            )?;
+            *total_bytes = total_bytes.saturating_add(copied);
+            if *total_bytes > IPA_TOTAL_UNCOMPRESSED_MAX {
+                return Err(anyhow::anyhow!(
+                    "app bundle total size exceeds {} bytes budget",
+                    IPA_TOTAL_UNCOMPRESSED_MAX
+                ));
+            }
         }
     }
     Ok(())
@@ -1373,6 +1399,64 @@ pub fn read_ipa_info(ipa_bytes: &[u8]) -> anyhow::Result<IpaInfo> {
     read_ipa_info_from(std::io::Cursor::new(ipa_bytes))
 }
 
+/// Validate only the zip byte budget (entry count, per-entry
+/// and total declared uncompressed size, overall ratio)
+/// without requiring an Info.plist. Sign paths call this
+/// before handing the package to isideload extraction, so a
+/// stored/re-signed IPA that never went through
+/// `read_ipa_info` is still budget-checked. Blocking file IO:
+/// call from spawn_blocking.
+pub fn validate_ipa_zip_budget_file(path: &Path) -> anyhow::Result<()> {
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .map_err(|e| anyhow::anyhow!("IPA is not a valid zip: {e}"))?;
+    validate_zip_budget(&mut archive)
+}
+
+fn validate_zip_budget<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> anyhow::Result<()> {
+    const MAX_ENTRIES: usize = 20_000;
+    if archive.len() > MAX_ENTRIES {
+        return Err(anyhow::anyhow!(
+            "IPA has too many entries ({} > {MAX_ENTRIES})",
+            archive.len()
+        ));
+    }
+    let mut total_uncompressed: u64 = 0;
+    let mut total_compressed: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| anyhow::anyhow!("zip entry {i}: {e}"))?;
+        if entry.size() > IPA_ENTRY_UNCOMPRESSED_MAX {
+            return Err(anyhow::anyhow!(
+                "IPA entry {} too large ({} bytes)",
+                entry.name(),
+                entry.size()
+            ));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        total_compressed =
+            total_compressed.saturating_add(entry.compressed_size());
+        if total_uncompressed > IPA_TOTAL_UNCOMPRESSED_MAX {
+            return Err(anyhow::anyhow!(
+                "IPA total uncompressed size exceeds {} bytes budget",
+                IPA_TOTAL_UNCOMPRESSED_MAX
+            ));
+        }
+    }
+    if total_uncompressed > 64 * 1024 * 1024
+        && total_uncompressed
+            > total_compressed.saturating_mul(100).max(64 * 1024 * 1024)
+    {
+        return Err(anyhow::anyhow!(
+            "IPA compression ratio looks like a zip bomb"
+        ));
+    }
+    Ok(())
+}
+
 pub fn read_ipa_info_file(path: &Path) -> anyhow::Result<IpaInfo> {
     let file = std::fs::File::open(path)?;
     read_ipa_info_from(std::io::BufReader::new(file))
@@ -1380,18 +1464,14 @@ pub fn read_ipa_info_file(path: &Path) -> anyhow::Result<IpaInfo> {
 
 fn read_ipa_info_from<R: std::io::Read + std::io::Seek>(reader: R) -> anyhow::Result<IpaInfo> {
     use std::io::Read;
-    const MAX_ENTRIES: usize = 20_000;
     const MAX_INFO_PLIST: u64 = 4 * 1024 * 1024;
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| anyhow::anyhow!("IPA is not a valid zip: {e}"))?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(anyhow::anyhow!(
-            "IPA has too many entries ({} > {MAX_ENTRIES})",
-            archive.len()
-        ));
-    }
 
-    // Find Payload/<Something>.app/Info.plist (only the top-level one).
+    // Total/entry byte budget before anything extracts the
+    // package (zip-bomb guard), then find the top-level
+    // Payload/<Something>.app/Info.plist.
+    validate_zip_budget(&mut archive)?;
     let info_name = {
         let mut found = None;
         for i in 0..archive.len() {
@@ -1510,6 +1590,13 @@ pub async fn install_ipa(
 ) -> anyhow::Result<String> {
     // Device tunnel first (no portal lock): an unreachable device
     // must not queue behind / block Apple-portal operations.
+    // Zip total-byte budget before extraction/signing.
+    {
+        let path = PathBuf::from(ipa_path);
+        tokio::task::spawn_blocking(move || validate_ipa_zip_budget_file(&path))
+            .await
+            .map_err(|e| anyhow::anyhow!("zip budget task panicked: {e}"))??;
+    }
     let pairing_bytes = crypto
         .decrypt_with_context(
             &crate::server::crypto::ctx_device_pairing(device_udid),
@@ -2108,6 +2195,52 @@ mod pairing_validation_tests {
         let bytes = plist_xml(&entries);
         assert!(validate_lockdown_pairing_bytes_for_udid(&bytes, FIXTURE_UDID).is_err());
         assert!(check_embedded_udid_matches(&bytes, FIXTURE_UDID).is_err());
+    }
+
+    fn make_zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn zip_budget_rejects_ratio_bomb_and_declared_oversize() {
+        // 80MB of zeros deflates to almost nothing: ratio bomb.
+        let bomb = make_zip(&[("Payload/X.app/big", vec![0u8; 80 * 1024 * 1024])]);
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(bomb)).unwrap();
+        let err = validate_zip_budget(&mut archive).unwrap_err();
+        assert!(err.to_string().contains("zip bomb"), "{err}");
+
+        // Declared total over budget (central-directory size
+        // patched, as a crafted package would present it).
+        let mut bytes = make_zip(&[("Payload/X.app/a", b"hello".to_vec())]);
+        let cd = bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory");
+        let declared = (IPA_TOTAL_UNCOMPRESSED_MAX + 1) as u32;
+        bytes[cd + 24..cd + 28].copy_from_slice(&declared.to_le_bytes());
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let err = validate_zip_budget(&mut archive).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+
+        // A normal small package passes.
+        let ok = make_zip(&[("Payload/X.app/a", b"hello".to_vec())]);
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(ok)).unwrap();
+        assert!(validate_zip_budget(&mut archive).is_ok());
     }
 
     #[test]

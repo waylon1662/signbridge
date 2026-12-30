@@ -189,6 +189,36 @@ pub(crate) async fn require_portal_or_helper_admin(
     require_helper_admin(state, headers).await.map(|_| ())
 }
 
+/// E-1 / SB-SRV-04 口径 for destructive onboard operations
+/// (recovery confirmation, pairing confirmation, team
+/// registration, device-token issue/rotate, sign-sb): the
+/// management channel or a proxy identity alone is NOT
+/// enough — a tailnet peer or rebound browser must not
+/// revoke tokens / overwrite pairings / trigger signing.
+/// Only the strict built-in admin login (cookie/Basic/header,
+/// exactly `admin_logged_in`) or a verified helper-admin
+/// token counts; the helper token is minted only after an
+/// admin-password login and is bound to the password hash,
+/// so it is the same trust root, not a weaker channel. A
+/// presented-but-invalid helper token fails closed instead
+/// of degrading to the cookie check.
+pub(crate) async fn require_strict_admin_or_helper_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if presented_token(headers).is_some() {
+        return require_helper_admin(state, headers).await.map(|_| ());
+    }
+    if admin::admin_logged_in(headers).await {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::UNAUTHORIZED,
+        "admin_login_required",
+        "这个操作需要先用管理员密码登录门户（仅管理通道/代理身份不够），或在小助手里用管理员密码登录",
+    ))
+}
+
 #[derive(Deserialize)]
 struct LoginRequest {
     password: String,

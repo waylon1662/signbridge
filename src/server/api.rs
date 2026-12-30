@@ -5685,6 +5685,19 @@ pub(crate) async fn sign_ipa_guarded(
     if cancelled() {
         return Err("sign_cancelled".to_string());
     }
+    // Zip total-byte budget before isideload extracts the
+    // package (stored/re-signed IPAs may never have passed
+    // read_ipa_info). Central-directory scan on a blocking
+    // thread, fail fast before account/portal work.
+    {
+        let path = ipa_path.clone();
+        tokio::task::spawn_blocking(move || {
+            sideload::validate_ipa_zip_budget_file(&path)
+        })
+        .await
+        .map_err(|e| format!("zip budget task panicked: {e}"))?
+        .map_err(|e| format!("ipa_zip_budget: {e}"))?;
+    }
     // Cache generation at sign start: a clear (revocation / device
     // registration) landing while this sign runs means the result
     // must not be committed into the fresh cache afterwards.

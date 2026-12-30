@@ -906,6 +906,9 @@ fn add_security_headers(resp: &mut Response, path: &str) {
 /// flood of slow requests cannot exhaust the process (30 minutes
 /// leaves room for a 512MB upload on a slow link).
 pub async fn gate(req: Request, next: Next) -> Response {
+    // X-P3-1: a rejection note left by an earlier request on
+    // this thread must never decorate this request's 429.
+    auth::clear_rate_limit_rejection();
     static SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     let semaphore = SEMAPHORE
@@ -948,6 +951,21 @@ pub async fn gate(req: Request, next: Next) -> Response {
 /// a rebound browser must not revoke certs / delete accounts).
 /// Read-only functions keep the portal-login gate.
 fn requires_strict_admin(path: &str) -> bool {
+    // E-1: destructive onboard steps get the same strict
+    //口径 at the gate. Requests carrying a helper-admin token
+    // are gate-exempt (is_exempt) and the handler verifies the
+    // token; what reaches this check is the browser wizard,
+    // where management-channel / proxy identity alone must not
+    // confirm pairings, rotate tokens or trigger signing.
+    if matches!(
+        path,
+        "/onboard/api/pairing/confirm"
+            | "/onboard/api/register-team"
+            | "/onboard/api/device-token"
+            | "/onboard/api/sign-sb"
+    ) {
+        return true;
+    }
     let Some(name) = path.strip_prefix("/api/") else {
         return false;
     };
@@ -985,17 +1003,105 @@ fn requires_strict_admin(path: &str) -> bool {
     )
 }
 
-/// SB-SRV-14 body caps enforced in the gate, before Leptos
-/// materializes the server-function body: install_ipa carries a
-/// base64 IPA (<=700MB encoded), every other server function is
-/// small JSON. Returns the cap for a path, if any.
-fn server_fn_body_cap(path: &str) -> Option<u64> {
+
+/// SB-SRV-14 upload budget enforced in the gate, before any
+/// handler/extractor materializes or streams the body: per
+/// upload class a body cap (declared length checked here,
+/// chunked bodies still bounded by the route DefaultBodyLimit
+/// while reading) and a concurrency cap, plus one global
+/// in-flight declared-byte budget across all classes so
+/// parallel large uploads cannot jointly exhaust memory/disk
+/// (install_ipa bodies are materialized base64; /sign streams
+/// to disk but reserves the same resource pool). A chunked
+/// upload with no declared length reserves its full class
+/// cap. Returns (class, cap_bytes, concurrency).
+fn upload_budget(path: &str) -> Option<(&'static str, u64, usize)> {
+    const MB: u64 = 1024 * 1024;
     if path.starts_with("/api/install_ipa") {
-        Some(720 * 1024 * 1024)
-    } else if path.starts_with("/api/") {
-        Some(1024 * 1024)
+        Some(("install_ipa", 720 * MB, 2))
+    } else if path == "/sign" {
+        Some(("sign", 512 * MB, 4))
+    } else if path == "/admin/backup/import" {
+        Some(("backup_import", 101 * MB, 1))
+    } else if path == "/onboard/api/pairing" {
+        Some(("pairing", MB + 4096, 8))
+    } else if path == "/device/pairing" {
+        Some(("device_pairing", 2 * MB, 8))
     } else {
         None
+    }
+}
+
+/// Global in-flight upload byte budget (declared lengths).
+/// Sized for the 2C4G deployment: two install_ipa bodies
+/// (2 x 720MB) fit, a third large upload waits for a 429
+/// instead of pushing the process into OOM.
+const UPLOAD_BYTE_BUDGET: u64 = 1536 * 1024 * 1024;
+
+fn upload_bytes_inflight() -> &'static std::sync::atomic::AtomicU64 {
+    static INFLIGHT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    &INFLIGHT
+}
+
+/// Reserve `bytes` against the global budget; None when it
+/// would exceed it. The guard releases on drop (response
+/// built / request finished / cancelled).
+struct UploadByteGuard(u64);
+impl Drop for UploadByteGuard {
+    fn drop(&mut self) {
+        upload_bytes_inflight()
+            .fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn reserve_upload_bytes(bytes: u64) -> Option<UploadByteGuard> {
+    let inflight = upload_bytes_inflight();
+    let mut current = inflight.load(std::sync::atomic::Ordering::SeqCst);
+    loop {
+        if current.saturating_add(bytes) > UPLOAD_BYTE_BUDGET {
+            return None;
+        }
+        match inflight.compare_exchange_weak(
+            current,
+            current + bytes,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        ) {
+            Ok(_) => return Some(UploadByteGuard(bytes)),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn upload_class_semaphore(class: &str, concurrency: usize) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SEMS: OnceLock<Mutex<std::collections::HashMap<&'static str, std::sync::Arc<tokio::sync::Semaphore>>>> =
+        OnceLock::new();
+    let sems = SEMS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = sems.lock().unwrap_or_else(|p| p.into_inner());
+    // Class names come from the fixed upload_budget table.
+    let key: &'static str = match class {
+        "install_ipa" => "install_ipa",
+        "sign" => "sign",
+        "backup_import" => "backup_import",
+        "pairing" => "pairing",
+        _ => "device_pairing",
+    };
+    guard
+        .entry(key)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency)))
+        .clone()
+}
+
+/// Small-body cap for every non-upload mutating request:
+/// server functions keep 1MB, everything else (helper /
+/// onboard / device JSON, login forms) 2MB — the gate buffers
+/// with a hard limit so chunked bodies cannot materialize
+/// hundreds of MB in an extractor that has no route limit.
+fn small_body_cap(path: &str) -> u64 {
+    if path.starts_with("/api/") {
+        1024 * 1024
+    } else {
+        2 * 1024 * 1024
     }
 }
 
@@ -1057,65 +1163,80 @@ async fn gate_inner(mut req: Request, next: Next) -> Response {
                 "请求来源校验失败，请从门户页面操作",
             );
         }
-        // SB-SRV-14: reject oversized server-function bodies
-        // before Leptos materializes them, and cap install
-        // upload concurrency in the gate (the in-handler
-        // semaphore ran only after the body was already in
-        // memory).
-        let _install_permit = if path.starts_with("/api/install_ipa") {
-            static INSTALL_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-                OnceLock::new();
-            let sem = INSTALL_SEM
-                .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
-                .clone();
-            match sem.try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
+        // SB-SRV-14: upload concurrency + body budget in the
+        // gate, before any handler materializes/streams the
+        // body (in-handler semaphores ran only after the body
+        // was already in memory / on disk).
+        let declared_len = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let has_body_method = !matches!(
+            *req.method(),
+            axum::http::Method::GET
+                | axum::http::Method::HEAD
+                | axum::http::Method::OPTIONS
+        );
+        let mut _upload_permit = None;
+        let mut _upload_bytes = None;
+        if has_body_method {
+            if let Some((class, cap, concurrency)) = upload_budget(&path) {
+                if declared_len.map(|len| len > cap).unwrap_or(false) {
                     return auth::api_error(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "upload_busy",
-                        "同时上传的安装包太多，等当前上传完成再试",
-                    )
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "body_too_large",
+                        "请求体太大，已拒绝",
+                    );
                 }
-            }
-        } else {
-            None
-        };
-        if let Some(cap) = server_fn_body_cap(&path) {
-            let declared = req
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            if declared.map(|len| len > cap).unwrap_or(false) {
-                return auth::api_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "body_too_large",
-                    "请求体太大，已拒绝",
-                );
-            }
-            // Chunked bodies carry no Content-Length, so the
-            // check above cannot see them; the router-wide
-            // DefaultBodyLimit (720MB, sized for install_ipa)
-            // would let a small JSON function materialize
-            // hundreds of MB. For the small per-function cap,
-            // buffer with a hard limit here (<=1MB) and hand
-            // the handler the buffered body. install_ipa keeps
-            // the Content-Length check + router limit +
-            // concurrency semaphore; buffering it here would
-            // defeat streaming.
-            let small_cap = cap <= 1024 * 1024;
-            let has_body_method = !matches!(
-                *req.method(),
-                axum::http::Method::GET
-                    | axum::http::Method::HEAD
-                    | axum::http::Method::OPTIONS
-            );
-            if small_cap && has_body_method {
+                // Concurrency first, then the global byte
+                // budget; both held until the response is
+                // built. Chunked (no declared length) reserves
+                // the full class cap — the route limit still
+                // bounds the actual read.
+                match upload_class_semaphore(class, concurrency)
+                    .try_acquire_owned()
+                {
+                    Ok(permit) => _upload_permit = Some(permit),
+                    Err(_) => {
+                        return auth::api_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "upload_busy",
+                            "同时上传的请求太多，等当前上传完成再试",
+                        )
+                    }
+                }
+                match reserve_upload_bytes(declared_len.unwrap_or(cap)) {
+                    Some(guard) => _upload_bytes = Some(guard),
+                    None => {
+                        return auth::api_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "upload_busy",
+                            "同时上传的总量太大，等当前上传完成再试",
+                        )
+                    }
+                }
+            } else {
+                // Non-upload mutation: small JSON/form body.
+                // Declared length checked, then buffered with
+                // a hard cap so a chunked body cannot
+                // materialize unbounded in an extractor with
+                // no route limit of its own.
+                let cap = small_body_cap(&path);
+                if declared_len.map(|len| len > cap).unwrap_or(false) {
+                    return auth::api_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "body_too_large",
+                        "请求体太大，已拒绝",
+                    );
+                }
                 let (parts, body) = req.into_parts();
                 match axum::body::to_bytes(body, cap as usize).await {
                     Ok(bytes) => {
-                        req = Request::from_parts(parts, axum::body::Body::from(bytes));
+                        req = Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        );
                     }
                     Err(_) => {
                         return auth::api_error(
@@ -1257,11 +1378,18 @@ async fn login_submit(headers: HeaderMap, Form(form): Form<LoginForm>) -> Respon
     if !password_recently_verified(&form.password)
         && !auth::rate_limit_reserve(&bucket, 10, 600)
     {
-        return (
+        // X-P3-1: HTML 429 carries Retry-After too.
+        let wait = auth::take_rate_limit_retry_after()
+            .unwrap_or(auth::BUSY_RETRY_AFTER_SECS);
+        let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             page("SignBridge-签名门户", "<p class=\"err\">尝试太多次，请稍后再试 / Too many attempts</p>"),
         )
             .into_response();
+        if let Ok(value) = wait.to_string().parse() {
+            resp.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return resp;
     }
     if !verify_password_async(&form.password).await {
         return Redirect::to("/login?error=1").into_response();
@@ -1409,9 +1537,60 @@ mod tests {
         assert!(!requires_strict_admin("/api/list_devices123456789"));
         assert!(!requires_strict_admin("/api/delete_appx123"));
         assert!(!requires_strict_admin("/status"));
-        assert_eq!(server_fn_body_cap("/api/install_ipa"), Some(720 * 1024 * 1024));
-        assert_eq!(server_fn_body_cap("/api/list_devices"), Some(1024 * 1024));
-        assert_eq!(server_fn_body_cap("/status"), None);
+        // E-1: destructive onboard steps are strict at the
+        // gate too; read-only wizard steps are not.
+        for path in [
+            "/onboard/api/pairing/confirm",
+            "/onboard/api/register-team",
+            "/onboard/api/device-token",
+            "/onboard/api/sign-sb",
+        ] {
+            assert!(requires_strict_admin(path), "{path}");
+        }
+        assert!(!requires_strict_admin("/onboard/api/state"));
+        assert!(!requires_strict_admin("/onboard/api/cert-status"));
+        assert!(!requires_strict_admin("/onboard/api/sessions"));
+    }
+
+    #[test]
+    fn upload_budget_table_and_byte_reservation() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(
+            upload_budget("/api/install_ipa123"),
+            Some(("install_ipa", 720 * MB, 2))
+        );
+        assert_eq!(upload_budget("/sign"), Some(("sign", 512 * MB, 4)));
+        assert_eq!(
+            upload_budget("/admin/backup/import"),
+            Some(("backup_import", 101 * MB, 1))
+        );
+        assert_eq!(
+            upload_budget("/onboard/api/pairing"),
+            Some(("pairing", MB + 4096, 8))
+        );
+        assert_eq!(
+            upload_budget("/device/pairing"),
+            Some(("device_pairing", 2 * MB, 8))
+        );
+        // Lookalikes are not upload classes.
+        assert_eq!(upload_budget("/sign/abc"), None);
+        assert_eq!(upload_budget("/onboard/api/pairing/confirm"), None);
+        assert_eq!(small_body_cap("/api/list_devices"), MB);
+        assert_eq!(small_body_cap("/helper/api/login"), 2 * MB);
+        // Global byte budget: reserve/release accounting.
+        // (Other tests do not reserve, so the counter is ours.)
+        let before = upload_bytes_inflight()
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let guard = reserve_upload_bytes(UPLOAD_BYTE_BUDGET - before)
+            .expect("full remaining budget reservable");
+        assert!(reserve_upload_bytes(1).is_none(), "over budget refused");
+        drop(guard);
+        assert_eq!(
+            upload_bytes_inflight()
+                .load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "drop releases the reservation"
+        );
     }
 
     #[test]
