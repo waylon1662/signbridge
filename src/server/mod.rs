@@ -8,6 +8,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod helper;
+pub mod helper_admin;
 pub mod mdns;
 pub mod onboard;
 pub mod ops;

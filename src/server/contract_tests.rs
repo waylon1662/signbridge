@@ -155,7 +155,9 @@ fn contract_fixture_matches_server() {
     // 错误码全集：源码提取 == fixture errorCodes（legacy
     // 是子集口径的旧码清单，不参与全集比对）。
     let mut extracted = BTreeSet::new();
-    for (src, gate) in [(helper_src, false), (api_src, false),
+    for (src, gate) in [(helper_src, false),
+                        (include_str!("helper_admin.rs"), false),
+                        (api_src, false),
                         (onboard_src, false),
                         (include_str!("auth.rs"), false),
                         (include_str!("ops.rs"), true),
