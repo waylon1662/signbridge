@@ -364,8 +364,6 @@ async fn admin_change_password(headers: HeaderMap, body: axum::body::Bytes) -> R
             StatusCode::BAD_REQUEST, "bad_request", "密码太长"),
         Err(admin::ChangePasswordError::RateLimited) => api_error(
             StatusCode::TOO_MANY_REQUESTS, "rate_limited", "尝试太多次，请稍后再试"),
-        Err(admin::ChangePasswordError::Busy) => api_error(
-            StatusCode::SERVICE_UNAVAILABLE, "server_busy", "服务器忙，请稍后再试"),
         Err(admin::ChangePasswordError::Io) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR, "internal", "改密失败，服务器写不进密码文件"),
     }

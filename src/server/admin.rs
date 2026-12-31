@@ -1494,11 +1494,6 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
     // sequence: two concurrent changes must not both verify the old
     // password and silently overwrite each other (first reporting
     // success for a password that is no longer in force).
-    fn change_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
     let _change_guard = change_lock().lock().await;
     let bucket = format!("admin-change:{}", auth::client_ip(&headers));
     if !password_recently_verified(&form.current)
@@ -1560,7 +1555,6 @@ pub enum ChangePasswordError {
     SameAsCurrent,
     TooLong,
     RateLimited,
-    Busy,
     Io,
 }
 
@@ -1574,7 +1568,7 @@ pub async fn change_password(
     new: &str,
     bucket: &str,
 ) -> Result<(), ChangePasswordError> {
-    if current.len() > MAX_ADMIN_PASSWORD_LEN || new.len() > MAX_ADMIN_PASSWORD_LEN {
+    if current.len() > 1024 || new.len() > 1024 {
         return Err(ChangePasswordError::TooLong);
     }
     if new.chars().count() < MIN_NEW_PASSWORD_LEN {
@@ -1584,26 +1578,11 @@ pub async fn change_password(
         return Err(ChangePasswordError::SameAsCurrent);
     }
     let _guard = change_lock().lock().await;
-    let reservation = if password_recently_verified(current) {
-        None
-    } else {
-        match auth::rate_limit_reserve_token(bucket, 10, 600) {
-            Some(id) => Some(id),
-            None => return Err(ChangePasswordError::RateLimited),
-        }
-    };
-    match verify_password_async(current).await {
-        Ok(true) => {}
-        Ok(false) => return Err(ChangePasswordError::WrongCurrent),
-        Err(_) => {
-            if let Some(id) = reservation {
-                auth::rate_limit_refund(bucket, id);
-            }
-            return Err(ChangePasswordError::Busy);
-        }
+    if !password_recently_verified(current) && !auth::rate_limit_reserve(bucket, 10, 600) {
+        return Err(ChangePasswordError::RateLimited);
     }
-    if let Some(id) = reservation {
-        auth::rate_limit_refund(bucket, id);
+    if !verify_password_async(current).await {
+        return Err(ChangePasswordError::WrongCurrent);
     }
     let new_owned = new.to_string();
     let hash_line = tokio::task::spawn_blocking(move || make_hash_line(&new_owned))
