@@ -13,7 +13,7 @@
 //!   GET  /helper/api/admin/apps       应用（?deviceId= 可选过滤）
 //!   GET  /helper/api/admin/jobs       续签队列（?limit=，封顶 100）
 //!   GET  /helper/api/admin/logs       续签日志（任务终局/失败明细）
-//!   GET  /helper/api/admin/settings   设置摘要（不下发本地路径）
+//!   GET  /helper/api/admin/settings   设置摘要（与门户设置页同八项，只读）
 //! P1 操作（令牌即可）：
 //!   POST /helper/api/admin/apps/{id}/refresh            续签单个应用
 //!   POST /helper/api/admin/devices/{id}/refresh         续签整台设备
@@ -548,9 +548,15 @@ async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Resp
         "mustChangePassword": admin::must_change_password(),
         "transport": ops::transport_mode(&state.db).await,
         "anisetteUrl": state.anisette_url.read().await.clone(),
+        "bind": cfg.server.bind,
+        "logLevel": cfg.server.log_level,
+        "databasePath": cfg.storage.database_path,
+        "ipaDir": cfg.storage.ipa_dir,
         "intervalHours": cfg.scheduler.interval_hours,
         "refreshWindowDays": cfg.scheduler.refresh_window_days,
+        "workerThreads": cfg.scheduler.worker_threads,
         "mdnsEnabled": cfg.discovery.mdns_enabled,
+        "mdnsInterface": cfg.discovery.mdns_interface,
         "version": ops::version_info(),
         "serverTime": auth::now(),
     }))
