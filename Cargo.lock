@@ -2215,6 +2215,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "console_error_panic_hook",
+ "flate2",
  "futures-core",
  "futures-util",
  "hex",

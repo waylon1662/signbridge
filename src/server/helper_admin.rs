@@ -20,6 +20,14 @@
 //!   POST /helper/api/admin/apps/{id}/refresh-enabled    {enabled}
 //!   POST /helper/api/admin/devices/{id}/ip              {ip}
 //!   POST /helper/api/admin/settings/anisette            {url}
+//! P2 补齐（令牌即可，配对导出/导入另加密码复核）：
+//!   GET  /helper/api/admin/certificates[?accountId=]  单张证书列表
+//!   POST /helper/api/admin/accounts/{id}/primary       切换主 ID
+//!   POST /helper/api/admin/devices/{id}/pairing/export {adminPassword}
+//!   POST /helper/api/admin/devices/{id}/pairing/import {adminPassword}
+//!   POST /helper/api/admin/devices/{id}/sync           同步已装应用
+//!   POST /helper/api/admin/devices/{id}/install-ipa    multipart 任意 IPA
+//!   GET  /helper/api/admin/apps/{id}/icon              IPA 图标 PNG
 //! 破坏性操作（令牌 + 管理员密码复核，body 带 adminPassword）：
 //!   POST /helper/api/admin/devices/{id}/delete
 //!   POST /helper/api/admin/accounts/{id}/delete
@@ -40,22 +48,26 @@
 //! 同口径下发完整值供 Helper 精确匹配（界面只显示尾号）。
 
 use axum::{
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use base64::prelude::*;
+use isideload::dev::certificates::CertificatesApi;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 
 use crate::server::{
-    admin, api, auth, db, helper, ops, scheduler, sideload,
+    admin, api, auth, crypto, db, helper, onboard, ops, scheduler, sideload,
     state::{AppState, JobKind, JobRequest},
 };
 
 const CERT_LIFETIME_SECS: i64 = 7 * 86400;
+/// 任意 IPA 上传上限，与门户 install_ipa / 客户端 /sign 同口径。
+const IPA_UPLOAD_LIMIT: usize = 512 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -81,6 +93,29 @@ pub fn router(state: AppState) -> Router {
             "/helper/api/admin/devices/{id}/revoke-token",
             post(revoke_device_token),
         )
+        .route("/helper/api/admin/certificates", get(admin_certificates))
+        .route(
+            "/helper/api/admin/accounts/{id}/primary",
+            post(admin_switch_primary),
+        )
+        .route(
+            "/helper/api/admin/devices/{id}/pairing/export",
+            post(admin_pairing_export),
+        )
+        .route(
+            "/helper/api/admin/devices/{id}/pairing/import",
+            post(admin_pairing_import).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route(
+            "/helper/api/admin/devices/{id}/sync",
+            post(admin_device_sync),
+        )
+        .route(
+            "/helper/api/admin/devices/{id}/install-ipa",
+            post(admin_install_ipa)
+                .layer(DefaultBodyLimit::max(IPA_UPLOAD_LIMIT + 1024 * 1024)),
+        )
+        .route("/helper/api/admin/apps/{id}/icon", get(admin_app_icon))
         .with_state(state)
 }
 
@@ -1056,6 +1091,1613 @@ async fn revoke_device_token(
     }
 }
 
+// ---------------------------------------------------------------------------
+// P2 补齐：证书 / 主 ID / 配对导出导入 / 同步 / 任意 IPA / 图标
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CertificatesQuery {
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+/// GET /helper/api/admin/certificates[?accountId=] — 单张证书列表
+/// （序列号/到期/状态/机器名），默认主 ID。只读 Apple 门户，走
+/// portal 串行锁；不回证书内容/私钥（cert_content 不外露）。
+async fn admin_certificates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CertificatesQuery>,
+) -> Response {
+    let token_id = match helper::require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if !auth::rate_limit_ok(&format!("certificates:helper:{token_id}"), 10, 60) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "查询证书太频繁，稍后再试",
+        );
+    }
+    // 目标账号：指定 accountId 或主 ID；会话缺失明说，不装没账号。
+    let row = match q.account_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(id) => match db::list_accounts(&state.db).await {
+            Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+                Some(row) => row,
+                None => return not_found("账号"),
+            },
+            Err(e) => {
+                return internal(e)
+            }
+        },
+        None => match api::primary_account_row(&state).await {
+            Some(row) => row,
+            None => {
+                return Json(json!({
+                    "loggedIn": false,
+                    "certCount": Value::Null,
+                    "certLimit": Value::Null,
+                    "certificates": [],
+                }))
+                .into_response()
+            }
+        },
+    };
+    let encrypted_spd: Option<Vec<u8>> = match sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT session_blob FROM apple_accounts WHERE id = ?",
+    )
+    .bind(&row.id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(v) => v.flatten().filter(|b| !b.is_empty()),
+        Err(e) => return internal(e),
+    };
+    let Some(encrypted_spd) = encrypted_spd else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "session_missing",
+            "这个账号的登录会话已丢失，请重新登录 Apple ID",
+        );
+    };
+    let _portal_guard = match auth::acquire_portal_lock().await {
+        Ok(guard) => guard,
+        Err(_) => return auth::portal_busy_response(),
+    };
+    let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let team = match api::fetch_team(&mut dev_session, &row).await {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    // 免费团队证书上限口径与 onboard cert-status 一致。
+    let cert_limit = match team.r#type.as_deref() {
+        Some(t)
+            if t.to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|token| token == "free") =>
+        {
+            Some(api::FREE_TEAM_CERT_LIMIT)
+        }
+        _ => None,
+    };
+    let certs = match dev_session.list_ios_certs(&team).await {
+        Ok(certs) => certs,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "internal",
+                format!("查询证书失败：{e}"),
+            )
+        }
+    };
+    let now = auth::now();
+    let certificates: Vec<Value> = certs
+        .iter()
+        .map(|cert| {
+            let expires_at = cert.expiration_date.map(|d| {
+                let st: std::time::SystemTime = d.into();
+                let dt: chrono::DateTime<chrono::Utc> = st.into();
+                dt.timestamp()
+            });
+            json!({
+                "name": cert.name,
+                "certificateId": cert.certificate_id,
+                "serialNumber": cert.serial_number,
+                "machineName": cert.machine_name,
+                "platform": cert.certificate_platform,
+                "status": cert.status,
+                "expiresAt": expires_at,
+                "remainingSecs": expires_at.map(|at| at - now),
+            })
+        })
+        .collect();
+    Json(json!({
+        "loggedIn": true,
+        "accountId": row.id,
+        "appleId": auth::mask_email(&row.apple_id),
+        "teamId": team.team_id,
+        "teamName": team.name,
+        "certCount": certificates.len(),
+        "certLimit": cert_limit,
+        "certificates": certificates,
+    }))
+    .into_response()
+}
+
+/// POST /helper/api/admin/accounts/{id}/primary — 切换主 ID。
+/// 门户没有这个操作（is_primary 以前只能靠首登/删号晋升），这里
+/// 补上：签名进行中拒绝（在跑的任务按旧主 ID 读的账号），切换后
+/// 清证书/门户缓存，免得 status 还报旧账号的证书数。
+async fn admin_switch_primary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let row = match db::list_accounts(&state.db).await {
+        Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+            Some(row) => row,
+            None => return not_found("账号"),
+        },
+        Err(e) => return internal(e),
+    };
+    // 向导签名与门户操作在本基线持 portal 锁：拿不到锁即有人在
+    // 签名/刷新，拒绝切换；守卫持有到事务提交后。
+    let _portal_guard = match auth::try_acquire_portal_lock() {
+        Some(guard) => guard,
+        None => {
+            return api_error(
+                StatusCode::CONFLICT,
+                "portal_busy",
+                "正在签名/刷新，等任务结束再切换主 ID",
+            )
+        }
+    };
+    if api::active_sign_jobs() > 0 {
+        return api_error(
+            StatusCode::CONFLICT,
+            "sign_in_progress",
+            "正在签名，等签名结束再切换主 ID",
+        );
+    }
+    {
+        let logins = state.pending_logins.lock().await;
+        if logins
+            .values()
+            .any(|pending| pending.apple_id.eq_ignore_ascii_case(&row.apple_id))
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                "login_in_progress",
+                "这个账号正在登录，等登录结束或取消后再切换",
+            );
+        }
+    }
+    // 两步更新同一事务：任何时刻至多一个主 ID，失败全回滚。
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(e) => return internal(e),
+    };
+    let write_result: Result<u64, sqlx::Error> = async {
+        sqlx::query("UPDATE apple_accounts SET is_primary = 0 WHERE is_primary != 0")
+            .execute(&mut *tx)
+            .await?;
+        let updated = sqlx::query("UPDATE apple_accounts SET is_primary = 1 WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        Ok(updated.rows_affected())
+    }
+    .await;
+    match write_result {
+        Ok(1) => {
+            if let Err(e) = tx.commit().await {
+                return internal(e);
+            }
+        }
+        Ok(_) => {
+            let _ = tx.rollback().await;
+            return not_found("账号");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return internal(e);
+        }
+    }
+    onboard::clear_cert_cache();
+    api::clear_portal_caches(&state);
+    tracing::info!(
+        "Primary Apple ID switched to {} via helper",
+        auth::mask_email(&row.apple_id)
+    );
+    Json(json!({
+        "ok": true,
+        "accountId": row.id,
+        "appleId": auth::mask_email(&row.apple_id),
+        "isPrimary": true,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingExportRequest {
+    #[serde(default)]
+    admin_password: Option<String>,
+    #[serde(default)]
+    pairing_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingImportRequest {
+    #[serde(default)]
+    admin_password: Option<String>,
+    #[serde(default)]
+    pairing_base64: Option<String>,
+    #[serde(default)]
+    pairing_type: Option<String>,
+}
+
+fn pairing_file_name(udid: &str, pairing_type: &str) -> String {
+    format!("pairing-{pairing_type}-{}.plist", auth::mask_tail(udid))
+}
+
+/// 解密一份 device_pairings 行：AAD 上下文按入库时的 UDID 拼写绑，
+/// 大小写变体行先按行内拼写试、再按大写归一试。
+fn decrypt_pairing_row(
+    state: &AppState,
+    stored_udid: &str,
+    pairing_type: &str,
+    blob: &[u8],
+) -> Option<Vec<u8>> {
+    state
+        .crypto
+        .decrypt_with_context(&crypto::ctx_pairing(stored_udid, pairing_type), blob)
+        .ok()
+        .or_else(|| {
+            state
+                .crypto
+                .decrypt_with_context(
+                    &crypto::ctx_pairing(&stored_udid.to_uppercase(), pairing_type),
+                    blob,
+                )
+                .ok()
+        })
+}
+
+/// POST /helper/api/admin/devices/{id}/pairing/export — 导出配对。
+/// 配对文件含设备私钥：helper 令牌之外再验管理员密码（限流），
+/// 响应 no-store。不指定 pairingType 时两份都给（pairings 数组），
+/// 顶层 pairingBase64 为 rppairing（没有则 lockdown）。
+async fn admin_pairing_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let token_id = match helper::require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let req: PairingExportRequest = if body.is_empty() {
+        PairingExportRequest {
+            admin_password: None,
+            pairing_type: None,
+        }
+    } else {
+        match parse_body(&body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    };
+    if let Err(resp) = require_password_recheck(&token_id, &headers, req.admin_password.as_deref()).await {
+        return resp;
+    }
+    let want_type = match req.pairing_type.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(t @ ("lockdown" | "rppairing")) => Some(t.to_string()),
+        Some(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "pairingType 只能是 lockdown 或 rppairing",
+            )
+        }
+    };
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(device)) => device,
+        Ok(None) => return not_found("设备"),
+        Err(e) => return internal(e),
+    };
+    let rows = match sqlx::query(
+        "SELECT udid, pairing_type, pairing_blob, updated_at FROM device_pairings \
+         WHERE upper(udid) = upper(?) ORDER BY pairing_type",
+    )
+    .bind(&device.udid)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return internal(e),
+    };
+    let mut pairings: Vec<Value> = Vec::new();
+    for row in &rows {
+        let pairing_type: String = row.get("pairing_type");
+        if want_type.as_deref().is_some_and(|t| t != pairing_type) {
+            continue;
+        }
+        let stored_udid: String = row.get("udid");
+        let blob: Vec<u8> = row.get("pairing_blob");
+        let Some(bytes) = decrypt_pairing_row(&state, &stored_udid, &pairing_type, &blob) else {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "配对文件解密失败",
+            );
+        };
+        pairings.push(json!({
+            "pairingType": pairing_type,
+            "pairingBase64": BASE64_STANDARD.encode(&bytes),
+            "fileName": pairing_file_name(&device.udid, &pairing_type),
+            "updatedAt": row.get::<Option<i64>, _>("updated_at"),
+        }));
+    }
+    // 老设备可能只有 devices.pairing_blob（rppairing）没有分类型行。
+    if pairings.is_empty() && want_type.as_deref().is_none_or(|t| t == "rppairing") {
+        if let Ok(bytes) = state.crypto.decrypt_with_context(
+            &crypto::ctx_device_pairing(&device.udid),
+            &device.pairing_blob,
+        ) {
+            pairings.push(json!({
+                "pairingType": "rppairing",
+                "pairingBase64": BASE64_STANDARD.encode(&bytes),
+                "fileName": pairing_file_name(&device.udid, "rppairing"),
+                "updatedAt": Value::Null,
+            }));
+        }
+    }
+    if pairings.is_empty() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "pairing_not_found",
+            "这台设备还没有可导出的配对文件",
+        );
+    }
+    let primary = pairings
+        .iter()
+        .find(|p| p["pairingType"] == "rppairing")
+        .unwrap_or(&pairings[0])
+        .clone();
+    tracing::info!(
+        "Pairing exported for device {} via helper (password rechecked)",
+        auth::mask_tail(&device.udid)
+    );
+    let mut resp = Json(json!({
+        "ok": true,
+        "deviceId": device.id,
+        "udid": device.udid.to_uppercase(),
+        "pairingType": primary["pairingType"].clone(),
+        "pairingBase64": primary["pairingBase64"].clone(),
+        "fileName": primary["fileName"].clone(),
+        "pairings": pairings,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+/// POST /helper/api/admin/devices/{id}/pairing/import — 重新导入配对。
+/// 口径与门户 reimport_pairing 一致并扩到 lockdown：结构校验 +
+/// 内嵌 UDID 核对；rppairing 再实连设备验归属（lockdown 服务端
+/// 无实连通道，只做结构+内嵌 UDID，响应 verifiedLive 明说）。
+/// 令牌 + 管理员密码复核；写 device_pairings，rppairing 同步
+/// devices.pairing_blob，同一事务。
+async fn admin_pairing_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let token_id = match helper::require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let req: PairingImportRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_password_recheck(&token_id, &headers, req.admin_password.as_deref()).await {
+        return resp;
+    }
+    let pairing_type = match req.pairing_type.as_deref().map(str::trim) {
+        None | Some("") => "rppairing".to_string(),
+        Some(t @ ("lockdown" | "rppairing")) => t.to_string(),
+        Some(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "pairingType 只能是 lockdown 或 rppairing",
+            )
+        }
+    };
+    let Some(pairing_b64) = req.pairing_base64.filter(|s| !s.trim().is_empty()) else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 pairingBase64");
+    };
+    if pairing_b64.len() > 2 * 1024 * 1024 {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "配对文件过大");
+    }
+    let bytes = match BASE64_STANDARD.decode(pairing_b64.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("base64 无效：{e}"),
+            )
+        }
+    };
+    if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "配对文件为空或过大");
+    }
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(device)) => device,
+        Ok(None) => return not_found("设备"),
+        Err(e) => return internal(e),
+    };
+    let validated = if pairing_type == "lockdown" {
+        sideload::validate_lockdown_pairing_bytes_for_udid(&bytes, &device.udid)
+    } else {
+        sideload::validate_pairing_bytes(&bytes)
+            .and_then(|()| sideload::check_embedded_udid_matches(&bytes, &device.udid))
+    };
+    if let Err(e) = validated {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "pairing_invalid",
+            format!("配对文件格式不对：{e}"),
+        );
+    }
+    // rppairing 实连验归属（手动 IP 优先、mDNS 兜底），与门户一致。
+    let mut verified_live = false;
+    if pairing_type == "rppairing" {
+        let fetched = match sideload::fetch_device_identity(&device.ip, &bytes).await {
+            Ok(v) => Ok(v),
+            Err(manual_err) => match device.mdns_ip.as_deref().filter(|ip| *ip != device.ip) {
+                Some(ip) => sideload::fetch_device_identity(ip, &bytes)
+                    .await
+                    .map_err(|e| format!("{manual_err}（mDNS 地址也失败：{e}）")),
+                None => Err(manual_err.to_string()),
+            },
+        };
+        let (fetched_udid, _name) = match fetched {
+            Ok(v) => v,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "device_unreachable",
+                    format!("无法用新配对文件连接设备验证归属：{e}"),
+                )
+            }
+        };
+        if !sideload::udids_match(&fetched_udid, &device.udid) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "pairing_udid_mismatch",
+                "配对文件属于另一台设备，已拒绝导入",
+            );
+        }
+        verified_live = true;
+    }
+    let udid = device.udid.to_uppercase();
+    let enc_pairing = state
+        .crypto
+        .encrypt_with_context(&crypto::ctx_pairing(&udid, &pairing_type), &bytes);
+    let enc_device = state
+        .crypto
+        .encrypt_with_context(&crypto::ctx_device_pairing(&device.udid), &bytes);
+    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(e) => return internal(e),
+    };
+    // 实连校验慢，事务内再确认设备记录没被删/换。
+    let current_udid: Option<String> =
+        match sqlx::query_scalar("SELECT udid FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return internal(e);
+            }
+        };
+    if !current_udid
+        .as_deref()
+        .is_some_and(|u| sideload::udids_match(u, &device.udid))
+    {
+        let _ = tx.rollback().await;
+        return api_error(
+            StatusCode::CONFLICT,
+            "device_changed",
+            "设备记录已变更，请刷新后重新导入",
+        );
+    }
+    let write_result: Result<(), sqlx::Error> = async {
+        // 清大小写变体旧行：其密文绑旧拼写上下文，留着会冒出过期副本。
+        sqlx::query(
+            "DELETE FROM device_pairings WHERE upper(udid) = ? AND pairing_type = ? AND udid <> ?",
+        )
+        .bind(&udid)
+        .bind(&pairing_type)
+        .bind(&udid)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO device_pairings (udid, pairing_type, pairing_blob, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(udid, pairing_type) DO UPDATE SET \
+             pairing_blob = excluded.pairing_blob, updated_at = excluded.updated_at",
+        )
+        .bind(&udid)
+        .bind(&pairing_type)
+        .bind(&enc_pairing)
+        .bind(auth::now())
+        .execute(&mut *tx)
+        .await?;
+        if pairing_type == "rppairing" {
+            sqlx::query("UPDATE devices SET pairing_blob = ? WHERE id = ?")
+                .bind(&enc_device)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_result {
+        let _ = tx.rollback().await;
+        return internal(e);
+    }
+    if let Err(e) = tx.commit().await {
+        return internal(e);
+    }
+    tracing::info!(
+        "Pairing ({pairing_type}) re-imported for device {} via helper (verified_live={verified_live})",
+        auth::mask_tail(&device.udid)
+    );
+    Json(json!({
+        "ok": true,
+        "deviceId": device.id,
+        "udid": udid,
+        "pairingType": pairing_type,
+        "verifiedLive": verified_live,
+    }))
+    .into_response()
+}
+
+/// POST /helper/api/admin/devices/{id}/sync — 从设备同步：实连读
+/// 已装 bundle 列表，清理服务器上已卸载的应用记录。口径与门户
+/// reconcile_apps 一致：列表为空/疑似不完整不删，连续 3 次缺席
+/// 且满 24 小时才真删（防一次读漏误删）。
+async fn admin_device_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(device)) => device,
+        Ok(None) => return not_found("设备"),
+        Err(e) => return internal(e),
+    };
+    let pairing_bytes = match state.crypto.decrypt_with_context(
+        &crypto::ctx_device_pairing(&device.udid),
+        &device.pairing_blob,
+    ) {
+        Ok(b) => b,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "配对文件解密失败",
+            )
+        }
+    };
+    let installed = match sideload::list_installed_bundle_ids(
+        &device.ip,
+        device.mdns_ip.as_deref(),
+        &pairing_bytes,
+        &device.udid,
+    )
+    .await
+    {
+        Ok(set) => set,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "device_unreachable",
+                format!("设备不可达：{e}"),
+            )
+        }
+    };
+    if installed.is_empty() {
+        return api_error(
+            StatusCode::BAD_GATEWAY,
+            "device_unreachable",
+            "设备未返回应用，已跳过同步",
+        );
+    }
+    let rows = match db::list_apps_for_device(&state.db, &device.id).await {
+        Ok(rows) => rows,
+        Err(e) => return internal(e),
+    };
+    let known: Vec<_> = rows.iter().filter(|r| r.installed_at.is_some()).collect();
+    let missing: Vec<_> = known
+        .iter()
+        .filter(|r| !installed.contains(&r.bundle_id))
+        .collect();
+    if known.len() >= 4 && missing.len() * 2 > known.len() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "sync_incomplete",
+            "设备返回的应用列表不完整，已跳过清理以免误删",
+        );
+    }
+    let mut pruned: Vec<String> = Vec::new();
+    let mut pending_stale: Vec<String> = Vec::new();
+    for app in &rows {
+        if app.installed_at.is_none() {
+            continue;
+        }
+        if installed.contains(&app.bundle_id) {
+            let _ = sqlx::query("UPDATE apps SET stale_count = 0, stale_since = NULL WHERE id = ?")
+                .bind(&app.id)
+                .execute(&state.db)
+                .await;
+            continue;
+        }
+        let stale_row: Option<(i64, Option<i64>)> = sqlx::query_as(
+            "UPDATE apps SET stale_count = stale_count + 1, \
+             stale_since = COALESCE(stale_since, ?) WHERE id = ? \
+             RETURNING stale_count, stale_since",
+        )
+        .bind(auth::now())
+        .bind(&app.id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let (stale, stale_since) = stale_row.unwrap_or((0, None));
+        let stale_long_enough = stale_since.is_some_and(|since| auth::now() - since >= 24 * 3600);
+        if stale < 3 || !stale_long_enough {
+            pending_stale.push(app.bundle_id.clone());
+            continue;
+        }
+        tracing::info!(
+            "Pruning {} ({}) via helper sync: absent in {stale} consecutive syncs",
+            app.display_name, app.bundle_id
+        );
+        if db::delete_app(&state.db, &app.id, &[]).await.is_ok() {
+            pruned.push(app.bundle_id.clone());
+        }
+    }
+    let _ = sqlx::query("UPDATE devices SET last_seen = ? WHERE id = ?")
+        .bind(auth::now())
+        .bind(&device.id)
+        .execute(&state.db)
+        .await;
+    Json(json!({
+        "ok": true,
+        "deviceId": device.id,
+        "installedCount": installed.len(),
+        "knownCount": known.len(),
+        "missingCount": missing.len(),
+        "prunedCount": pruned.len(),
+        "prunedBundleIds": pruned,
+        "pendingStaleBundleIds": pending_stale,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallIpaQuery {
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    store: Option<String>,
+}
+
+fn valid_bundle_id(bundle: &str) -> bool {
+    // 与门户 install_ipa 同口径。
+    !bundle.is_empty()
+        && bundle.len() <= 255
+        && bundle.trim() == bundle
+        && !bundle.starts_with(['.', '-'])
+        && !bundle.ends_with(['.', '-'])
+        && !bundle.contains("..")
+        && bundle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// POST /helper/api/admin/devices/{id}/install-ipa — 任意 IPA 签名
+/// 安装（门户 install_ipa 的 helper 版，multipart 流式落盘不占内存）。
+/// 表单字段：ipa 文件（必填）、accountId（可选，默认主 ID）、
+/// store（可选 true/false，默认 true 存下供续签；false 一次性装完删）。
+/// accountId/store 也可放 query。成功 202 {jobId,...}，进度看
+/// overview 的 jobs。设备不可达在收文件前先探，失败不白传。
+async fn admin_install_ipa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<InstallIpaQuery>,
+    mut multipart: Multipart,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    // 一次只收一个 IPA 上传（与门户同理，防并发打爆磁盘/队列）。
+    static UPLOAD_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _upload_permit = match UPLOAD_SEM
+        .get_or_init(|| tokio::sync::Semaphore::new(1))
+        .try_acquire()
+    {
+        Ok(permit) => permit,
+        Err(_) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                "upload_in_progress",
+                "已有安装包在上传处理中，稍后再试",
+            )
+        }
+    };
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(device)) => device,
+        Ok(None) => return not_found("设备"),
+        Err(e) => return internal(e),
+    };
+    if let Err(e) = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref()).await {
+        return api_error(
+            StatusCode::BAD_GATEWAY,
+            "device_unreachable",
+            format!("设备不可达（{e}）。请确认设备已开机且在同一网络，然后重试。"),
+        );
+    }
+
+    let mut account_id = q.account_id.filter(|s| !s.trim().is_empty());
+    let mut store = q
+        .store
+        .as_deref()
+        .map(|s| matches!(s.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(true);
+
+    // 先落 staging（tmp 下隐藏文件），store 定了再挪到最终位置。
+    let tmp_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir).join("tmp");
+    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
+        return internal(e);
+    }
+    let file_id = uuid::Uuid::new_v4().to_string();
+    let staging_path = tmp_dir.join(format!(".{file_id}.uploading"));
+    let cleanup = |path: std::path::PathBuf| async move {
+        let _ = tokio::fs::remove_file(&path).await;
+    };
+
+    let mut have_ipa = false;
+    let mut ipa_len: u64 = 0;
+    let mut field_count = 0usize;
+    let upload_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
+    loop {
+        if tokio::time::Instant::now() >= upload_deadline {
+            cleanup(staging_path.clone()).await;
+            return api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_timeout",
+                "上传超时，请重试",
+            );
+        }
+        let field =
+            match tokio::time::timeout(std::time::Duration::from_secs(120), multipart.next_field())
+                .await
+            {
+                Ok(Ok(Some(f))) => f,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    cleanup(staging_path.clone()).await;
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("multipart 格式不对：{e}"),
+                    );
+                }
+                Err(_) => {
+                    cleanup(staging_path.clone()).await;
+                    return api_error(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "upload_timeout",
+                        "上传超时，请重试",
+                    );
+                }
+            };
+        field_count += 1;
+        if field_count > 16 {
+            cleanup(staging_path.clone()).await;
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "multipart 字段太多");
+        }
+        let name = field.name().unwrap_or_default().to_string();
+        match name.as_str() {
+            "ipa" | "file" | "app" => {
+                if have_ipa {
+                    cleanup(staging_path.clone()).await;
+                    return api_error(StatusCode::BAD_REQUEST, "bad_request", "ipa 字段重复");
+                }
+                let mut field = field;
+                let mut file = match tokio::fs::File::create(&staging_path).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return internal(e)
+                    }
+                };
+                use tokio::io::AsyncWriteExt;
+                let mut written: usize = 0;
+                let mut head_checked = false;
+                loop {
+                    if tokio::time::Instant::now() >= upload_deadline {
+                        drop(file);
+                        cleanup(staging_path.clone()).await;
+                        return api_error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "upload_timeout",
+                            "上传超时，请重试",
+                        );
+                    }
+                    let chunk = match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        field.chunk(),
+                    )
+                    .await
+                    {
+                        Ok(chunk) => chunk,
+                        Err(_) => {
+                            drop(file);
+                            cleanup(staging_path.clone()).await;
+                            return api_error(
+                                StatusCode::REQUEST_TIMEOUT,
+                                "upload_timeout",
+                                "上传超时，请重试",
+                            );
+                        }
+                    };
+                    match chunk {
+                        Ok(Some(chunk)) => {
+                            if !head_checked {
+                                head_checked = true;
+                                if chunk.get(..4) != Some(&[0x50, 0x4B, 0x03, 0x04]) {
+                                    drop(file);
+                                    cleanup(staging_path.clone()).await;
+                                    return api_error(
+                                        StatusCode::BAD_REQUEST,
+                                        "bad_request",
+                                        "文件不是有效的 IPA（文件头不对）",
+                                    );
+                                }
+                            }
+                            written += chunk.len();
+                            if written > IPA_UPLOAD_LIMIT {
+                                drop(file);
+                                cleanup(staging_path.clone()).await;
+                                return api_error(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "payload_too_large",
+                                    "IPA 文件过大（上限 512MB）",
+                                );
+                            }
+                            if let Err(e) = file.write_all(&chunk).await {
+                                drop(file);
+                                cleanup(staging_path.clone()).await;
+                                return internal(e);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            drop(file);
+                            cleanup(staging_path.clone()).await;
+                            return api_error(
+                                StatusCode::BAD_REQUEST,
+                                "bad_request",
+                                format!("上传读取失败：{e}"),
+                            );
+                        }
+                    }
+                }
+                if written == 0 {
+                    cleanup(staging_path.clone()).await;
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "IPA 文件为空，请先选择有效的 .ipa",
+                    );
+                }
+                have_ipa = true;
+                ipa_len = written as u64;
+            }
+            "accountId" | "account_id" => match field.text().await {
+                Ok(text) if !text.trim().is_empty() => account_id = Some(text.trim().to_string()),
+                Ok(_) => {}
+                Err(e) => {
+                    cleanup(staging_path.clone()).await;
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("accountId 读取失败：{e}"),
+                    );
+                }
+            },
+            "store" => match field.text().await {
+                Ok(text) => {
+                    store = matches!(text.trim().to_lowercase().as_str(), "true" | "1" | "yes")
+                }
+                Err(e) => {
+                    cleanup(staging_path.clone()).await;
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("store 读取失败：{e}"),
+                    );
+                }
+            },
+            _ => {
+                // 未知字段排空（上限 1MB），不让它拖住上传。
+                let mut field = field;
+                let mut drained: usize = 0;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            drained += chunk.len();
+                            if drained > 1024 * 1024 {
+                                cleanup(staging_path.clone()).await;
+                                return api_error(
+                                    StatusCode::BAD_REQUEST,
+                                    "bad_request",
+                                    "未知 multipart 字段过大",
+                                );
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            cleanup(staging_path.clone()).await;
+                            return api_error(
+                                StatusCode::BAD_REQUEST,
+                                "bad_request",
+                                format!("上传读取失败：{e}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !have_ipa {
+        cleanup(staging_path.clone()).await;
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "缺少 ipa 文件字段");
+    }
+
+    // 账号：指定或主 ID；不存在/没会话都在入队前说清。
+    let account = match &account_id {
+        Some(id) => match db::list_accounts(&state.db).await {
+            Ok(rows) => match rows.into_iter().find(|r| &r.id == id) {
+                Some(row) => row,
+                None => {
+                    cleanup(staging_path.clone()).await;
+                    return not_found("账号");
+                }
+            },
+            Err(e) => {
+                cleanup(staging_path.clone()).await;
+                return internal(e);
+            }
+        },
+        None => match api::primary_account_row(&state).await {
+            Some(row) => row,
+            None => {
+                cleanup(staging_path.clone()).await;
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "not_logged_in",
+                    "还没有 Apple ID 账号，先在小助手里登录",
+                );
+            }
+        },
+    };
+
+    let info = match sideload::read_ipa_info_file(&staging_path) {
+        Ok(info) => info,
+        Err(e) => {
+            cleanup(staging_path.clone()).await;
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("无法读取 IPA 信息：{e}"),
+            );
+        }
+    };
+    if !valid_bundle_id(&info.bundle_id) {
+        cleanup(staging_path.clone()).await;
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("IPA bundle ID 不合法：{}", info.bundle_id),
+        );
+    }
+
+    // 磁盘预留与门户 install_ipa / 续签入队同口径（REV-07）：
+    // 预留失败在挪包/入队前拒绝，不留半成品。
+    let disk_reservation = match api::reserve_disk_bytes(
+        &state,
+        api::portal_sign_reserve_bytes(ipa_len),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            cleanup(staging_path.clone()).await;
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", e);
+        }
+    };
+
+    // 挪到最终位置（apps 存下续签 / tmp 一次性），UUID 文件名，
+    // bundle ID 不进文件系统路径；canonical 父目录校验防符号链接。
+    let base_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir).join(if store {
+        "apps"
+    } else {
+        "tmp"
+    });
+    if let Err(e) = tokio::fs::create_dir_all(&base_dir).await {
+        cleanup(staging_path.clone()).await;
+        return internal(e);
+    }
+    let final_path = base_dir.join(format!("{file_id}.ipa"));
+    if let Err(e) = tokio::fs::rename(&staging_path, &final_path).await {
+        cleanup(staging_path.clone()).await;
+        return internal(e);
+    }
+    let canon_ok = match (
+        tokio::fs::canonicalize(&base_dir).await,
+        tokio::fs::canonicalize(&final_path).await,
+    ) {
+        (Ok(canon_dir), Ok(canon_file)) => canon_file.parent() == Some(canon_dir.as_path()),
+        _ => false,
+    };
+    if !canon_ok {
+        cleanup(final_path.clone()).await;
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "IPA 保存路径校验失败",
+        );
+    }
+    let ipa_path = final_path.to_string_lossy().to_string();
+
+    // 已有同 bundle 应用：先占任务位再换包（门户同口径，防续签
+    // 任务在中间读到新包、输家却报失败）。
+    let existing_app: Option<String> =
+        sqlx::query_scalar("SELECT id FROM apps WHERE device_id = ? AND bundle_id = ?")
+            .bind(&device.id)
+            .bind(&info.bundle_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let old_ipa_path: Option<String> = match &existing_app {
+        Some(existing_id) => sqlx::query_scalar("SELECT ipa_path FROM apps WHERE id = ?")
+            .bind(existing_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .flatten(),
+        None => None,
+    };
+    let job_id = uuid::Uuid::new_v4().to_string();
+    if let Some(existing_id) = &existing_app {
+        match db::insert_job(&state.db, &job_id, existing_id, "install").await {
+            Ok(true) => {}
+            Ok(false) => {
+                cleanup(final_path.clone()).await;
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "job_in_progress",
+                    "此应用已有排队/运行中的任务",
+                );
+            }
+            Err(e) => {
+                cleanup(final_path.clone()).await;
+                return internal(e);
+            }
+        }
+    }
+    let app_id = match db::upsert_app(
+        &state.db,
+        &uuid::Uuid::new_v4().to_string(),
+        &device.id,
+        &info.bundle_id,
+        &info.display_name,
+        info.version.as_deref(),
+        Some(&ipa_path),
+        Some(&account.id),
+    )
+    .await
+    {
+        Ok(app_id) => app_id,
+        Err(e) => {
+            if existing_app.is_some() {
+                let _ = db::update_job_status(
+                    &state.db,
+                    &job_id,
+                    "failed",
+                    Some("保存应用记录失败，安装未开始"),
+                )
+                .await;
+            }
+            cleanup(final_path.clone()).await;
+            return internal(e);
+        }
+    };
+    if existing_app.is_none() {
+        match db::insert_job(&state.db, &job_id, &app_id, "install").await {
+            Ok(true) => {}
+            Ok(false) => {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "job_in_progress",
+                    "此应用已有排队/运行中的任务",
+                );
+            }
+            Err(e) => {
+                return internal(e);
+            }
+        }
+    }
+    if let Some(old_path) = &old_ipa_path {
+        if old_path != &ipa_path {
+            remove_unshared_ipa_file(&state, old_path).await;
+        }
+    }
+    let req = JobRequest {
+        job_id: job_id.clone(),
+        app_id: app_id.clone(),
+        device_id: device.id.clone(),
+        account_id: account.id.clone(),
+        kind: JobKind::Install {
+            ipa_path: ipa_path.clone(),
+        },
+        disk_reservation: Some(disk_reservation),
+    };
+    if let Err(e) = scheduler::enqueue_job(&state, req).await {
+        // 入队失败任务已被标 failed；包没人会用，删文件并清引用，
+        // 不留 tmp 泄漏/指向不存在文件的 app 行。
+        let _ = sqlx::query("UPDATE apps SET ipa_path = NULL WHERE id = ? AND ipa_path = ?")
+            .bind(&app_id)
+            .bind(&ipa_path)
+            .execute(&state.db)
+            .await;
+        cleanup(final_path.clone()).await;
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e);
+    }
+    tracing::info!(
+        "Helper install-ipa queued: {} ({}) -> device {}",
+        info.display_name,
+        info.bundle_id,
+        auth::mask_tail(&device.udid)
+    );
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "jobId": job_id,
+            "appId": app_id,
+            "deviceId": device.id,
+            "accountId": account.id,
+            "bundleId": info.bundle_id,
+            "displayName": info.display_name,
+            "version": info.version,
+            "stored": store,
+        })),
+    )
+        .into_response()
+}
+
+
+/// GET /helper/api/admin/apps/{id}/icon — 从已存 IPA 提取应用
+/// 图标（门户没有此功能；小助手 Tauri 端 app_icon 带令牌头取
+/// 图转 data URI）。无 IPA / IPA 里没有松散图标文件（如只在
+/// Assets.car 里）给 404，前端回退「无图标」占位。
+async fn admin_app_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let app = match db::get_app(&state.db, &id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return not_found("应用"),
+        Err(e) => return internal(e),
+    };
+    let Some(ipa_path) = app.ipa_path.clone() else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "icon_not_found",
+            "无已存 IPA，没有图标",
+        );
+    };
+    let ipa_dir = state.config.storage.ipa_dir.clone();
+    // zip 读取是同步 IO，放 blocking 线程，别堵异步运行时。
+    let extracted = tokio::task::spawn_blocking(move || {
+        extract_icon_from_ipa(
+            std::path::Path::new(&ipa_dir),
+            std::path::Path::new(&ipa_path),
+        )
+    })
+    .await;
+    match extracted {
+        Ok(Some((bytes, content_type))) => (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "private, no-cache"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "icon_not_found",
+            "这个应用的 IPA 里没有可提取的图标",
+        ),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("提取图标失败：{e}"),
+        ),
+    }
+}
+
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 从 IPA 里找图标：先按 Info.plist 声明的图标名
+/// （CFBundleIcons/CFBundlePrimaryIcon/CFBundleIconFiles、
+/// CFBundleIconFiles、CFBundleIconFile，含 @2x/@3x/~ipad 变体），
+/// 没有再扫 Payload/<App>.app/ 下 AppIcon*/Icon*.png。
+/// 候选里取文件最大的（一般分辨率最高）。路径须在 ipa_dir 内
+/// （与删 IPA 文件同口径，防导入的库把路径指到别处读文件）。
+fn extract_icon_from_ipa(
+    ipa_dir: &std::path::Path,
+    ipa_path: &std::path::Path,
+) -> Option<(Vec<u8>, &'static str)> {
+    use std::io::Read;
+    let canon_dir = std::fs::canonicalize(ipa_dir).ok()?;
+    let canon = std::fs::canonicalize(ipa_path).ok()?;
+    if !canon.starts_with(&canon_dir) || canon == canon_dir {
+        return None;
+    }
+    let file = std::fs::File::open(&canon).ok()?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    if archive.len() > 20_000 {
+        return None;
+    }
+    // 主应用目录 Payload/<Something>.app/（与 read_ipa_info 同口径）。
+    let mut app_prefix: Option<String> = None;
+    let mut entry_names: Vec<(String, u64)> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).ok()?;
+        let name = entry.name().to_string();
+        if app_prefix.is_none() {
+            if let Some(rest) = name.strip_prefix("Payload/") {
+                if let Some((app_dir, tail)) = rest.split_once('/') {
+                    if app_dir.ends_with(".app") && tail == "Info.plist" {
+                        app_prefix = Some(format!("Payload/{app_dir}/"));
+                    }
+                }
+            }
+        }
+        entry_names.push((name, entry.size()));
+    }
+    let app_prefix = app_prefix?;
+
+    let read_entry = |archive: &mut zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+                      name: &str,
+                      cap: u64|
+     -> Option<Vec<u8>> {
+        let mut entry = archive.by_name(name).ok()?;
+        if entry.size() > cap {
+            return None;
+        }
+        // 压缩比护栏同 Info.plist 读取：防 zip 炸弹。
+        if entry.compressed_size() > 0
+            && entry.size() > 1024 * 1024
+            && entry.size() / entry.compressed_size().max(1) > 100
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        entry.by_ref().take(cap + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > cap {
+            return None;
+        }
+        Some(buf)
+    };
+
+    // Info.plist 声明的图标基名。
+    let mut bases: Vec<String> = Vec::new();
+    if let Some(plist_bytes) = read_entry(
+        &mut archive,
+        &format!("{app_prefix}Info.plist"),
+        4 * 1024 * 1024,
+    ) {
+        if let Ok(dict) = plist::from_bytes::<plist::Dictionary>(&plist_bytes) {
+            fn push_files(bases: &mut Vec<String>, value: Option<&plist::Value>) {
+                if let Some(files) = value.and_then(|v| v.as_array()) {
+                    for file in files {
+                        if let Some(name) = file.as_string() {
+                            bases.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+                if let Some(primary) = dict
+                    .get(key)
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|d| d.get("CFBundlePrimaryIcon"))
+                    .and_then(|v| v.as_dictionary())
+                {
+                    push_files(&mut bases, primary.get("CFBundleIconFiles"));
+                    if let Some(name) = primary.get("CFBundleIconName").and_then(|v| v.as_string())
+                    {
+                        bases.push(name.to_string());
+                    }
+                }
+            }
+            push_files(&mut bases, dict.get("CFBundleIconFiles"));
+            if let Some(name) = dict.get("CFBundleIconFile").and_then(|v| v.as_string()) {
+                bases.push(name.to_string());
+            }
+        }
+    }
+
+    let size_of = |name: &str| -> Option<u64> {
+        entry_names
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, size)| *size)
+            .filter(|size| *size > 0 && *size <= MAX_ICON_BYTES)
+    };
+    let mut candidates: Vec<(u64, String)> = Vec::new();
+    for base in &bases {
+        // 图标名只许是包内文件名，不许带路径穿越。
+        let base = base
+            .trim()
+            .trim_end_matches(".png")
+            .trim_end_matches(".PNG");
+        if base.is_empty()
+            || base.len() > 128
+            || base.contains(['/', '\\'])
+            || base.contains("..")
+            || base.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
+        for variant in [
+            format!("{base}@3x.png"),
+            format!("{base}@2x.png"),
+            format!("{base}~ipad@2x.png"),
+            format!("{base}@2x~ipad.png"),
+            format!("{base}~ipad.png"),
+            format!("{base}.png"),
+        ] {
+            let full = format!("{app_prefix}{variant}");
+            if let Some(size) = size_of(&full) {
+                candidates.push((size, full));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        // 兜底扫主应用目录顶层的图标文件（不进 PlugIns/Watch 等子包）。
+        for (name, size) in &entry_names {
+            let Some(tail) = name.strip_prefix(&app_prefix) else {
+                continue;
+            };
+            if tail.contains('/') || *size == 0 || *size > MAX_ICON_BYTES {
+                continue;
+            }
+            let lower = tail.to_ascii_lowercase();
+            if (lower.starts_with("appicon") || lower.starts_with("icon"))
+                && lower.ends_with(".png")
+            {
+                candidates.push((*size, name.clone()));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let (_, icon_name) = candidates.into_iter().next()?;
+    let bytes = read_entry(&mut archive, &icon_name, MAX_ICON_BYTES)?;
+    // 真实 IPA 的图标几乎都是 Apple 优化过的 CgBI PNG（浏览器/
+    // WebView 显示不了），还原成标准 PNG 再回；还原不了就原样回。
+    let bytes = uncrush_cgbi_png(&bytes).unwrap_or(bytes);
+    Some((bytes, "image/png"))
+}
+
+/// 把 CgBI 优化 PNG 还原为标准 PNG：去掉 CgBI 块、IDAT 是裸
+/// deflate（无 zlib 头）、像素 BGRA 且 alpha 预乘。只处理
+/// 8 位 RGB/RGBA 非隔行；不是 CgBI 或处理不了返回 None。
+fn uncrush_cgbi_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != SIGNATURE {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut is_cgbi = false;
+    let mut ihdr: Option<&[u8]> = None;
+    let mut idat: Vec<u8> = Vec::new();
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        if data_end + 4 > bytes.len() {
+            return None;
+        }
+        match kind {
+            b"CgBI" => is_cgbi = true,
+            b"IHDR" => ihdr = Some(&bytes[data_start..data_end]),
+            b"IDAT" => idat.extend_from_slice(&bytes[data_start..data_end]),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+    if !is_cgbi {
+        return None;
+    }
+    let ihdr = ihdr?;
+    if ihdr.len() != 13 {
+        return None;
+    }
+    let width = u32::from_be_bytes(ihdr[0..4].try_into().ok()?) as usize;
+    let height = u32::from_be_bytes(ihdr[4..8].try_into().ok()?) as usize;
+    let (bit_depth, color_type, interlace) = (ihdr[8], ihdr[9], ihdr[12]);
+    let bpp = match (bit_depth, color_type, interlace) {
+        (8, 6, 0) => 4usize, // RGBA
+        (8, 2, 0) => 3usize, // RGB
+        _ => return None,
+    };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let stride = width.checked_mul(bpp)?;
+    let expected = height.checked_mul(stride + 1)?;
+    if expected > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(expected);
+    flate2::read::DeflateDecoder::new(&idat[..])
+        .take(expected as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() != expected {
+        return None;
+    }
+    // 逐行去滤镜（PNG filter 0-4），就地还原像素行。
+    let mut pixels = vec![0u8; height * stride];
+    for y in 0..height {
+        let filter = raw[y * (stride + 1)];
+        let row = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        let (done, rest) = pixels.split_at_mut(y * stride);
+        let out = &mut rest[..stride];
+        let prev: &[u8] = if y == 0 {
+            &[]
+        } else {
+            &done[(y - 1) * stride..]
+        };
+        for x in 0..stride {
+            let left = if x >= bpp { out[x - bpp] } else { 0 };
+            let up = if y == 0 { 0 } else { prev[x] };
+            let up_left = if y == 0 || x < bpp { 0 } else { prev[x - bpp] };
+            let predictor = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left as u16 + up as u16) / 2) as u8,
+                4 => {
+                    let p = left as i32 + up as i32 - up_left as i32;
+                    let (pa, pb, pc) = (
+                        (p - left as i32).abs(),
+                        (p - up as i32).abs(),
+                        (p - up_left as i32).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+                _ => return None,
+            };
+            out[x] = row[x].wrapping_add(predictor);
+        }
+    }
+    // BGRA -> RGBA，并解除 alpha 预乘。
+    for px in pixels.chunks_exact_mut(bpp) {
+        px.swap(0, 2);
+        if bpp == 4 {
+            let alpha = px[3] as u32;
+            if alpha > 0 && alpha < 255 {
+                for channel in &mut px[..3] {
+                    *channel = (((*channel as u32) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+    }
+    // 重新编码：每行 filter 0，zlib 压缩 IDAT。
+    let mut filtered = Vec::with_capacity(expected);
+    for y in 0..height {
+        filtered.push(0u8);
+        filtered.extend_from_slice(&pixels[y * stride..(y + 1) * stride]);
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    use std::io::Write;
+    encoder.write_all(&filtered).ok()?;
+    let compressed = encoder.finish().ok()?;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::with_capacity(4 + data.len());
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    let mut out = Vec::with_capacity(compressed.len() + 64);
+    out.extend_from_slice(SIGNATURE);
+    chunk(&mut out, b"IHDR", ihdr);
+    chunk(&mut out, b"IDAT", &compressed);
+    chunk(&mut out, b"IEND", &[]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +2787,103 @@ mod tests {
             "https://ani.example.com".to_string(),
         );
         let resp = overview(State(state), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn install_ipa_bundle_id_and_icon_helpers() {
+        assert!(valid_bundle_id("com.example.app-1_x"));
+        assert!(!valid_bundle_id(""));
+        assert!(!valid_bundle_id(".com.example"));
+        assert!(!valid_bundle_id("com..example"));
+        assert!(!valid_bundle_id("com.example/app"));
+        // 非 CgBI / 非 PNG 一律不还原（调用方原样回）。
+        assert!(uncrush_cgbi_png(b"not a png").is_none());
+        assert!(uncrush_cgbi_png(b"\x89PNG\r\n\x1a\n").is_none());
+        assert_eq!(
+            pairing_file_name("00008110-000A1B2C3D4E5F6A", "rppairing"),
+            "pairing-rppairing-…5F6A.plist"
+        );
+    }
+
+    #[test]
+    fn p2_handlers_require_helper_token() {
+        // P2 handler 的 async 状态机较大，debug 下直接在 2MB
+        // 测试线程栈上 poll 会溢出；生产 axum 把 handler future
+        // 装箱、tokio 工作线程栈也更大。测试里用大栈线程跑。
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(p2_handlers_require_helper_token_inner());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn p2_handlers_require_helper_token_inner() {
+        // P2 新接口无令牌必须 401（路由存在性 + 鉴权层），
+        // 尤其配对导出不能在未鉴权时触到任何配对数据。
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (job_tx, _job_rx) = tokio::sync::mpsc::channel(1);
+        let state = AppState::new(
+            pool,
+            crate::server::config::Config::default(),
+            [7u8; 32],
+            job_tx,
+            "https://ani.example.com".to_string(),
+        );
+        let resp = Box::pin(admin_certificates(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(CertificatesQuery { account_id: None }),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = Box::pin(admin_switch_primary(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("a1".to_string()),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = Box::pin(admin_pairing_export(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("d1".to_string()),
+            axum::body::Bytes::new(),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = Box::pin(admin_pairing_import(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("d1".to_string()),
+            axum::body::Bytes::new(),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = Box::pin(admin_device_sync(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("d1".to_string()),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = Box::pin(admin_app_icon(
+            State(state),
+            HeaderMap::new(),
+            Path("app1".to_string()),
+        ))
+        .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

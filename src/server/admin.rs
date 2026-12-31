@@ -1027,6 +1027,18 @@ fn upload_budget(path: &str) -> Option<(&'static str, u64, usize)> {
         Some(("pairing", MB + 4096, 8))
     } else if path == "/device/pairing" {
         Some(("device_pairing", 2 * MB, 8))
+    } else if path.starts_with("/helper/api/admin/devices/")
+        && path.ends_with("/install-ipa")
+    {
+        // Helper arbitrary-IPA install streams to disk (512MB cap
+        // in the handler); without an upload class the 2MB
+        // small-body cap would reject every real IPA.
+        Some(("helper_install_ipa", 513 * MB, 1))
+    } else if path.starts_with("/helper/api/admin/devices/")
+        && path.ends_with("/pairing/import")
+    {
+        // Pairing re-import JSON (base64 pairing, route limit 2MB).
+        Some(("helper_pairing_import", 2 * MB + 64 * 1024, 2))
     } else {
         None
     }
@@ -1084,6 +1096,8 @@ fn upload_class_semaphore(class: &str, concurrency: usize) -> std::sync::Arc<tok
         "sign" => "sign",
         "backup_import" => "backup_import",
         "pairing" => "pairing",
+        "helper_install_ipa" => "helper_install_ipa",
+        "helper_pairing_import" => "helper_pairing_import",
         _ => "device_pairing",
     };
     guard
@@ -1591,8 +1605,17 @@ mod tests {
             upload_budget("/device/pairing"),
             Some(("device_pairing", 2 * MB, 8))
         );
+        assert_eq!(
+            upload_budget("/helper/api/admin/devices/d1/install-ipa"),
+            Some(("helper_install_ipa", 513 * MB, 1))
+        );
+        assert_eq!(
+            upload_budget("/helper/api/admin/devices/d1/pairing/import"),
+            Some(("helper_pairing_import", 2 * MB + 64 * 1024, 2))
+        );
         // Lookalikes are not upload classes.
         assert_eq!(upload_budget("/sign/abc"), None);
+        assert_eq!(upload_budget("/helper/api/admin/devices/d1/sync"), None);
         assert_eq!(upload_budget("/onboard/api/pairing/confirm"), None);
         assert_eq!(small_body_cap("/api/list_devices"), MB);
         assert_eq!(small_body_cap("/helper/api/login"), 2 * MB);
