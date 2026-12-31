@@ -809,6 +809,7 @@ async fn csrf_ok(
     if matches!(
         path.as_str(),
         "/helper/api/login"
+            | "/helper/api/admin/password"
             | "/onboard/api/code-verify"
             | "/onboard/api/pairing"
             | "/device/pairing"
