@@ -672,8 +672,10 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
         || path == "/onboard/api/pairing"
         || path.starts_with("/onboard/api/helper/")
         || path.starts_with("/onboard/install/")
-        // Helper login checks the admin password itself (rate-limited).
+        // Helper login / password change check the admin password
+        // themselves (rate-limited in the handlers).
         || path == "/helper/api/login"
+        || path == "/helper/api/admin/password"
     {
         return true;
     }
@@ -1544,6 +1546,76 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
             Redirect::to("/admin/password?error=1").into_response()
         }
     }
+}
+
+fn change_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChangePasswordError {
+    WrongCurrent,
+    TooShort,
+    SameAsCurrent,
+    TooLong,
+    RateLimited,
+    Busy,
+    Io,
+}
+
+/// Change the admin password with proof of the current one.
+/// Shared by the desktop-helper API; the portal form keeps its own
+/// redirect-shaped flow above but serializes on the same lock.
+/// Rate-limited per caller bucket; success bumps the session epoch
+/// and (via the fingerprint) revokes every helper token.
+pub async fn change_password(
+    current: &str,
+    new: &str,
+    bucket: &str,
+) -> Result<(), ChangePasswordError> {
+    if current.len() > MAX_ADMIN_PASSWORD_LEN || new.len() > MAX_ADMIN_PASSWORD_LEN {
+        return Err(ChangePasswordError::TooLong);
+    }
+    if new.chars().count() < MIN_NEW_PASSWORD_LEN {
+        return Err(ChangePasswordError::TooShort);
+    }
+    if new == current {
+        return Err(ChangePasswordError::SameAsCurrent);
+    }
+    let _guard = change_lock().lock().await;
+    let reservation = if password_recently_verified(current) {
+        None
+    } else {
+        match auth::rate_limit_reserve_token(bucket, 10, 600) {
+            Some(id) => Some(id),
+            None => return Err(ChangePasswordError::RateLimited),
+        }
+    };
+    match verify_password_async(current).await {
+        Ok(true) => {}
+        Ok(false) => return Err(ChangePasswordError::WrongCurrent),
+        Err(_) => {
+            if let Some(id) = reservation {
+                auth::rate_limit_refund(bucket, id);
+            }
+            return Err(ChangePasswordError::Busy);
+        }
+    }
+    if let Some(id) = reservation {
+        auth::rate_limit_refund(bucket, id);
+    }
+    let new_owned = new.to_string();
+    let hash_line = tokio::task::spawn_blocking(move || make_hash_line(&new_owned))
+        .await
+        .map_err(|_| ChangePasswordError::Io)?;
+    write_hash_line(&hash_line).map_err(|e| {
+        warn!("Could not write admin password file: {e}");
+        ChangePasswordError::Io
+    })?;
+    bump_session_epoch();
+    info!("Portal admin password changed via helper API; old password and helper tokens are now invalid");
+    Ok(())
 }
 
 pub fn router() -> Router {

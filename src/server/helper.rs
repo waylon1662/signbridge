@@ -3,6 +3,9 @@
 //! everything itself — no web wizard, no pairing code typed by hand.
 //!
 //!   POST /helper/api/login            {password} -> {token, expiresAt}
+//!   POST /helper/api/admin/password   {currentPassword, newPassword}
+//!                                     改管理员密码（旧密码验证+限流；
+//!                                     初始密码也可改，改后旧令牌全失效）
 //!   POST /helper/api/logout           revoke the presented token
 //!   GET  /helper/api/status           account / devices / certs summary
 //!                                     （含 transport 传输模式，未设 null）
@@ -77,6 +80,7 @@ const TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/helper/api/login", post(login))
+        .route("/helper/api/admin/password", post(admin_change_password))
         .route("/helper/api/logout", post(logout))
         .route("/helper/api/status", get(status))
         .route("/helper/api/backup/ack", post(backup_ack))
@@ -320,6 +324,51 @@ async fn login(
         "serverTime": auth::now(),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+    confirm_password: Option<String>,
+}
+
+/// 改管理员密码：旧密码就是凭证（同门户 /admin/password 口径），
+/// 所以初始密码状态下没令牌也能改——从零部署不用先开门户。
+/// 限流在 admin::change_password 里（10 次/10 分钟/IP）。
+/// 改完指纹变化，全部小助手令牌失效，前端引导用新密码重登。
+async fn admin_change_password(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let req: ChangePasswordRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if req.current_password.is_empty() || req.new_password.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "旧密码和新密码都要填");
+    }
+    if let Some(confirm) = &req.confirm_password {
+        if confirm != &req.new_password {
+            return api_error(StatusCode::BAD_REQUEST, "password_mismatch", "两次输入的新密码不一致");
+        }
+    }
+    let bucket = format!("admin-change:{}", auth::client_ip(&headers));
+    match admin::change_password(&req.current_password, &req.new_password, &bucket).await {
+        Ok(()) => Json(json!({"ok": true, "reloginRequired": true})).into_response(),
+        Err(admin::ChangePasswordError::WrongCurrent) => api_error(
+            StatusCode::UNAUTHORIZED, "admin_password_wrong", "旧密码不对"),
+        Err(admin::ChangePasswordError::TooShort) => api_error(
+            StatusCode::BAD_REQUEST, "password_too_short", "新密码至少 12 位"),
+        Err(admin::ChangePasswordError::SameAsCurrent) => api_error(
+            StatusCode::BAD_REQUEST, "password_same", "新密码不能跟旧密码一样"),
+        Err(admin::ChangePasswordError::TooLong) => api_error(
+            StatusCode::BAD_REQUEST, "bad_request", "密码太长"),
+        Err(admin::ChangePasswordError::RateLimited) => api_error(
+            StatusCode::TOO_MANY_REQUESTS, "rate_limited", "尝试太多次，请稍后再试"),
+        Err(admin::ChangePasswordError::Busy) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE, "server_busy", "服务器忙，请稍后再试"),
+        Err(admin::ChangePasswordError::Io) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR, "internal", "改密失败，服务器写不进密码文件"),
+    }
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
