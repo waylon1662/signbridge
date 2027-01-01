@@ -56,6 +56,7 @@
     "install_link_expired",
     "install_resume_rate_limited",
     "internal",
+    "job_active",
     "job_expired",
     "job_in_progress",
     "job_input_missing",
