@@ -2117,7 +2117,7 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 [[package]]
 name = "isideload"
 version = "1.0.4"
-source = "git+https://github.com/nab138/isideload?rev=c9509ae8cbd2e06dc79b5884503463882721faf4#c9509ae8cbd2e06dc79b5884503463882721faf4"
+source = "git+https://github.com/waylon1662/isideload?rev=7a500fc28eed52419aca7d28ed60c53942c8d4fc#7a500fc28eed52419aca7d28ed60c53942c8d4fc"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",

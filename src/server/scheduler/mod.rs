@@ -14,6 +14,42 @@ use crate::server::{
 static ACTIVE_JOBS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// In-process cancel requests for running jobs. Queued jobs are
+/// cancelled in the DB (claim CAS then refuses them); a running
+/// job stops at its next checkpoint — before an attempt, during
+/// retry backoff, or instead of retrying after a failure. A sign
+/// already inside Apple portal calls is not aborted mid-flight
+/// (remote state would be unknown); if it succeeds the job is
+/// done, if it fails it lands as cancelled, never retried.
+fn cancel_requests(
+) -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static REQ: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+    REQ.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn request_job_cancel(job_id: &str) {
+    cancel_requests()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(job_id.to_string());
+}
+
+fn job_cancel_requested(job_id: &str) -> bool {
+    cancel_requests()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(job_id)
+}
+
+fn clear_job_cancel(job_id: &str) {
+    cancel_requests()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(job_id);
+}
+
 pub fn active_jobs() -> usize {
     ACTIVE_JOBS.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -206,6 +242,7 @@ async fn check_and_enqueue(state: &AppState) {
         let installed = match crate::server::sideload::list_installed_bundle_ids(
             &device.ip,
             device.mdns_ip.as_deref(),
+            crate::server::sideload::pairing_port(device.port),
             &pairing_bytes,
             &device.udid,
         )
@@ -531,6 +568,26 @@ async fn execute_job(
         Ok(true) => {}
         Ok(false) => {
             warn!("Job {job_id}: not queued anymore, skipping");
+            // Cancelled while queued: drop the one-shot install
+            // IPA now instead of leaving it for orphan cleanup.
+            if let JobKind::Install { ipa_path } = &req.kind {
+                let path = std::path::Path::new(ipa_path);
+                if path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n == "tmp")
+                    .unwrap_or(false)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                    let _ = sqlx::query(
+                        "UPDATE apps SET ipa_path = NULL WHERE ipa_path = ?",
+                    )
+                    .bind(ipa_path)
+                    .execute(&state.db)
+                    .await;
+                }
+            }
+            clear_job_cancel(job_id);
             return;
         }
         Err(e) => {
@@ -555,6 +612,9 @@ async fn execute_job(
     };
     let mut attempt: u32 = 0;
     let result = loop {
+        if job_cancel_requested(job_id) {
+            break Err(anyhow::anyhow!("用户取消"));
+        }
         attempt += 1;
         if let Err(e) = sqlx::query(
             "UPDATE jobs SET attempts = ?, last_attempt_at = ? WHERE id = ?",
@@ -580,6 +640,7 @@ async fn execute_job(
         match attempt_result {
             Ok(v) => break Ok(v),
             Err(e) if attempt < max_attempts
+                && !job_cancel_requested(job_id)
                 && crate::server::api::is_transient_portal_error(&e.to_string()) =>
             {
                 warn!(
@@ -597,7 +658,14 @@ async fn execute_job(
                 let delay = if attempt == 1 { 20 } else { 60 };
                 // Release the worker slot while backing off.
                 drop(permit);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                // Backoff is cancellable in 500ms slices.
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(delay);
+                while tokio::time::Instant::now() < deadline
+                    && !job_cancel_requested(job_id)
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
                 permit = match semaphore.clone().acquire_owned().await {
                     Ok(p) => p,
                     Err(_) => break Err(anyhow::anyhow!("worker pool closed during retry")),
@@ -669,6 +737,16 @@ async fn execute_job(
             }
             info!("Job {job_id} complete (bundle id: {real_bundle_id})");
         }
+        Err(e) if job_cancel_requested(job_id) => {
+            let _ = db::update_job_status(
+                &state.db,
+                job_id,
+                "cancelled",
+                Some("用户取消"),
+            )
+            .await;
+            info!("Job {job_id} cancelled");
+        }
         Err(e) => {
             let msg = if attempt > 1 {
                 format!("续签失败（已自动重试 {attempt} 次）：{e}")
@@ -693,6 +771,7 @@ async fn execute_job(
             }
         }
     }
+    clear_job_cancel(job_id);
 }
 
 async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
@@ -747,6 +826,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             account_session_blob,
             &device.ip,
             device.mdns_ip.as_deref(),
+            crate::server::sideload::pairing_port(device.port),
             &device.udid,
             &device.pairing_blob,
             &app.bundle_id,
@@ -794,6 +874,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         account_session_blob,
         &device.ip,
         device.mdns_ip.as_deref(),
+        crate::server::sideload::pairing_port(device.port),
         &device.name,
         &device.udid,
         &device.pairing_blob,

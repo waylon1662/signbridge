@@ -3746,10 +3746,8 @@ async fn run_sign_sb(
             // Package identity recorded with completion (IF-05);
             // hashing the attempt dir's file is exact because the
             // promote rename moves these same bytes.
-            let signed_sha256 = tokio::fs::read(dir.join("signed.ipa"))
-                .await
-                .ok()
-                .map(|bytes| auth::hash_hex_bytes(&bytes));
+            let signed_sha256 =
+                auth::hash_hex_file(&dir.join("signed.ipa")).await;
             // Promote + record completion in one BEGIN IMMEDIATE
             // transaction guarded by the attempt generation: if a
             // recovery/retry superseded this runner, it neither

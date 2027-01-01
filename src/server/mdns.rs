@@ -137,6 +137,12 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
         _ => return,
     };
 
+    // Pairing port from the SRV record; announcements without a
+    // usable port fall back to the default.
+    let port = match info.get_port() {
+        0 => sideload::DEFAULT_PAIRING_PORT,
+        p => p,
+    };
     let ip = match pick_ip(info) {
         Some(ip) => ip,
         None => {
@@ -148,7 +154,7 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
     // Flood dedupe: the same announcement repeated within 30s is
     // processed once.
     {
-        let key = format!("{identifier}|{auth_tag}|{ip}");
+        let key = format!("{identifier}|{auth_tag}|{ip}|{port}");
         let now = std::time::Instant::now();
         let mut recent = recent_announcements()
             .lock()
@@ -261,6 +267,7 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
 
         let ip_str = ip.to_string();
         if device.mdns_ip.as_deref() == Some(ip_str.as_str())
+            && sideload::pairing_port(device.port) == port
             && same_ip_recently_verified(device.mdns_seen_at, auth::now())
         {
             // Same IP, recently handshake-verified: nothing to do.
@@ -284,7 +291,7 @@ async fn handle_resolved(state: &AppState, info: &mdns_sd::ServiceInfo) {
                 auth::mask_tail(&device.udid),
                 ip_str
             );
-            verify_and_store(state.clone(), device.id.clone(), device.udid.clone(), ip, pairing_bytes);
+            verify_and_store(state.clone(), device.id.clone(), device.udid.clone(), ip, port, pairing_bytes);
         }
         return;
     }
@@ -349,19 +356,26 @@ fn pick_ip_from(addrs: &[IpAddr]) -> Option<IpAddr> {
 
 /// Handshake-verify a changed mDNS address in the background
 /// (single-flight per device) and persist only on success.
-fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr, pairing: Vec<u8>) {
+fn verify_and_store(
+    state: AppState,
+    device_id: String,
+    udid: String,
+    ip: IpAddr,
+    port: u16,
+    pairing: Vec<u8>,
+) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     // SB-SRV-18 single-flight keeps the LATEST pending address:
     // dropping it meant a device that moved twice during one
     // verification kept the first (already stale) address.
-    static INFLIGHT: OnceLock<Mutex<HashMap<String, Option<(IpAddr, Vec<u8>)>>>> =
+    static INFLIGHT: OnceLock<Mutex<HashMap<String, Option<(IpAddr, u16, Vec<u8>)>>>> =
         OnceLock::new();
     let inflight = INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let mut map = inflight.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pending) = map.get_mut(&device_id) {
-            *pending = Some((ip, pairing));
+            *pending = Some((ip, port, pairing));
             return;
         }
         map.insert(device_id.clone(), None);
@@ -369,13 +383,13 @@ fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr
     tokio::spawn(async move {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            sideload::verify_pairing_at(&ip.to_string(), &pairing, &udid),
+            sideload::verify_pairing_at(&ip.to_string(), port, &pairing, &udid),
         )
         .await;
         match result {
             Ok(Ok(())) => {
                 if let Err(e) =
-                    db::update_device_mdns_ip(&state.db, &device_id, &ip.to_string()).await
+                    db::update_device_mdns_endpoint(&state.db, &device_id, &ip.to_string(), port).await
                 {
                     warn!("mDNS: verified update for {device_id} failed: {e}");
                 } else {
@@ -395,9 +409,9 @@ fn verify_and_store(state: AppState, device_id: String, udid: String, ip: IpAddr
             .unwrap_or_else(|p| p.into_inner())
             .remove(&device_id)
             .flatten();
-        if let Some((next_ip, next_pairing)) = pending {
-            if next_ip != ip {
-                verify_and_store(state, device_id, udid, next_ip, next_pairing);
+        if let Some((next_ip, next_port, next_pairing)) = pending {
+            if next_ip != ip || next_port != port {
+                verify_and_store(state, device_id, udid, next_ip, next_port, next_pairing);
             }
         }
     });

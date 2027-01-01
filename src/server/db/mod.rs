@@ -345,13 +345,25 @@ pub async fn claim_device_deletion(
 }
 
 pub async fn update_device_mdns_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Result<()> {
+    update_device_mdns_endpoint(pool, id, ip, 49152).await
+}
+
+/// Store a handshake-verified mDNS endpoint: address and the
+/// pairing port from the announcement SRV record (devices.port).
+pub async fn update_device_mdns_endpoint(
+    pool: &SqlitePool,
+    id: &str,
+    ip: &str,
+    port: u16,
+) -> sqlx::Result<()> {
     let now = chrono::Utc::now().timestamp();
-    sqlx::query!(
-        "UPDATE devices SET mdns_ip = ?, mdns_seen_at = ? WHERE id = ?",
-        ip,
-        now,
-        id
+    sqlx::query(
+        "UPDATE devices SET mdns_ip = ?, mdns_seen_at = ?, port = ? WHERE id = ?",
     )
+    .bind(ip)
+    .bind(now)
+    .bind(port as i64)
+    .bind(id)
     .execute(pool)
     .await?;
     Ok(())
@@ -396,7 +408,7 @@ pub async fn update_device_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Re
     // Manual IP change invalidates any mDNS-discovered address; the
     // manual address takes priority until mDNS re-verifies.
     sqlx::query(
-        "UPDATE devices SET ip = ?, mdns_ip = NULL, mdns_seen_at = NULL WHERE id = ?",
+        "UPDATE devices SET ip = ?, mdns_ip = NULL, mdns_seen_at = NULL, port = 49152 WHERE id = ?",
     )
     .bind(ip)
     .bind(id)
@@ -406,7 +418,7 @@ pub async fn update_device_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Re
 }
 
 pub async fn clear_device_mdns(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE devices SET mdns_ip = NULL, mdns_seen_at = NULL WHERE id = ?")
+    sqlx::query("UPDATE devices SET mdns_ip = NULL, mdns_seen_at = NULL, port = 49152 WHERE id = ?")
         .bind(id)
         .execute(pool)
         .await?;
@@ -1338,6 +1350,47 @@ pub async fn claim_job(pool: &SqlitePool, id: &str) -> sqlx::Result<bool> {
     Ok(result.rows_affected() > 0)
 }
 
+/// Cancel a queued job (CAS queued -> cancelled). Returns the
+/// job's status after the attempt: "cancelled" when this call
+/// cancelled it, "running" when a worker owns it (caller flags
+/// the in-process cancel registry; the worker stops at its next
+/// checkpoint), the terminal status when already finished, or
+/// None when no such job exists.
+pub async fn cancel_queued_job(
+    pool: &SqlitePool,
+    id: &str,
+) -> sqlx::Result<Option<String>> {
+    let now = chrono::Utc::now().timestamp();
+    let result = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', error = '用户取消', finished_at = ? \
+         WHERE id = ? AND status = 'queued'",
+    )
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() > 0 {
+        return Ok(Some("cancelled".to_string()));
+    }
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(status)
+}
+
+/// Delete a terminal job row. Active jobs are never deleted.
+pub async fn delete_terminal_job(pool: &SqlitePool, id: &str) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "DELETE FROM jobs WHERE id = ? AND status IN ('done', 'failed', 'cancelled')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 pub async fn update_job_status(
     pool: &SqlitePool,
     id: &str,
@@ -1458,6 +1511,38 @@ mod tests {
         .await
         .unwrap();
         (device_id, account_id, app_id)
+    }
+
+    #[tokio::test]
+    async fn cancel_and_delete_job_lifecycle() {
+        let pool = migrated_pool().await;
+        let (_d, _a, app_id) = seed_app(&pool, "cancel").await;
+        assert!(insert_job(&pool, "job-q", &app_id, "refresh")
+            .await
+            .unwrap());
+        // Queued: cancel lands, claim then refuses, delete works.
+        assert_eq!(
+            cancel_queued_job(&pool, "job-q").await.unwrap().as_deref(),
+            Some("cancelled")
+        );
+        assert!(!claim_job(&pool, "job-q").await.unwrap());
+        assert!(delete_terminal_job(&pool, "job-q").await.unwrap());
+        assert_eq!(cancel_queued_job(&pool, "job-q").await.unwrap(), None);
+        // Running: cancel reports running (registry path), delete
+        // refuses while active.
+        assert!(insert_job(&pool, "job-r", &app_id, "refresh")
+            .await
+            .unwrap());
+        assert!(claim_job(&pool, "job-r").await.unwrap());
+        assert_eq!(
+            cancel_queued_job(&pool, "job-r").await.unwrap().as_deref(),
+            Some("running")
+        );
+        assert!(!delete_terminal_job(&pool, "job-r").await.unwrap());
+        update_job_status(&pool, "job-r", "cancelled", Some("用户取消"))
+            .await
+            .unwrap();
+        assert!(delete_terminal_job(&pool, "job-r").await.unwrap());
     }
 
     #[test]

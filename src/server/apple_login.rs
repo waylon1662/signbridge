@@ -658,10 +658,17 @@ pub async fn begin_login(
                     attempt += 1;
                     // 每次尝试一套身份（client_info + user_agent 一起换）；
                     // 第 1 次用上次成功保存的身份。
-                    let identity = sideload::login_identity_for_attempt(
+                    let mut identity = sideload::login_identity_for_attempt(
                         attempt,
                         saved_identity.as_ref(),
                     );
+                    // BariStore-style fallback: identities carry a
+                    // serial for the first two attempts; after two
+                    // rejections the remaining attempts send no
+                    // serial header/cpd at all.
+                    if attempt > 2 {
+                        identity.serial_number = None;
+                    }
                     {
                         let mut prog = pending_clone.progress.lock().unwrap();
                         prog.attempt = attempt;

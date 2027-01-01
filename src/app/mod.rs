@@ -537,7 +537,7 @@ pub async fn register_device(
         .map_err(|e| ServerFnError::new(format!("base64 无效：{e}")))?;
 
     // Connect to the device, verify the pairing file, and auto-fetch its identity.
-    let (udid, name) = sideload::fetch_device_identity(&ip, &pairing_bytes)
+    let (udid, name) = sideload::fetch_device_identity(&ip, sideload::DEFAULT_PAIRING_PORT, &pairing_bytes)
         .await
         .map_err(|e| ServerFnError::new(format!("设备连接失败：{e}")))?;
 
@@ -847,7 +847,7 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
         .map_err(|_| ServerFnError::new("配对文件解密失败"))?;
 
     let installed =
-        sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), &pairing_bytes, &device.udid)
+        sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port), &pairing_bytes, &device.udid)
             .await
             .map_err(|e| ServerFnError::new(format!("设备不可达：{e}")))?;
 
@@ -964,7 +964,7 @@ pub async fn install_ipa(
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .ok_or_else(|| ServerFnError::new(format!("数据库中未找到设备 '{device_id}'")))?;
 
-    sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref())
+    sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port))
         .await
         .map_err(|e| {
             ServerFnError::new(format!(
@@ -1311,6 +1311,41 @@ pub async fn list_jobs() -> Result<Vec<QueueEntry>, ServerFnError> {
 }
 
 #[server]
+pub async fn cancel_job(job_id: String) -> Result<String, ServerFnError> {
+    use crate::server::{db, scheduler, state::AppState};
+    use leptos::prelude::use_context;
+
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    match db::cancel_queued_job(&state.db, &job_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+    {
+        Some(status) if status == "running" => {
+            scheduler::request_job_cancel(&job_id);
+            Ok("running".to_string())
+        }
+        Some(status) => Ok(status),
+        None => Err(ServerFnError::new("未找到任务")),
+    }
+}
+
+#[server]
+pub async fn delete_job(job_id: String) -> Result<(), ServerFnError> {
+    use crate::server::{db, state::AppState};
+    use leptos::prelude::use_context;
+
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("无状态"))?;
+    if db::delete_terminal_job(&state.db, &job_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+    {
+        Ok(())
+    } else {
+        Err(ServerFnError::new("任务还在排队/运行，先取消再删除"))
+    }
+}
+
+#[server]
 pub async fn job_status(job_id: String) -> Result<JobInfo, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
@@ -1402,6 +1437,7 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
         sideload::uninstall_app(
             &device.ip,
             device.mdns_ip.as_deref(),
+            sideload::pairing_port(device.port),
             &pairing_bytes,
             &app.bundle_id,
             &device.udid,
@@ -1497,10 +1533,10 @@ pub async fn reimport_pairing(
     // unreachable device both fail closed).
     // Manual IP first, mDNS address as fallback (onboard-created
     // devices may have no manual IP at all).
-    let fetched = match sideload::fetch_device_identity(&device.ip, &bytes).await {
+    let fetched = match sideload::fetch_device_identity(&device.ip, sideload::pairing_port(device.port), &bytes).await {
         Ok(v) => Ok(v),
         Err(manual_err) => match device.mdns_ip.as_deref().filter(|ip| *ip != device.ip) {
-            Some(ip) => sideload::fetch_device_identity(ip, &bytes).await.map_err(|e| {
+            Some(ip) => sideload::fetch_device_identity(ip, sideload::pairing_port(device.port), &bytes).await.map_err(|e| {
                 format!("{manual_err}（mDNS 地址也失败：{e}）")
             }),
             None => Err(manual_err.to_string()),
@@ -1885,7 +1921,7 @@ pub async fn probe_device(device_id: String) -> Result<DeviceProbe, ServerFnErro
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .ok_or_else(|| ServerFnError::new("未找到设备"))?;
 
-    let reachable_ms = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref())
+    let reachable_ms = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port))
         .await
         .ok();
 

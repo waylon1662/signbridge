@@ -39,7 +39,11 @@ use isideload::{
         teams::{DeveloperTeam, TeamsApi},
         v1::{app_ids::V1AppIdsApi, capabilities::CapabilitiesApi, v1_dev_url},
     },
-    sideload::{builder::MaxCertsBehavior, sideloader::Sideloader, SideloaderBuilder, TeamSelection},
+    sideload::{
+        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        sideloader::Sideloader,
+        SideloaderBuilder, TeamSelection,
+    },
     util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
 };
 use serde::Deserialize;
@@ -4581,6 +4585,30 @@ pub fn cleanup_orphan_dirs(state: &AppState) {
     if let Ok(entries) = std::fs::read_dir(PathBuf::from(&state.config.storage.ipa_dir)) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
+            // Stale one-shot temp packages from crashed installs
+            // (sb-install-*.ipa zips, *.ipa.tmp-* staging files).
+            if (name.starts_with("sb-install-") && name.ends_with(".ipa"))
+                || name.contains(".ipa.tmp-")
+            {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| {
+                        now.duration_since(t)
+                            .map(|d| d.as_secs() > 24 * 3600)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if stale
+                    && !entry
+                        .file_type()
+                        .map(|t| t.is_symlink())
+                        .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+                continue;
+            }
             if !name.starts_with("sign-cache.trash-") {
                 continue;
             }
@@ -5979,8 +6007,19 @@ pub(crate) async fn sign_ipa_guarded(
             })
             .storage(Box::new(db_storage))
             .machine_name("jas".to_string())
+            // Extensions reuse the main App ID/profile
+            // (AltStore useMainProfile style).
+            .extensions_behavior(ExtensionsBehaviorSelection::Fixed(
+                ExtensionsBehavior::ReuseMain,
+            ))
             .build();
 
+    let embedded_pairing = match target_udid {
+        Some(udid) => {
+            sideload::pairing_bytes_for_udid(&state.db, &state.crypto, udid).await
+        }
+        None => None,
+    };
     // NOTE: no device registration here (the request carries no UDID);
     // the profile covers devices already registered on the team.
     // SB-SRV-03: sign_app chains Apple calls (possibly certificate
@@ -5995,8 +6034,11 @@ pub(crate) async fn sign_ipa_guarded(
             ipa_path.clone(),
             team,
             None::<fn(f32) -> std::future::Ready<()>>,
-            None,
-            None,
+            // Embedded pairing (AltStore-style) when the target
+            // device is registered; cache key already includes
+            // the target UDID, so packages never cross devices.
+            embedded_pairing.as_deref(),
+            target_udid,
         ),
     )
     .await

@@ -2,7 +2,7 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 
 use crate::app::components::{job_kind_label, job_stage_label, job_status_label};
-use crate::app::{list_jobs, QueueEntry};
+use crate::app::{list_jobs, CancelJob, DeleteJob, QueueEntry};
 
 fn format_ts(ts: Option<i64>) -> String {
     match ts {
@@ -28,6 +28,13 @@ fn status_badge_class(status: &str) -> &'static str {
 pub fn Queue() -> impl IntoView {
     let trigger = RwSignal::new(0u32);
     let jobs = Resource::new(move || trigger.get(), |_| list_jobs());
+    let cancel_action = ServerAction::<CancelJob>::new();
+    let delete_action = ServerAction::<DeleteJob>::new();
+    Effect::new(move |_| {
+        if cancel_action.version().get() > 0 || delete_action.version().get() > 0 {
+            trigger.update(|n| *n += 1);
+        }
+    });
 
     let has_active = move || {
         jobs.get()
@@ -111,6 +118,9 @@ pub fn Queue() -> impl IntoView {
                                                     let stage = j.stage.clone();
                                                     let error = j.error.clone();
                                                     let attempts = j.attempts;
+                                                    let job_id = j.id.clone();
+                                                    let is_active = j.status == "queued"
+                                                        || j.status == "running";
                                                     view! {
                                                         <tr>
                                                             <td>{j.app_name}</td>
@@ -165,6 +175,39 @@ pub fn Queue() -> impl IntoView {
                                                             </td>
                                                             <td>{format_ts(j.started_at)}</td>
                                                             <td>{format_ts(j.finished_at)}</td>
+                                                            <td>
+                                                                {if is_active {
+                                                                    let id = job_id.clone();
+                                                                    view! {
+                                                                        <button
+                                                                            class="btn btn-sm btn-secondary"
+                                                                            on:click=move |_| {
+                                                                                cancel_action.dispatch(CancelJob {
+                                                                                    job_id: id.clone(),
+                                                                                });
+                                                                            }
+                                                                        >
+                                                                            "取消"
+                                                                        </button>
+                                                                    }
+                                                                    .into_any()
+                                                                } else {
+                                                                    let id = job_id.clone();
+                                                                    view! {
+                                                                        <button
+                                                                            class="btn btn-sm btn-secondary"
+                                                                            on:click=move |_| {
+                                                                                delete_action.dispatch(DeleteJob {
+                                                                                    job_id: id.clone(),
+                                                                                });
+                                                                            }
+                                                                        >
+                                                                            "删除"
+                                                                        </button>
+                                                                    }
+                                                                    .into_any()
+                                                                }}
+                                                            </td>
                                                         </tr>
                                                     }
                                                 })

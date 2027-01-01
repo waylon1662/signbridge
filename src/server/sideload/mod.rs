@@ -25,7 +25,9 @@ use isideload::{
         teams::TeamsApi,
     },
     sideload::{
-        builder::MaxCertsBehavior, sideloader::Sideloader, SideloaderBuilder, TeamSelection,
+        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        sideloader::Sideloader,
+        SideloaderBuilder, TeamSelection,
     },
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
@@ -52,11 +54,29 @@ async fn stage<T>(
         .map_err(|_| anyhow::anyhow!("{what} timed out after {secs}s"))?
 }
 
+/// Default remotepairing port; mDNS announcements may carry a
+/// different one, which is stored in devices.port after a
+/// verified handshake and used for every later connection.
+pub const DEFAULT_PAIRING_PORT: u16 = 49152;
+
+pub fn pairing_port(stored: i64) -> u16 {
+    u16::try_from(stored)
+        .ok()
+        .filter(|p| *p != 0)
+        .unwrap_or(DEFAULT_PAIRING_PORT)
+}
+
 async fn open_cdtunnel(
     device_ip: &str,
+    pairing_port: u16,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
-    stage(45, "CDTunnel setup", open_cdtunnel_inner(device_ip, pairing_bytes)).await
+    stage(
+        45,
+        "CDTunnel setup",
+        open_cdtunnel_inner(device_ip, pairing_port, pairing_bytes),
+    )
+    .await
 }
 
 /// Open a tunnel and prove the device at the other end is the
@@ -66,10 +86,12 @@ async fn open_cdtunnel(
 /// known device goes through here.
 async fn open_cdtunnel_verified(
     device_ip: &str,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
-    let (mut handle, mut handshake) = open_cdtunnel(device_ip, pairing_bytes).await?;
+    let (mut handle, mut handshake) =
+        open_cdtunnel(device_ip, pairing_port, pairing_bytes).await?;
     let actual = stage(15, "verify device UDID", async {
         let mut lockdown = handshake
             .connect::<LockdownClient>(&mut handle)
@@ -100,10 +122,11 @@ async fn open_cdtunnel_verified(
 /// Handshake + identity verification (mDNS changed-address check).
 pub async fn verify_pairing_at(
     device_ip: &str,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> Result<(), String> {
-    open_cdtunnel_verified(device_ip, pairing_bytes, expected_udid)
+    open_cdtunnel_verified(device_ip, pairing_port, pairing_bytes, expected_udid)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -111,6 +134,7 @@ pub async fn verify_pairing_at(
 
 async fn open_cdtunnel_inner(
     device_ip: &str,
+    pairing_port: u16,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
     let mut rpf = RpPairingFile::from_bytes(pairing_bytes)
@@ -118,14 +142,14 @@ async fn open_cdtunnel_inner(
 
     crate::server::auth::validate_device_ip(device_ip)
         .map_err(|e| anyhow::anyhow!(e))?;
-    info!("Connecting to RPPairing at {}:49152", mask_tail(device_ip));
+    info!("Connecting to RPPairing at {}:{pairing_port}", mask_tail(device_ip));
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((device_ip, 49152u16)),
+        tokio::net::TcpStream::connect((device_ip, pairing_port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {}:49152 timed out", mask_tail(device_ip)))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {}:49152 failed: {e}", mask_tail(device_ip)))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {}:{pairing_port} timed out", mask_tail(device_ip)))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {}:{pairing_port} failed: {e}", mask_tail(device_ip)))?;
 
     let socket = RpPairingSocket::new(stream);
     let mut rpc = RemotePairingClient::new(socket, "jas");
@@ -216,10 +240,11 @@ async fn open_cdtunnel_inner(
 async fn open_cdtunnel_preferring_mdns(
     manual_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
-    match open_cdtunnel_verified(manual_ip, pairing_bytes, expected_udid).await {
+    match open_cdtunnel_verified(manual_ip, pairing_port, pairing_bytes, expected_udid).await {
         Ok(out) => Ok(out),
         Err(manual_err) => {
             if let Some(ip) = mdns_ip.filter(|ip| *ip != manual_ip) {
@@ -228,7 +253,7 @@ async fn open_cdtunnel_preferring_mdns(
                     mask_tail(manual_ip),
                     mask_tail(ip)
                 );
-                return open_cdtunnel_verified(ip, pairing_bytes, expected_udid).await.map_err(|mdns_err| {
+                return open_cdtunnel_verified(ip, pairing_port, pairing_bytes, expected_udid).await.map_err(|mdns_err| {
                     anyhow::anyhow!("{manual_err} (mDNS fallback also failed: {mdns_err})")
                 });
             }
@@ -240,13 +265,15 @@ async fn open_cdtunnel_preferring_mdns(
 pub async fn list_installed_bundle_ids(
     device_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> anyhow::Result<std::collections::HashSet<String>> {
     stage(
         90,
         "list installed apps",
-        list_installed_bundle_ids_inner(device_ip, mdns_ip, pairing_bytes, expected_udid),
+        list_installed_bundle_ids_inner(device_ip, mdns_ip, pairing_port, pairing_bytes, expected_udid),
     )
     .await
 }
@@ -254,11 +281,12 @@ pub async fn list_installed_bundle_ids(
 async fn list_installed_bundle_ids_inner(
     device_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> anyhow::Result<std::collections::HashSet<String>> {
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_port, pairing_bytes, expected_udid).await?;
 
     let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
@@ -285,6 +313,8 @@ async fn list_installed_bundle_ids_inner(
 pub async fn uninstall_app(
     device_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     bundle_id: &str,
     expected_udid: &str,
@@ -292,7 +322,7 @@ pub async fn uninstall_app(
     stage(
         120,
         "uninstall app",
-        uninstall_app_inner(device_ip, mdns_ip, pairing_bytes, bundle_id, expected_udid),
+        uninstall_app_inner(device_ip, mdns_ip, pairing_port, pairing_bytes, bundle_id, expected_udid),
     )
     .await
 }
@@ -300,12 +330,13 @@ pub async fn uninstall_app(
 async fn uninstall_app_inner(
     device_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
     pairing_bytes: &[u8],
     bundle_id: &str,
     expected_udid: &str,
 ) -> anyhow::Result<()> {
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes, expected_udid).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_port, pairing_bytes, expected_udid).await?;
 
     let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
@@ -324,21 +355,24 @@ async fn uninstall_app_inner(
 /// Connect to a device, verify the pairing file, and return its UDID and name via lockdown
 pub async fn fetch_device_identity(
     device_ip: &str,
+    pairing_port: u16,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(String, String)> {
     stage(
         60,
         "fetch device identity",
-        fetch_device_identity_inner(device_ip, pairing_bytes),
+        fetch_device_identity_inner(device_ip, pairing_port, pairing_bytes),
     )
     .await
 }
 
 async fn fetch_device_identity_inner(
     device_ip: &str,
+    pairing_port: u16,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(String, String)> {
-    let (mut handle, mut handshake) = open_cdtunnel(device_ip, pairing_bytes).await?;
+    let (mut handle, mut handshake) =
+        open_cdtunnel(device_ip, pairing_port, pairing_bytes).await?;
 
     let mut lockdown = handshake
         .connect::<LockdownClient>(&mut handle)
@@ -364,30 +398,34 @@ async fn fetch_device_identity_inner(
     Ok((udid, name))
 }
 
-/// TCP-level reachability check on port 49152 against a single address.
+/// TCP-level reachability check on the pairing port against a single address.
 /// Returns round-trip ms.
-async fn tcp_ping_one(ip: &str) -> anyhow::Result<u64> {
+async fn tcp_ping_one(ip: &str, pairing_port: u16) -> anyhow::Result<u64> {
     crate::server::auth::validate_device_ip(ip).map_err(|e| anyhow::anyhow!(e))?;
     let start = std::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((ip, 49152u16)),
+        tokio::net::TcpStream::connect((ip, pairing_port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {}:49152 timed out", mask_tail(ip)))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {}:49152 failed: {e}", mask_tail(ip)))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {}:{pairing_port} timed out", mask_tail(ip)))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {}:{pairing_port} failed: {e}", mask_tail(ip)))?;
     Ok(start.elapsed().as_millis() as u64)
 }
 
-/// TCP-level reachability check on port 49152: manual IP first,
+/// TCP-level reachability check on the pairing port: manual IP first,
 /// mDNS address as fallback (mirrors the tunnel order).
-pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<u64> {
-    match tcp_ping_one(device_ip).await {
+pub async fn tcp_ping(
+    device_ip: &str,
+    mdns_ip: Option<&str>,
+    pairing_port: u16,
+) -> anyhow::Result<u64> {
+    match tcp_ping_one(device_ip, pairing_port).await {
         Ok(ms) => Ok(ms),
         Err(manual_err) => {
             if let Some(ip) = mdns_ip.filter(|&m| m != device_ip) {
                 info!("Manual IP {} unreachable; trying mDNS IP {}", mask_tail(device_ip), mask_tail(ip));
-                return tcp_ping_one(ip).await.map_err(|mdns_err| {
+                return tcp_ping_one(ip, pairing_port).await.map_err(|mdns_err| {
                     anyhow::anyhow!("{manual_err} (mDNS IP also unreachable: {mdns_err})")
                 });
             }
@@ -746,20 +784,27 @@ pub fn account_storage_prefix_raw(apple_id: &str) -> String {
 pub struct LoginIdentity {
     pub client_info: String,
     pub user_agent: String,
+    /// Per-identity fake-Mac serial (X-Apple-I-SRL-NO), persisted
+    /// with the identity so provisioning, SRP cpd and later
+    /// sessions present the same serial. None = no serial header
+    /// (fallback after two serial-bearing rejections; also the
+    /// shape of identities saved before this field existed).
+    #[serde(default)]
+    pub serial_number: Option<String>,
 }
 
-const LOGIN_IDENTITIES: &[(&str, &str, &str, &str)] = &[
-    // (型号, macOS版本;构建号, CFNetwork, Darwin)
-    ("MacBookPro17,1", "27.2.1;26B131", "3896.200.61", "27.2.0"),
-    ("MacBookPro18,3", "27.2.1;26B131", "3896.200.62", "27.2.0"),
-    ("MacBookPro18,4", "27.2.0;26B100", "3896.200.41", "27.2.0"),
-    ("MacBookAir10,1", "27.1.1;26A343", "3896.100.51", "27.1.0"),
-    ("Macmini9,1", "27.1.0;26A335", "3896.100.31", "27.1.0"),
-    ("iMac21,1", "27.0.1;26A434", "3896.60.41", "27.0.0"),
-    ("MacBookPro16,2", "26.2.0;25C56", "3860.200.71", "25.2.0"),
-    ("MacBookAir9,1", "26.1.0;25B78", "3860.100.51", "25.1.0"),
-    ("Macmini8,1", "26.0.1;25A362", "3860.60.41", "25.0.0"),
-    ("iMac20,1", "25.7.0;24G84", "3826.600.41", "24.6.0"),
+const LOGIN_IDENTITIES: &[(&str, &str, &str, &str, &str)] = &[
+    // (型号, macOS版本;构建号, CFNetwork, Darwin, 序列号)
+    ("MacBookPro17,1", "27.2.1;26B131", "3896.200.61", "27.2.0", "C02000010001"),
+    ("MacBookPro18,3", "27.2.1;26B131", "3896.200.62", "27.2.0", "C02000010002"),
+    ("MacBookPro18,4", "27.2.0;26B100", "3896.200.41", "27.2.0", "C02000010003"),
+    ("MacBookAir10,1", "27.1.1;26A343", "3896.100.51", "27.1.0", "C02000010004"),
+    ("Macmini9,1", "27.1.0;26A335", "3896.100.31", "27.1.0", "C02000010005"),
+    ("iMac21,1", "27.0.1;26A434", "3896.60.41", "27.0.0", "C02000010006"),
+    ("MacBookPro16,2", "26.2.0;25C56", "3860.200.71", "25.2.0", "C02000010007"),
+    ("MacBookAir9,1", "26.1.0;25B78", "3860.100.51", "25.1.0", "C02000010008"),
+    ("Macmini8,1", "26.0.1;25A362", "3860.60.41", "25.0.0", "C02000010009"),
+    ("iMac20,1", "25.7.0;24G84", "3826.600.41", "24.6.0", "C02000010010"),
 ];
 
 /// Identity offers per login. Apple refuses most new anisette
@@ -771,13 +816,14 @@ const LOGIN_IDENTITIES: &[(&str, &str, &str, &str)] = &[
 pub const LOGIN_MAX_ATTEMPTS: u32 = 10;
 const CLIENT_IDENTITY_KEY: &str = "client_identity_v1";
 
-fn identity_from_tuple(t: &(&str, &str, &str, &str)) -> LoginIdentity {
+fn identity_from_tuple(t: &(&str, &str, &str, &str, &str)) -> LoginIdentity {
     LoginIdentity {
         client_info: format!(
             "<{}> <Mac OS X;{}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
             t.0, t.1
         ),
         user_agent: format!("akd/1.0 CFNetwork/{} Darwin/{}", t.2, t.3),
+        serial_number: Some(t.4.to_string()),
     }
 }
 
@@ -786,7 +832,25 @@ fn identity_from_tuple(t: &(&str, &str, &str, &str)) -> LoginIdentity {
 pub fn login_identity_for_attempt(attempt: u32, saved: Option<&LoginIdentity>) -> LoginIdentity {
     if attempt <= 1 {
         if let Some(s) = saved {
-            return s.clone();
+            let mut identity = s.clone();
+            if identity.serial_number.is_none() {
+                // Identity saved before serials existed: adopt the
+                // matching table serial (or the first) so the
+                // identity gains a stable serial from now on and
+                // is persisted with it on next successful login.
+                identity.serial_number = Some(
+                    LOGIN_IDENTITIES
+                        .iter()
+                        .find(|t| {
+                            let cand = identity_from_tuple(t);
+                            cand.client_info == identity.client_info
+                                && cand.user_agent == identity.user_agent
+                        })
+                        .map(|t| t.4.to_string())
+                        .unwrap_or_else(|| LOGIN_IDENTITIES[0].4.to_string()),
+                );
+            }
+            return identity;
         }
         return identity_from_tuple(&LOGIN_IDENTITIES[0]);
     }
@@ -795,7 +859,10 @@ pub fn login_identity_for_attempt(attempt: u32, saved: Option<&LoginIdentity>) -
         .and_then(|s| {
             LOGIN_IDENTITIES
                 .iter()
-                .position(|t| &identity_from_tuple(t) == s)
+                .position(|t| {
+                let cand = identity_from_tuple(t);
+                cand.client_info == s.client_info && cand.user_agent == s.user_agent
+            })
         })
         .unwrap_or(0);
     let mut idx = first_idx;
@@ -838,6 +905,24 @@ pub fn mask_login_identity(attempt: u32, id: &LoginIdentity) -> crate::app::Logi
         client_info_masked: format!("<{model}> <Mac OS X;{os_ver};…> <com.apple.AuthKit/1 (…)>"),
         user_agent_masked: format!("akd/1.0 CFNetwork/… Darwin/{darwin}"),
     }
+}
+
+/// Decrypted pairing bytes for a registered device UDID, for
+/// embedding into special apps at sign time. None when the
+/// device is unknown or the blob does not decrypt.
+pub async fn pairing_bytes_for_udid(
+    pool: &SqlitePool,
+    crypto: &Crypto,
+    udid: &str,
+) -> Option<Vec<u8>> {
+    let devices = crate::server::db::list_devices(pool).await.ok()?;
+    let device = devices.into_iter().find(|d| d.udid == udid)?;
+    crypto
+        .decrypt_with_context(
+            &crate::server::crypto::ctx_device_pairing(&device.udid),
+            &device.pairing_blob,
+        )
+        .ok()
 }
 
 pub async fn load_saved_login_identity(
@@ -903,7 +988,17 @@ pub async fn build_anisette_provider_with_identity(
         .await
         .map_err(|e| anyhow::anyhow!("Anisette storage load failed: {e}"))?;
 
-    let provider = RemoteV3AnisetteProvider::new(&proxied_url, Box::new(storage), "0".to_string())
+    let provider = RemoteV3AnisetteProvider::new(
+        &proxied_url,
+        Box::new(storage),
+        // Identity serial; empty string = send no serial header
+        // (fork semantics). No identity at all keeps the legacy
+        // default serial ("0") previous builds always sent.
+        match identity {
+            Some(id) => id.serial_number.clone().unwrap_or_default(),
+            None => "0".to_string(),
+        },
+    )
         .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))?;
     Ok(match identity {
         Some(id) => provider.set_client_info_override(Some(
@@ -1672,6 +1767,7 @@ pub async fn install_ipa(
     _encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
     device_name: &str,
     device_udid: &str,
     encrypted_pairing: &[u8],
@@ -1697,7 +1793,7 @@ pub async fn install_ipa(
         )
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes, device_udid).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_port, &pairing_bytes, device_udid).await?;
 
     // Portal segment only: session, team, device registration,
     // signing. The lock is dropped before zipping/upload/install.
@@ -1732,6 +1828,12 @@ pub async fn install_ipa(
                     })
                     .storage(Box::new(db_storage))
                     .machine_name("jas".to_string())
+                    // Extensions reuse the main App ID/profile
+                    // (AltStore useMainProfile style): no extra
+                    // App IDs burned on appex bundles.
+                    .extensions_behavior(ExtensionsBehaviorSelection::Fixed(
+                        ExtensionsBehavior::ReuseMain,
+                    ))
                     .build();
             let teams = sideloader
                 .get_dev_session()
@@ -1755,8 +1857,10 @@ pub async fn install_ipa(
                     PathBuf::from(ipa_path),
                     Some(team),
                     None::<fn(f32) -> std::future::Ready<()>>,
-                    None,
-                    None,
+                    // Embedded pairing (AltStore-style): special
+                    // apps get the pairing file + UDID baked in.
+                    Some(&pairing_bytes),
+                    Some(device_udid),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("sign_app failed: {e}"))?;
@@ -1924,6 +2028,7 @@ pub async fn refresh_provisioning_profile(
     _encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
+    pairing_port: u16,
     device_udid: &str,
     encrypted_pairing: &[u8],
     bundle_id: &str,
@@ -1982,7 +2087,7 @@ pub async fn refresh_provisioning_profile(
 
     stage(5 * 60, "install provisioning profile", async {
         let (mut handle, mut handshake) =
-            open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes, device_udid).await?;
+            open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_port, &pairing_bytes, device_udid).await?;
         info!("Connecting Misagent");
         let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake)
             .await
@@ -2045,6 +2150,31 @@ mod identity_tests {
         let (same, none) = isolate_extracted_app(&plain);
         assert_eq!(same, plain);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn identities_carry_distinct_nonzero_serials() {
+        let mut seen = std::collections::HashSet::new();
+        for attempt in 1..=LOGIN_MAX_ATTEMPTS {
+            let id = login_identity_for_attempt(attempt, None);
+            let serial = id.serial_number.expect("serial present");
+            assert!(serial.chars().any(|c| c != '0'));
+            assert!(seen.insert(serial), "serial reused at attempt {attempt}");
+        }
+        // Saved identity without a serial (pre-serial shape)
+        // adopts a stable one; old JSON still deserializes.
+        let old: LoginIdentity = serde_json::from_str(
+            r#"{"client_info":"<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"}"#,
+        )
+        .unwrap();
+        assert!(old.serial_number.is_none());
+        let adopted = login_identity_for_attempt(1, Some(&old));
+        assert_eq!(adopted.serial_number.as_deref(), Some("C02000010001"));
+        assert_eq!(pairing_port(49152), 49152);
+        assert_eq!(pairing_port(62078), 62078);
+        assert_eq!(pairing_port(0), DEFAULT_PAIRING_PORT);
+        assert_eq!(pairing_port(-1), DEFAULT_PAIRING_PORT);
+        assert_eq!(pairing_port(70000), DEFAULT_PAIRING_PORT);
     }
 
     #[test]

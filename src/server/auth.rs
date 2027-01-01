@@ -270,6 +270,22 @@ pub fn hash_hex_bytes(input: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Streaming SHA-256 of a file (large IPAs never enter memory).
+pub async fn hash_hex_file(path: &std::path::Path) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(hex::encode(h.finalize()))
+}
+
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }

@@ -76,6 +76,11 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/admin/accounts", get(list_accounts))
         .route("/helper/api/admin/apps", get(list_apps))
         .route("/helper/api/admin/jobs", get(list_jobs))
+        .route("/helper/api/admin/jobs/{id}/cancel", post(cancel_job))
+        .route(
+            "/helper/api/admin/jobs/{id}/delete",
+            post(delete_job).delete(delete_job),
+        )
         .route("/helper/api/admin/logs", get(list_logs))
         .route("/helper/api/admin/settings", get(get_settings))
         .route("/helper/api/admin/apps/{id}/refresh", post(refresh_app))
@@ -510,6 +515,74 @@ async fn list_jobs(
             "serverTime": auth::now(),
         }))
         .into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// 取消队列任务：排队中立即取消；运行中标记取消，worker 在
+/// 下一个检查点停（不重试）；已结束的报冲突。
+async fn cancel_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    match db::cancel_queued_job(&state.db, &id).await {
+        Ok(Some(status)) if status == "cancelled" => {
+            Json(json!({ "ok": true, "jobId": id, "status": "cancelled" }))
+                .into_response()
+        }
+        Ok(Some(status)) if status == "running" => {
+            scheduler::request_job_cancel(&id);
+            Json(json!({
+                "ok": true, "jobId": id, "status": "running",
+                "cancelRequested": true,
+            }))
+            .into_response()
+        }
+        Ok(Some(status)) => api_error(
+            StatusCode::CONFLICT,
+            "job_not_cancellable",
+            format!("任务已{status}，不能取消"),
+        ),
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "job_not_found",
+            "未找到任务",
+        ),
+        Err(e) => internal(e),
+    }
+}
+
+/// 删除已结束的任务记录；排队/运行中的先取消再删。
+async fn delete_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    match db::delete_terminal_job(&state.db, &id).await {
+        Ok(true) => {
+            Json(json!({ "ok": true, "jobId": id, "deleted": true }))
+                .into_response()
+        }
+        Ok(false) => match db::get_job(&state.db, &id).await {
+            Ok(Some(job)) => api_error(
+                StatusCode::CONFLICT,
+                "job_active",
+                format!("任务{}中，先取消再删除", job.status),
+            ),
+            Ok(None) => api_error(
+                StatusCode::NOT_FOUND,
+                "job_not_found",
+                "未找到任务",
+            ),
+            Err(e) => internal(e),
+        },
         Err(e) => internal(e),
     }
 }
@@ -1041,6 +1114,7 @@ async fn delete_app(
         if let Err(e) = sideload::uninstall_app(
             &device.ip,
             device.mdns_ip.as_deref(),
+            sideload::pairing_port(device.port),
             &pairing_bytes,
             &app.bundle_id,
             &device.udid,
@@ -1577,10 +1651,10 @@ async fn admin_pairing_import(
     // rppairing 实连验归属（手动 IP 优先、mDNS 兜底），与门户一致。
     let mut verified_live = false;
     if pairing_type == "rppairing" {
-        let fetched = match sideload::fetch_device_identity(&device.ip, &bytes).await {
+        let fetched = match sideload::fetch_device_identity(&device.ip, sideload::pairing_port(device.port), &bytes).await {
             Ok(v) => Ok(v),
             Err(manual_err) => match device.mdns_ip.as_deref().filter(|ip| *ip != device.ip) {
-                Some(ip) => sideload::fetch_device_identity(ip, &bytes)
+                Some(ip) => sideload::fetch_device_identity(ip, sideload::pairing_port(device.port), &bytes)
                     .await
                     .map_err(|e| format!("{manual_err}（mDNS 地址也失败：{e}）")),
                 None => Err(manual_err.to_string()),
@@ -1877,7 +1951,7 @@ async fn admin_install_ipa(
         Ok(None) => return not_found("设备"),
         Err(e) => return internal(e),
     };
-    if let Err(e) = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref()).await {
+    if let Err(e) = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port)).await {
         return api_error(
             StatusCode::BAD_GATEWAY,
             "device_unreachable",
