@@ -1800,6 +1800,7 @@ async fn admin_device_sync(
     let installed = match sideload::list_installed_bundle_ids(
         &device.ip,
         device.mdns_ip.as_deref(),
+        sideload::pairing_port(device.port),
         &pairing_bytes,
         &device.udid,
     )

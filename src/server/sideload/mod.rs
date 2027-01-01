@@ -266,7 +266,6 @@ pub async fn list_installed_bundle_ids(
     device_ip: &str,
     mdns_ip: Option<&str>,
     pairing_port: u16,
-    pairing_port: u16,
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> anyhow::Result<std::collections::HashSet<String>> {
@@ -313,7 +312,6 @@ async fn list_installed_bundle_ids_inner(
 pub async fn uninstall_app(
     device_ip: &str,
     mdns_ip: Option<&str>,
-    pairing_port: u16,
     pairing_port: u16,
     pairing_bytes: &[u8],
     bundle_id: &str,
