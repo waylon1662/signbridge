@@ -128,12 +128,19 @@ pub enum LoginFailure {
     /// -45061: identity not provisioned for this server; reset
     /// once and retry.
     IdentityNotProvisioned,
-    /// -20970/-20101/-22406: credentials. Stop at once — more
-    /// attempts with the same password risk a lock. (-20970 also
-    /// fires when the SRP exchange names no app; isideload now
-    /// sends the app-name headers, so a remaining -20970 means
-    /// Apple does not know the account.)
+    /// -20101/-22406, or -20970 after the initial request:
+    /// credentials. Stop at once — more attempts with the same
+    /// password risk a lock.
     Credentials,
+    /// -20970 during the *initial* GrandSlam request: Apple
+    /// rejects before the password is ever verified (observed
+    /// 2027-01-01: valid account, existing anisette state,
+    /// instant -20970). That is an identity/environment screen,
+    /// not a credential verdict, so discard the anisette state
+    /// and retry with a fresh identity, capped like the other
+    /// environment failures. If every fresh identity still gets
+    /// -20970 the account name itself is likely wrong.
+    AccountInitialRefused,
     /// 429 / locked account: stop at once.
     RateLimited,
     /// -80045/-80046/-23782: Apple refuses the client
@@ -156,6 +163,7 @@ pub enum LoginFailure {
 /// or re-ask 2FA, so they stop much sooner.
 pub const LOGIN_ENV_MAX_FAILURES: u32 = 5;
 pub const LOGIN_NETWORK_MAX_FAILURES: u32 = 5;
+pub const LOGIN_ACCOUNT_INITIAL_MAX_FAILURES: u32 = 5;
 
 /// Whole-token match: "429" inside a longer number/identifier
 /// (14290, 4290, abc429) is not an HTTP 429.
@@ -183,6 +191,8 @@ pub fn classify_login_failure(msg: &str) -> LoginFailure {
         LoginFailure::IdentityRefused
     } else if msg.contains("-45061") {
         LoginFailure::IdentityNotProvisioned
+    } else if msg.contains("-20970") && msg.contains("initial login request") {
+        LoginFailure::AccountInitialRefused
     } else if msg.contains("-20970") || msg.contains("-20101") || msg.contains("-22406") {
         LoginFailure::Credentials
     } else if contains_token(msg, "429") || msg.contains("-20209") {
@@ -249,6 +259,9 @@ pub fn login_should_retry(
             }
             LoginFailure::Network => {
                 class_failures < LOGIN_NETWORK_MAX_FAILURES
+            }
+            LoginFailure::AccountInitialRefused => {
+                class_failures < LOGIN_ACCOUNT_INITIAL_MAX_FAILURES
             }
             LoginFailure::Credentials
             | LoginFailure::RateLimited
@@ -480,6 +493,7 @@ pub async fn begin_login(
                 let mut reset_45061_done = false;
                 let mut env_failures: u32 = 0;
                 let mut network_failures: u32 = 0;
+                let mut account_initial_failures: u32 = 0;
                 // One failed attempt (anisette init, account init
                 // or the login itself): classify, log the redacted
                 // error chain, then either return the terminal
@@ -500,6 +514,10 @@ pub async fn begin_login(
                             LoginFailure::Network => {
                                 $net += 1;
                                 $net
+                            }
+                            LoginFailure::AccountInitialRefused => {
+                                account_initial_failures += 1;
+                                account_initial_failures
                             }
                             _ => 0,
                         };
@@ -1457,6 +1475,7 @@ mod tests {
         let mut reset_done = false;
         let mut env_failures = 0;
         let mut network_failures = 0;
+        let mut account_initial_failures = 0;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1481,6 +1500,10 @@ mod tests {
                 LoginFailure::Network => {
                     network_failures += 1;
                     network_failures
+                }
+                LoginFailure::AccountInitialRefused => {
+                    account_initial_failures += 1;
+                    account_initial_failures
                 }
                 _ => 0,
             };
@@ -1531,6 +1554,17 @@ mod tests {
             Outcome::Failed { attempts: 1, failure: LoginFailure::Credentials }
         );
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn initial_20970_retries_fresh_identity_capped() {
+        let msg = "GrandSlam error during initial login request: Auth error -20970: Your account information was entered incorrectly.";
+        assert_eq!(classify_login_failure(msg), LoginFailure::AccountInitialRefused);
+        let (o, _) = simulate(&[msg, msg, "ok"], None);
+        assert_eq!(o, Outcome::LoggedIn { attempts: 3 });
+        let answers = vec![msg; 10];
+        let (o, _) = simulate(&answers, None);
+        assert_eq!(o, Outcome::Failed { attempts: LOGIN_ACCOUNT_INITIAL_MAX_FAILURES, failure: LoginFailure::AccountInitialRefused });
     }
 
     #[test]
