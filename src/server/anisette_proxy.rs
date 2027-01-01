@@ -390,14 +390,42 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
             },
         );
     }
-    tokio::spawn(async move {
-        let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        });
-        if let Err(e) = serve.await {
-            tracing::error!("Anisette proxy for {} stopped: {e}", auth::mask_tail(&base));
-        }
-    });
+    // The listener must outlive the caller's runtime: Apple
+    // login runs on a dedicated thread with its own
+    // current_thread runtime, and a listener spawned there died
+    // with that runtime at thread end while the static registry
+    // kept handing out its (now dead) loopback port — every
+    // later login then failed at get_headers with "error
+    // sending request for url (http://127.0.0.1:…)". Serve on a
+    // dedicated thread with its own runtime instead, and drop
+    // the registry entry when serving ends so a dead port is
+    // never handed out again.
+    let base_for_thread = base.clone();
+    std::thread::Builder::new()
+        .name("anisette-proxy".to_string())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("anisette proxy runtime");
+            rt.block_on(async move {
+                let serve =
+                    axum::serve(listener, app).with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    });
+                if let Err(e) = serve.await {
+                    tracing::error!(
+                        "Anisette proxy for {} stopped: {e}",
+                        auth::mask_tail(&base_for_thread)
+                    );
+                }
+            });
+            let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
+            if map.get(&base_for_thread).map(|e| e.port) == Some(local_port) {
+                map.remove(&base_for_thread);
+            }
+        })
+        .map_err(|e| format!("Anisette 代理线程启动失败：{e}"))?;
     Ok(format!("http://127.0.0.1:{local_port}/{token}"))
 }
 
@@ -1007,5 +1035,37 @@ mod tests {
             Err(_) => {}
         }
         assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Regression: the proxy listener used to be spawned on the
+    /// caller's runtime. Apple login's dedicated thread runtime
+    /// dropped at thread end, killing the listener while the
+    /// registry kept returning its dead port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn anisette_proxy_survives_caller_runtime_drop() {
+        let upstream = Router::new().route(
+            "/v3/client_info",
+            get(|| async { Json(json!({"ok": true})) }),
+        );
+        let upstream_port = spawn_mock(upstream).await;
+        let upstream_url = format!("http://127.0.0.1:{upstream_port}");
+        // Create the proxy from a throwaway runtime, like the
+        // apple-login thread does, then drop that runtime.
+        let proxy = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move { proxied_anisette_url(&upstream_url).await.unwrap() })
+        })
+        .join()
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("{proxy}/v3/client_info"))
+            .send()
+            .await
+            .expect("proxy listener must survive caller runtime drop");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
