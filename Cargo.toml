@@ -48,7 +48,7 @@ base64 = { version = "0.22" }
 # -20970 since 2026-12-25 without checking the account.
 # SignBridge fork of isideload 1.0.4 (c9509ae8): serial header/cpd
 # plumbing + entitlement retention. Upstream serial_number was unused.
-isideload = { git = "https://github.com/waylon1662/isideload", rev = "7a500fc28eed52419aca7d28ed60c53942c8d4fc", optional = true, default-features = false, features = [
+isideload = { git = "https://github.com/waylon1662/isideload", rev = "7eb6cfb1e2d26ae888a603224bd7ba3af7475d5c", optional = true, default-features = false, features = [
   "install",
   "tokio-mt",
 ] }
