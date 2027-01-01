@@ -414,6 +414,7 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
                 .enable_all()
                 .build()
                 .expect("anisette proxy runtime");
+            let base_for_serve = base_for_thread.clone();
             rt.block_on(async move {
                 let listener = match tokio::net::TcpListener::from_std(std_listener) {
                     Ok(listener) => listener,
@@ -429,7 +430,7 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
                 if let Err(e) = serve.await {
                     tracing::error!(
                         "Anisette proxy for {} stopped: {e}",
-                        auth::mask_tail(&base_for_thread)
+                        auth::mask_tail(&base_for_serve)
                     );
                 }
             });
