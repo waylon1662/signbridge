@@ -2185,8 +2185,8 @@ mod identity_tests {
         let masked = mask_login_identity(1, &id);
         assert!(masked.client_info_masked.contains("MacBookPro17,1"));
         assert!(!masked.client_info_masked.contains("25C56"));
-        assert!(!masked.user_agent_masked.contains("3896"));
-        assert!(masked.user_agent_masked.contains("Darwin/27.2.0"));
+        assert!(!masked.user_agent_masked.contains("3860"));
+        assert!(masked.user_agent_masked.contains("Darwin/25.2.0"));
     }
 }
 
