@@ -793,16 +793,20 @@ pub struct LoginIdentity {
 
 const LOGIN_IDENTITIES: &[(&str, &str, &str, &str, &str)] = &[
     // (型号, macOS版本;构建号, CFNetwork, Darwin, 序列号)
-    ("MacBookPro17,1", "27.2.1;26B131", "3896.200.61", "27.2.0", "C02000010001"),
-    ("MacBookPro18,3", "27.2.1;26B131", "3896.200.62", "27.2.0", "C02000010002"),
-    ("MacBookPro18,4", "27.2.0;26B100", "3896.200.41", "27.2.0", "C02000010003"),
-    ("MacBookAir10,1", "27.1.1;26A343", "3896.100.51", "27.1.0", "C02000010004"),
-    ("Macmini9,1", "27.1.0;26A335", "3896.100.31", "27.1.0", "C02000010005"),
-    ("iMac21,1", "27.0.1;26A434", "3896.60.41", "27.0.0", "C02000010006"),
+    // 26.2.2;25C56 first: upstream (iloader #1648) reports it
+    // passes GrandSlam, while Mac OS X;27.2.1 identities get
+    // -22410 identity/device-id mismatch (observed 2027-01-01
+    // after 2FA). 27.x entries stay only as last-resort rotation.
+    ("MacBookPro17,1", "26.2.2;25C56", "3860.200.71", "25.2.0", "C02000010001"),
+    ("MacBookPro18,3", "26.2.2;25C56", "3860.200.72", "25.2.0", "C02000010002"),
     ("MacBookPro16,2", "26.2.0;25C56", "3860.200.71", "25.2.0", "C02000010007"),
     ("MacBookAir9,1", "26.1.0;25B78", "3860.100.51", "25.1.0", "C02000010008"),
     ("Macmini8,1", "26.0.1;25A362", "3860.60.41", "25.0.0", "C02000010009"),
     ("iMac20,1", "25.7.0;24G84", "3826.600.41", "24.6.0", "C02000010010"),
+    ("MacBookPro18,4", "27.2.0;26B100", "3896.200.41", "27.2.0", "C02000010003"),
+    ("MacBookAir10,1", "27.1.1;26A343", "3896.100.51", "27.1.0", "C02000010004"),
+    ("Macmini9,1", "27.1.0;26A335", "3896.100.31", "27.1.0", "C02000010005"),
+    ("iMac21,1", "27.0.1;26A434", "3896.60.41", "27.0.0", "C02000010006"),
 ];
 
 /// Identity offers per login. Apple refuses most new anisette
@@ -2180,7 +2184,7 @@ mod identity_tests {
         let id = login_identity_for_attempt(1, None);
         let masked = mask_login_identity(1, &id);
         assert!(masked.client_info_masked.contains("MacBookPro17,1"));
-        assert!(!masked.client_info_masked.contains("26B131"));
+        assert!(!masked.client_info_masked.contains("25C56"));
         assert!(!masked.user_agent_masked.contains("3896"));
         assert!(masked.user_agent_masked.contains("Darwin/27.2.0"));
     }

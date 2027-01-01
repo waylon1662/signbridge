@@ -122,8 +122,12 @@ pub const LOGIN_RETRY_MESSAGE: &str = "服务器正在自动重试，请稍等�
 /// the whole login chain can be simulated in tests without Apple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginFailure {
-    /// -29004: Apple refuses this anisette identity for good;
-    /// discard it and offer a fresh one after a slow backoff.
+    /// -29004 / -22410: Apple refuses this anisette identity
+    /// (device-id / client_info mismatch; -22410 observed
+    /// 2027-01-01 after 2FA with a Mac OS X;27.2.1 identity,
+    /// upstream iloader #1648); discard the anisette state and
+    /// offer a fresh identity after a slow backoff, within the
+    /// unified LOGIN_MAX_ATTEMPTS (10) total budget.
     IdentityRefused,
     /// -45061: identity not provisioned for this server; reset
     /// once and retry.
@@ -190,7 +194,7 @@ pub fn classify_login_failure(msg: &str) -> LoginFailure {
     if msg.contains(crate::server::auth::PORTAL_EXTERNAL_TIMEOUT_CODE) {
         return LoginFailure::Other;
     }
-    if msg.contains("-29004") {
+    if msg.contains("-29004") || msg.contains("-22410") {
         LoginFailure::IdentityRefused
     } else if msg.contains("-45061") {
         LoginFailure::IdentityNotProvisioned
@@ -1557,6 +1561,23 @@ mod tests {
         );
         assert_eq!(b.len(), 9);
         assert!(b.iter().all(|s| (5..=20).contains(s)));
+    }
+
+    #[test]
+    fn identity_mismatch_22410_retries_fresh_identity() {
+        // Real chain tail (2027-01-01): GrandSlam after 2FA,
+        // CFNetwork in the chain must not make it "network".
+        let msg = "Failed to login again: GrandSlam initial: Auth error -22410 (akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0)";
+        assert_eq!(classify_login_failure(msg), LoginFailure::IdentityRefused);
+        let (o, _) = simulate(&[msg, "ok"], None);
+        assert_eq!(o, Outcome::LoggedIn { attempts: 2 });
+        let answers = vec![msg; 30];
+        let (o, b) = simulate(&answers, None);
+        assert_eq!(
+            o,
+            Outcome::Failed { attempts: crate::server::sideload::LOGIN_MAX_ATTEMPTS, failure: LoginFailure::IdentityRefused }
+        );
+        assert_eq!(b.len(), 9);
     }
 
     #[test]
