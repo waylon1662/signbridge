@@ -158,12 +158,15 @@ pub enum LoginFailure {
 }
 
 /// Per-class retry caps (failures of that class, including the
-/// current one). IdentityRefused keeps the full 20-identity
-/// budget; environment/network failures resubmit the password
-/// or re-ask 2FA, so they stop much sooner.
-pub const LOGIN_ENV_MAX_FAILURES: u32 = 5;
-pub const LOGIN_NETWORK_MAX_FAILURES: u32 = 5;
-pub const LOGIN_ACCOUNT_INITIAL_MAX_FAILURES: u32 = 5;
+/// current one). Unified with the total budget (Nolan
+/// 2027-01-01): every retryable class may use the full
+/// LOGIN_MAX_ATTEMPTS (10) tries — the helper displays one
+/// number, 第 X/10 次, synced from the server attempt, so a
+/// hidden lower per-class cap would contradict the display.
+/// Credentials/rate-limit still stop at once.
+pub const LOGIN_ENV_MAX_FAILURES: u32 = 10;
+pub const LOGIN_NETWORK_MAX_FAILURES: u32 = 10;
+pub const LOGIN_ACCOUNT_INITIAL_MAX_FAILURES: u32 = 10;
 
 /// Whole-token match: "429" inside a longer number/identifier
 /// (14290, 4290, abc429) is not an HTTP 429.
@@ -236,7 +239,7 @@ fn is_network_failure(msg: &str) -> bool {
 
 /// Slow retry spacing between identity offers: 4s growing to a
 /// 20s cap. Fast retries trip Apple's sign-in limiting; each
-/// offer itself takes a few seconds, so a full 20-identity run
+/// offer itself takes a few seconds, so a full 10-identity run
 /// stays bounded (~5 minutes worst case) and cancellable between
 /// attempts.
 pub fn login_retry_backoff(attempt: u32) -> std::time::Duration {
@@ -670,7 +673,10 @@ pub async fn begin_login(
                                 sideload::LOGIN_MAX_ATTEMPTS
                             )
                         } else {
-                            "正在登录…".to_string()
+                            format!(
+                                "正在登录…（第 {attempt}/{} 次）",
+                                sideload::LOGIN_MAX_ATTEMPTS
+                            )
                         };
                         prog.identities
                             .push(sideload::mask_login_identity(attempt, &identity));
@@ -1507,7 +1513,7 @@ mod tests {
                 }
                 _ => 0,
             };
-            if !login_should_retry(failure, attempt, 20, reset_done, class_failures) {
+            if !login_should_retry(failure, attempt, crate::server::sideload::LOGIN_MAX_ATTEMPTS, reset_done, class_failures) {
                 return (Outcome::Failed { attempts: attempt, failure }, backoffs);
             }
             if failure == LoginFailure::IdentityNotProvisioned {
@@ -1535,14 +1541,14 @@ mod tests {
     }
 
     #[test]
-    fn mismatch_exhausts_twenty_identities() {
+    fn mismatch_exhausts_ten_identities() {
         let answers = vec!["-29004"; 30];
         let (o, b) = simulate(&answers, None);
         assert_eq!(
             o,
-            Outcome::Failed { attempts: 20, failure: LoginFailure::IdentityRefused }
+            Outcome::Failed { attempts: crate::server::sideload::LOGIN_MAX_ATTEMPTS, failure: LoginFailure::IdentityRefused }
         );
-        assert_eq!(b.len(), 19);
+        assert_eq!(b.len(), 9);
         assert!(b.iter().all(|s| (5..=20).contains(s)));
     }
 

@@ -764,9 +764,11 @@ const LOGIN_IDENTITIES: &[(&str, &str, &str, &str)] = &[
 
 /// Identity offers per login. Apple refuses most new anisette
 /// identities (-29004) permanently, each fresh one a new chance;
-/// BariStore/iLoaderX offer up to 20. Attempts are spaced by the
-/// slow backoff in apple_login, never fired back-to-back.
-pub const LOGIN_MAX_ATTEMPTS: u32 = 20;
+/// Unified total budget (Nolan 2027-01-01): one login tries at
+/// most 10 times in total, whatever the failure class; the helper
+/// shows the server's attempt as 第 X/10 次. Attempts are spaced
+/// by the slow backoff in apple_login, never fired back-to-back.
+pub const LOGIN_MAX_ATTEMPTS: u32 = 10;
 const CLIENT_IDENTITY_KEY: &str = "client_identity_v1";
 
 fn identity_from_tuple(t: &(&str, &str, &str, &str)) -> LoginIdentity {
