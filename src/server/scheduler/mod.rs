@@ -558,6 +558,7 @@ async fn execute_job(
         "Running job {job_id} ({:?})",
         match &req.kind {
             JobKind::Install { .. } => "install",
+            JobKind::SignOnly { .. } => "sign",
             JobKind::Refresh => "refresh",
         }
     );
@@ -570,7 +571,7 @@ async fn execute_job(
             warn!("Job {job_id}: not queued anymore, skipping");
             // Cancelled while queued: drop the one-shot install
             // IPA now instead of leaving it for orphan cleanup.
-            if let JobKind::Install { ipa_path } = &req.kind {
+            if let JobKind::Install { ipa_path } | JobKind::SignOnly { ipa_path, .. } = &req.kind {
                 let path = std::path::Path::new(ipa_path);
                 if path
                     .parent()
@@ -608,7 +609,7 @@ async fn execute_job(
     // 安装任务不重试（用户在场，失败直接报）。
     let max_attempts: u32 = match &req.kind {
         JobKind::Refresh => 3,
-        JobKind::Install { .. } => 1,
+        JobKind::Install { .. } | JobKind::SignOnly { .. } => 1,
     };
     let mut attempt: u32 = 0;
     let result = loop {
@@ -677,7 +678,7 @@ async fn execute_job(
 
     // A one-shot install IPA under ipa_dir/tmp is deleted once the
     // job ends, and app rows pointing at it are unlinked.
-    if let JobKind::Install { ipa_path } = &req.kind {
+    if let JobKind::Install { ipa_path } | JobKind::SignOnly { ipa_path, .. } = &req.kind {
         let path = std::path::Path::new(ipa_path);
         if path.parent().and_then(|p| p.file_name()).map(|n| n == "tmp").unwrap_or(false) {
             let _ = tokio::fs::remove_file(path).await;
@@ -690,6 +691,29 @@ async fn execute_job(
 
     match result {
         Ok(real_bundle_id) => {
+            if matches!(req.kind, JobKind::SignOnly { .. }) {
+                // 只签名：还没装到手机，不标已安装；助手 USB
+                // 装完后同步设备记录。任务 done = 已签包可下载。
+                let _ = db::update_job_progress(&state.db, job_id, 100, "signed").await;
+                let mut done_err = None;
+                for attempt in 0..3 {
+                    match db::update_job_status(&state.db, job_id, "done", None).await {
+                        Ok(()) => { done_err = None; break; }
+                        Err(e) => {
+                            done_err = Some(e);
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = done_err {
+                    error!("Job {job_id}: marking done failed after retries: {e}");
+                }
+                info!("Job {job_id} sign-only complete (bundle id: {real_bundle_id})");
+                clear_job_cancel(job_id);
+                return;
+            }
             // Mark installed first (with retries); a job is only
             // 'done' when the DB actually recorded the install.
             let mut mark_err: Option<String> = None;
@@ -850,8 +874,30 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         }
     }
 
+    if let JobKind::SignOnly { ipa_path, out_dir } = &req.kind {
+        let _ = db::update_job_progress(&state.db, &req.job_id, 0, "signing").await;
+        let dir = std::path::PathBuf::from(out_dir);
+        tokio::fs::create_dir_all(&dir).await?;
+        let bundle_id = crate::server::api::sign_ipa_guarded(
+            state,
+            &std::path::PathBuf::from(ipa_path),
+            &dir,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some(&device.udid),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(bundle_id);
+    }
+
     let ipa_path = match &req.kind {
         JobKind::Install { ipa_path } => ipa_path.clone(),
+        JobKind::SignOnly { .. } => unreachable!("handled above"),
         JobKind::Refresh => {
             let app = db::get_app(&state.db, &req.app_id)
                 .await?

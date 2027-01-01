@@ -27,6 +27,8 @@
 //!   POST /helper/api/admin/devices/{id}/pairing/import {adminPassword}
 //!   POST /helper/api/admin/devices/{id}/sync           同步已装应用
 //!   POST /helper/api/admin/devices/{id}/install-ipa    multipart 任意 IPA
+//!   POST /helper/api/admin/devices/{id}/sign-ipa       multipart 只签名不安装
+//!   GET  /helper/api/admin/jobs/{job_id}/signed.ipa    下载已签包
 //!   GET  /helper/api/admin/apps/{id}/icon              IPA 图标 PNG
 //! 破坏性操作（令牌 + 管理员密码复核，body 带 adminPassword）：
 //!   POST /helper/api/admin/devices/{id}/delete
@@ -119,6 +121,15 @@ pub fn router(state: AppState) -> Router {
             "/helper/api/admin/devices/{id}/install-ipa",
             post(admin_install_ipa)
                 .layer(DefaultBodyLimit::max(IPA_UPLOAD_LIMIT + 1024 * 1024)),
+        )
+        .route(
+            "/helper/api/admin/devices/{id}/sign-ipa",
+            post(admin_sign_ipa)
+                .layer(DefaultBodyLimit::max(IPA_UPLOAD_LIMIT + 1024 * 1024)),
+        )
+        .route(
+            "/helper/api/admin/jobs/{job_id}/signed.ipa",
+            get(admin_job_signed_ipa),
         )
         .route("/helper/api/admin/apps/{id}/icon", get(admin_app_icon))
         .with_state(state)
@@ -1923,11 +1934,64 @@ fn valid_bundle_id(bundle: &str) -> bool {
 /// accountId/store 也可放 query。成功 202 {jobId,...}，进度看
 /// overview 的 jobs。设备不可达在收文件前先探，失败不白传。
 async fn admin_install_ipa(
+    state: State<AppState>,
+    headers: HeaderMap,
+    id: Path<String>,
+    q: Query<InstallIpaQuery>,
+    multipart: Multipart,
+) -> Response {
+    admin_install_ipa_inner(state, headers, id, q, multipart, false).await
+}
+
+/// POST /helper/api/admin/devices/{id}/sign-ipa — 只签名不网络
+/// 安装：助手下载已签包后 USB 安装（设备不可达也照签）。
+async fn admin_sign_ipa(
+    state: State<AppState>,
+    headers: HeaderMap,
+    id: Path<String>,
+    q: Query<InstallIpaQuery>,
+    multipart: Multipart,
+) -> Response {
+    admin_install_ipa_inner(state, headers, id, q, multipart, true).await
+}
+
+/// GET /helper/api/admin/jobs/{job_id}/signed.ipa — 已签包下载
+/// （sign-ipa 任务 done 后）：路径由 job_id 推导，只认本服务
+/// 生成的 UUID 目录，不接受任意路径。
+async fn admin_job_signed_ipa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    if uuid::Uuid::parse_str(&job_id).is_err() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "任务号格式不对");
+    }
+    let path = std::path::PathBuf::from(&state.config.storage.ipa_dir)
+        .join("sign-jobs")
+        .join(&job_id)
+        .join("signed.ipa");
+    if tokio::fs::metadata(&path).await.is_err() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "signed_ipa_not_found",
+            "已签安装包不存在（签名还没完成或已过期），确认任务完成后再下载",
+        );
+    }
+    api::stream_file_response(path, "signed.ipa")
+        .await
+        .unwrap_or_else(|resp| resp)
+}
+
+async fn admin_install_ipa_inner(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<InstallIpaQuery>,
     mut multipart: Multipart,
+    sign_only: bool,
 ) -> Response {
     if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
         return resp;
@@ -1952,12 +2016,14 @@ async fn admin_install_ipa(
         Ok(None) => return not_found("设备"),
         Err(e) => return internal(e),
     };
-    if let Err(e) = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port)).await {
-        return api_error(
-            StatusCode::BAD_GATEWAY,
-            "device_unreachable",
-            format!("设备不可达（{e}）。请确认设备已开机且在同一网络，然后重试。"),
-        );
+    if !sign_only {
+        if let Err(e) = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port)).await {
+            return api_error(
+                StatusCode::BAD_GATEWAY,
+                "device_unreachable",
+                format!("设备不可达（{e}）。请确认设备已开机且在同一网络，然后重试。"),
+            );
+        }
     }
 
     let mut account_id = q.account_id.filter(|s| !s.trim().is_empty());
@@ -2295,7 +2361,7 @@ async fn admin_install_ipa(
     };
     let job_id = uuid::Uuid::new_v4().to_string();
     if let Some(existing_id) = &existing_app {
-        match db::insert_job(&state.db, &job_id, existing_id, "install").await {
+        match db::insert_job(&state.db, &job_id, existing_id, if sign_only { "sign" } else { "install" }).await {
             Ok(true) => {}
             Ok(false) => {
                 cleanup(final_path.clone()).await;
@@ -2339,7 +2405,7 @@ async fn admin_install_ipa(
         }
     };
     if existing_app.is_none() {
-        match db::insert_job(&state.db, &job_id, &app_id, "install").await {
+        match db::insert_job(&state.db, &job_id, &app_id, if sign_only { "sign" } else { "install" }).await {
             Ok(true) => {}
             Ok(false) => {
                 return api_error(
@@ -2363,8 +2429,19 @@ async fn admin_install_ipa(
         app_id: app_id.clone(),
         device_id: device.id.clone(),
         account_id: account.id.clone(),
-        kind: JobKind::Install {
-            ipa_path: ipa_path.clone(),
+        kind: if sign_only {
+            JobKind::SignOnly {
+                ipa_path: ipa_path.clone(),
+                out_dir: std::path::PathBuf::from(&state.config.storage.ipa_dir)
+                    .join("sign-jobs")
+                    .join(&job_id)
+                    .to_string_lossy()
+                    .to_string(),
+            }
+        } else {
+            JobKind::Install {
+                ipa_path: ipa_path.clone(),
+            }
         },
         disk_reservation: Some(disk_reservation),
     };
@@ -2380,7 +2457,8 @@ async fn admin_install_ipa(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e);
     }
     tracing::info!(
-        "Helper install-ipa queued: {} ({}) -> device {}",
+        "Helper {} queued: {} ({}) -> device {}",
+        if sign_only { "sign-ipa" } else { "install-ipa" },
         info.display_name,
         info.bundle_id,
         auth::mask_tail(&device.udid)

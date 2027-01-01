@@ -104,6 +104,7 @@
     "sidebridge_ipa_missing",
     "sign_in_progress",
     "sign_queue_full",
+    "signed_ipa_not_found",
     "sync_incomplete",
     "team_not_found",
     "team_not_registered",

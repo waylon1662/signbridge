@@ -60,6 +60,9 @@ pub struct JobRequest {
 
 pub enum JobKind {
     Install { ipa_path: String },
+    /// 只签名不网络安装：已签包写到 out_dir/signed.ipa，
+    /// 助手下载后 USB 安装（USB-only 设备走这条）。
+    SignOnly { ipa_path: String, out_dir: String },
     Refresh,
 }
 
