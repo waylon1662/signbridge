@@ -359,10 +359,16 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
         .route("/{token}/v3/get_headers", post(get_headers))
         .route("/{token}/v3/provisioning_session", get(provisioning_session))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
+    // Bind with std so the socket can move to the dedicated
+    // serving thread below: a tokio listener is registered with
+    // the caller's reactor and cannot be driven by another
+    // runtime.
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| format!("Anisette 代理监听失败：{e}"))?;
-    let local_port = listener
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Anisette 代理监听失败：{e}"))?;
+    let local_port = std_listener
         .local_addr()
         .map_err(|e| format!("Anisette 代理监听失败：{e}"))?
         .port();
@@ -401,7 +407,7 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
     // the registry entry when serving ends so a dead port is
     // never handed out again.
     let base_for_thread = base.clone();
-    std::thread::Builder::new()
+    let spawn_result = std::thread::Builder::new()
         .name("anisette-proxy".to_string())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -409,6 +415,13 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
                 .build()
                 .expect("anisette proxy runtime");
             rt.block_on(async move {
+                let listener = match tokio::net::TcpListener::from_std(std_listener) {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        tracing::error!("Anisette proxy listener adopt failed: {e}");
+                        return;
+                    }
+                };
                 let serve =
                     axum::serve(listener, app).with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;
@@ -424,8 +437,16 @@ pub async fn proxied_anisette_url(upstream: &str) -> Result<String, String> {
             if map.get(&base_for_thread).map(|e| e.port) == Some(local_port) {
                 map.remove(&base_for_thread);
             }
-        })
-        .map_err(|e| format!("Anisette 代理线程启动失败：{e}"))?;
+        });
+    if let Err(e) = spawn_result {
+        // Never leave a registry entry pointing at a port
+        // nothing listens on.
+        let mut map = registry().lock().unwrap_or_else(|p| p.into_inner());
+        if map.get(&base).map(|entry| entry.port) == Some(local_port) {
+            map.remove(&base);
+        }
+        return Err(format!("Anisette 代理线程启动失败：{e}"));
+    }
     Ok(format!("http://127.0.0.1:{local_port}/{token}"))
 }
 
