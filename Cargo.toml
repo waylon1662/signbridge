@@ -46,7 +46,7 @@ base64 = { version = "0.22" }
 # rev >= 476ca11: SRP init/complete carry X-Apple-Client-App-Name +
 # X-Apple-I-Client-Bundle-Id; without an app name Apple answers
 # -20970 since 2026-12-25 without checking the account.
-isideload = { git = "https://github.com/nab138/isideload", rev = "29395333e5142c28032e1edeeaafa3913bf68350", optional = true, default-features = false, features = [
+isideload = { git = "https://github.com/nab138/isideload", rev = "c9509ae8cbd2e06dc79b5884503463882721faf4", optional = true, default-features = false, features = [
   "install",
   "tokio-mt",
 ] }
