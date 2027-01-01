@@ -136,9 +136,26 @@ pub enum LoginFailure {
     Credentials,
     /// 429 / locked account: stop at once.
     RateLimited,
+    /// -80045/-80046/-23782: Apple refuses the client
+    /// environment (anisette identity / reported OS), not the
+    /// credentials. Fresh identity, but capped below the
+    /// -29004 budget: -80046 fires after 2FA, so every retry
+    /// re-asks for a code.
+    IdentityEnvironment,
+    /// Transport failure before/without an Apple verdict
+    /// (error sending request, reset, DNS, TLS, 502/503/504
+    /// edge). Transient; capped retries with slow backoff.
+    Network,
     /// Anything else: fail immediately.
     Other,
 }
+
+/// Per-class retry caps (failures of that class, including the
+/// current one). IdentityRefused keeps the full 20-identity
+/// budget; environment/network failures resubmit the password
+/// or re-ask 2FA, so they stop much sooner.
+pub const LOGIN_ENV_MAX_FAILURES: u32 = 5;
+pub const LOGIN_NETWORK_MAX_FAILURES: u32 = 5;
 
 /// Whole-token match: "429" inside a longer number/identifier
 /// (14290, 4290, abc429) is not an HTTP 429.
@@ -157,6 +174,11 @@ fn contains_token(msg: &str, token: &str) -> bool {
 }
 
 pub fn classify_login_failure(msg: &str) -> LoginFailure {
+    // Our own portal deadline: the request may already have
+    // been accepted remotely — never auto-retry it.
+    if msg.contains(crate::server::auth::PORTAL_EXTERNAL_TIMEOUT_CODE) {
+        return LoginFailure::Other;
+    }
     if msg.contains("-29004") {
         LoginFailure::IdentityRefused
     } else if msg.contains("-45061") {
@@ -165,9 +187,41 @@ pub fn classify_login_failure(msg: &str) -> LoginFailure {
         LoginFailure::Credentials
     } else if contains_token(msg, "429") || msg.contains("-20209") {
         LoginFailure::RateLimited
+    } else if msg.contains("-80045") || msg.contains("-80046") || msg.contains("-23782") {
+        LoginFailure::IdentityEnvironment
+    } else if is_network_failure(msg) {
+        LoginFailure::Network
     } else {
         LoginFailure::Other
     }
+}
+
+/// Transport-level failure text from reqwest/hyper/rustls, as
+/// surfaced through isideload's error chain. No Apple verdict
+/// was reached, so a slow retry cannot lock the account the
+/// way repeated credential submissions can.
+fn is_network_failure(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "error sending request",
+        "error decoding response body",
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "connection aborted",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "failed to lookup",
+        "dns error",
+        "tls handshake",
+        "handshake failure",
+        "unexpected eof",
+    ];
+    NEEDLES.iter().any(|n| lower.contains(n))
+        || contains_token(msg, "502")
+        || contains_token(msg, "503")
+        || contains_token(msg, "504")
 }
 
 /// Slow retry spacing between identity offers: 4s growing to a
@@ -184,11 +238,18 @@ pub fn login_should_retry(
     attempt: u32,
     max_attempts: u32,
     reset_45061_done: bool,
+    class_failures: u32,
 ) -> bool {
     attempt < max_attempts
         && match failure {
             LoginFailure::IdentityRefused => true,
             LoginFailure::IdentityNotProvisioned => !reset_45061_done,
+            LoginFailure::IdentityEnvironment => {
+                class_failures < LOGIN_ENV_MAX_FAILURES
+            }
+            LoginFailure::Network => {
+                class_failures < LOGIN_NETWORK_MAX_FAILURES
+            }
             LoginFailure::Credentials
             | LoginFailure::RateLimited
             | LoginFailure::Other => false,
@@ -417,6 +478,155 @@ pub async fn begin_login(
                     sideload::load_saved_login_identity(&state_clone.db, &apple_id_clone, &state_clone.crypto).await;
                 let mut attempt: u32 = 0;
                 let mut reset_45061_done = false;
+                let mut env_failures: u32 = 0;
+                let mut network_failures: u32 = 0;
+                // One failed attempt (anisette init, account init
+                // or the login itself): classify, log the redacted
+                // error chain, then either return the terminal
+                // failure or reset/backoff/reacquire and continue
+                // the attempt loop. Init failures used to return
+                // immediately, bypassing classification entirely.
+                macro_rules! login_attempt_failed {
+                    ($msg:expr, $attempt:ident, $reset:ident, $env:ident,
+                     $net:ident, $pending:ident, $guard:ident,
+                     $state:ident, $apple:ident) => {{
+                        let msg: String = $msg;
+                        let failure = classify_login_failure(&msg);
+                        let class_failures = match failure {
+                            LoginFailure::IdentityEnvironment => {
+                                $env += 1;
+                                $env
+                            }
+                            LoginFailure::Network => {
+                                $net += 1;
+                                $net
+                            }
+                            _ => 0,
+                        };
+                        let retry = login_should_retry(
+                            failure,
+                            $attempt,
+                            sideload::LOGIN_MAX_ATTEMPTS,
+                            $reset,
+                            class_failures,
+                        );
+                        if !retry {
+                            tracing::warn!(
+                                "Apple login failed terminally after {} attempt(s), class {:?}: {}",
+                                $attempt,
+                                failure,
+                                crate::server::auth::redact_sensitive(&msg)
+                            );
+                            drop($guard.lock().unwrap().take());
+                            let identities = $pending
+                                .progress
+                                .lock()
+                                .unwrap()
+                                .identities
+                                .iter()
+                                .map(|i| {
+                                    format!(
+                                        "第{}次 {} / {}",
+                                        i.attempt,
+                                        i.client_info_masked,
+                                        i.user_agent_masked
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("；");
+                            return Err(format!(
+                                "登录失败（已尝试 {} 次）：{msg}。已换身份（脱敏）：{identities}",
+                                $attempt
+                            ));
+                        }
+                        if failure == LoginFailure::IdentityNotProvisioned {
+                            $reset = true;
+                        }
+                        tracing::warn!(
+                            "Login attempt {} failed, class {:?} ({}); retrying after backoff",
+                            $attempt,
+                            failure,
+                            crate::server::auth::redact_sensitive(&msg)
+                        );
+                        {
+                            let mut prog = $pending.progress.lock().unwrap();
+                            prog.retrying = true;
+                            prog.message = format!(
+                                "{LOGIN_RETRY_MESSAGE}（第 {} 次失败，正在换身份重试）",
+                                $attempt
+                            );
+                        }
+                        // Identity-class failures discard the
+                        // anisette state; a pure transport failure
+                        // keeps it (re-provisioning would just add
+                        // another network round-trip).
+                        // SB-SRV-06: check + reset under the write
+                        // lock so a successor's save cannot land
+                        // between them and then be deleted.
+                        if failure != LoginFailure::Network {
+                            let _write_guard = login_write_lock().lock().await;
+                            if !login_write_allowed(
+                                $pending
+                                    .cancelled
+                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                $pending.generation,
+                                login_generation()
+                                    .load(std::sync::atomic::Ordering::SeqCst),
+                            ) {
+                                return Err("已取消登录".to_string());
+                            }
+                            *$pending.prompt.lock().unwrap() = None;
+                            sideload::reset_anisette_identity(
+                                &$state.db,
+                                &$apple,
+                                &$state.crypto,
+                            )
+                            .await
+                            .map_err(|e| {
+                                format!("Anisette 身份重置失败：{e}")
+                            })?;
+                        }
+                        // Slow spacing, portal lock released,
+                        // cancellable in 500ms slices.
+                        drop($guard.lock().unwrap().take());
+                        let backoff = login_retry_backoff($attempt);
+                        let deadline = std::time::Instant::now() + backoff;
+                        while std::time::Instant::now() < deadline {
+                            if $pending
+                                .cancelled
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                return Err("已取消登录".to_string());
+                            }
+                            tokio::time::sleep(
+                                std::time::Duration::from_millis(500),
+                            )
+                            .await;
+                        }
+                        if $pending
+                            .cancelled
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err("已取消登录".to_string());
+                        }
+                        match crate::server::auth::acquire_portal_lock_timeout(
+                            std::time::Duration::from_secs(120),
+                        )
+                        .await
+                        {
+                            Ok(guard) => {
+                                *$guard.lock().unwrap() = Some(guard);
+                            }
+                            Err(_) => {
+                                return Err(
+                                    "服务器正忙：其他签名/登录任务排队中，请稍后重试"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        continue;
+                    }};
+                }
                 let mut account = loop {
                     if pending_clone
                         .cancelled
@@ -467,10 +677,17 @@ pub async fn begin_login(
                     .await
                     {
                         Ok(provider) => provider,
-                        Err(e) => {
-                            drop(guard_slot.lock().unwrap().take());
-                            return Err(format!("Anisette 初始化失败：{e}"));
-                        }
+                        Err(e) => login_attempt_failed!(
+                            format!("Anisette 初始化失败：{e}"),
+                            attempt,
+                            reset_45061_done,
+                            env_failures,
+                            network_failures,
+                            pending_clone,
+                            guard_slot,
+                            state_clone,
+                            apple_id_clone
+                        ),
                     };
 
                     let anisette_generator =
@@ -492,10 +709,17 @@ pub async fn begin_login(
                     .await
                     {
                         Ok(account) => account,
-                        Err(e) => {
-                            drop(guard_slot.lock().unwrap().take());
-                            return Err(format!("账号初始化失败：{e}"));
-                        }
+                        Err(e) => login_attempt_failed!(
+                            format!("账号初始化失败：{e}"),
+                            attempt,
+                            reset_45061_done,
+                            env_failures,
+                            network_failures,
+                            pending_clone,
+                            guard_slot,
+                            state_clone,
+                            apple_id_clone
+                        ),
                     };
 
                     // The callback is re-entered for every 2FA round trip (wrong code, a
@@ -692,116 +916,17 @@ pub async fn begin_login(
                             }
                             break account;
                         }
-                        Err(e) => {
-                            let msg = format!("{e}");
-                            let failure = classify_login_failure(&msg);
-                            let is_45061 =
-                                failure == LoginFailure::IdentityNotProvisioned;
-                            let retry = login_should_retry(
-                                failure,
-                                attempt,
-                                sideload::LOGIN_MAX_ATTEMPTS,
-                                reset_45061_done,
-                            );
-                            if !retry {
-                                let identities = pending_clone
-                                    .progress
-                                    .lock()
-                                    .unwrap()
-                                    .identities
-                                    .iter()
-                                    .map(|i| {
-                                        format!(
-                                            "第{}次 {} / {}",
-                                            i.attempt, i.client_info_masked, i.user_agent_masked
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("；");
-                                return Err(format!(
-                                    "登录失败（已尝试 {attempt} 次）：{msg}。已换身份（脱敏）：{identities}"
-                                ));
-                            }
-                            if is_45061 {
-                                reset_45061_done = true;
-                            }
-                            tracing::warn!(
-                                "Login attempt {attempt} failed ({msg}); resetting anisette identity and retrying"
-                            );
-                            {
-                                let mut prog = pending_clone.progress.lock().unwrap();
-                                prog.retrying = true;
-                                prog.message = format!(
-                                    "{LOGIN_RETRY_MESSAGE}（第 {attempt} 次失败，正在换身份重试）"
-                                );
-                            }
-                            // SB-SRV-06: a superseded login must not
-                            // reset its successor's anisette identity.
-                            // Check + reset under the write lock so
-                            // the successor's save cannot land
-                            // between them and then be deleted.
-                            {
-                                let _write_guard = login_write_lock().lock().await;
-                                if !login_write_allowed(
-                                    pending_clone
-                                        .cancelled
-                                        .load(std::sync::atomic::Ordering::SeqCst),
-                                    pending_clone.generation,
-                                    login_generation()
-                                        .load(std::sync::atomic::Ordering::SeqCst),
-                                ) {
-                                    return Err("已取消登录".to_string());
-                                }
-                                *pending_clone.prompt.lock().unwrap() = None;
-                                sideload::reset_anisette_identity(
-                                    &state_clone.db,
-                                    &apple_id_clone,
-                                    &state_clone.crypto,
-                                )
-                                .await
-                                .map_err(|e| format!("Anisette 身份重置失败：{e}"))?;
-                            }
-                            // 有限间隔退避，避免连打 Apple 限流；
-                            // 退避期间释放 portal 锁。
-                            drop(guard_slot.lock().unwrap().take());
-                            // Slow spacing, cancellable in 500ms
-                            // slices so cancel lands promptly.
-                            let backoff = login_retry_backoff(attempt);
-                            let deadline = std::time::Instant::now() + backoff;
-                            while std::time::Instant::now() < deadline {
-                                if pending_clone
-                                    .cancelled
-                                    .load(std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    return Err("已取消登录".to_string());
-                                }
-                                tokio::time::sleep(
-                                    std::time::Duration::from_millis(500),
-                                )
-                                .await;
-                            }
-                            if pending_clone
-                                .cancelled
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                            {
-                                return Err("已取消登录".to_string());
-                            }
-                            match crate::server::auth::acquire_portal_lock_timeout(
-                                std::time::Duration::from_secs(120),
-                            )
-                            .await
-                            {
-                                Ok(guard) => {
-                                    *guard_slot.lock().unwrap() = Some(guard);
-                                }
-                                Err(_) => {
-                                    return Err(
-                                        "服务器正忙：其他签名/登录任务排队中，请稍后重试"
-                                            .to_string(),
-                                    );
-                                }
-                            }
-                        }
+                        Err(e) => login_attempt_failed!(
+                            format!("{e:#}"),
+                            attempt,
+                            reset_45061_done,
+                            env_failures,
+                            network_failures,
+                            pending_clone,
+                            guard_slot,
+                            state_clone,
+                            apple_id_clone
+                        ),
                     }
                 };
 
@@ -954,6 +1079,13 @@ async fn await_login_step(
             let data = match outcome {
                 Ok(data) => data,
                 Err(message) => {
+                    // Terminal login failures must be visible in
+                    // the container log (redacted), not only in
+                    // the helper popup.
+                    tracing::warn!(
+                        "Apple login terminal failure: {}",
+                        crate::server::auth::redact_sensitive(&message)
+                    );
                     let mut progress = pending.progress.lock().unwrap().clone();
                     progress.retrying = false;
                     progress.message =
@@ -1323,6 +1455,8 @@ mod tests {
     fn simulate(answers: &[&str], cancel_after: Option<u32>) -> (Outcome, Vec<u64>) {
         let mut backoffs = Vec::new();
         let mut reset_done = false;
+        let mut env_failures = 0;
+        let mut network_failures = 0;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1339,7 +1473,18 @@ mod tests {
                 return (Outcome::LoggedIn { attempts: attempt }, backoffs);
             }
             let failure = classify_login_failure(answer);
-            if !login_should_retry(failure, attempt, 20, reset_done) {
+            let class_failures = match failure {
+                LoginFailure::IdentityEnvironment => {
+                    env_failures += 1;
+                    env_failures
+                }
+                LoginFailure::Network => {
+                    network_failures += 1;
+                    network_failures
+                }
+                _ => 0,
+            };
+            if !login_should_retry(failure, attempt, 20, reset_done, class_failures) {
                 return (Outcome::Failed { attempts: attempt, failure }, backoffs);
             }
             if failure == LoginFailure::IdentityNotProvisioned {
@@ -1426,6 +1571,61 @@ mod tests {
         let (o, b) = simulate(&["-29004", "2fa"], None);
         assert_eq!(o, Outcome::LoggedIn { attempts: 2 });
         assert_eq!(b.len(), 1);
+    }
+
+    #[test]
+    fn environment_codes_retry_capped() {
+        for msg in ["-80045", "-80046", "-23782"] {
+            assert_eq!(
+                classify_login_failure(msg),
+                LoginFailure::IdentityEnvironment,
+                "{msg}"
+            );
+        }
+        let (o, _) = simulate(&["-80045", "-80045", "ok"], None);
+        assert_eq!(o, Outcome::LoggedIn { attempts: 3 });
+        let answers = vec!["-80046"; 10];
+        let (o, _) = simulate(&answers, None);
+        assert_eq!(
+            o,
+            Outcome::Failed {
+                attempts: LOGIN_ENV_MAX_FAILURES,
+                failure: LoginFailure::IdentityEnvironment
+            }
+        );
+    }
+
+    #[test]
+    fn network_failures_retry_capped() {
+        for msg in [
+            "error sending request for url (https://gsa.apple.com/grandslam/GsService2)",
+            "error decoding response body: ConnectionReset",
+            "HTTP 503 Service Temporarily Unavailable",
+            "dns error: failed to lookup address information",
+        ] {
+            assert_eq!(classify_login_failure(msg), LoginFailure::Network, "{msg}");
+        }
+        let (o, _) = simulate(
+            &["error sending request for url (https://gsa.apple.com/)", "ok"],
+            None,
+        );
+        assert_eq!(o, Outcome::LoggedIn { attempts: 2 });
+        let answers = vec!["error sending request"; 10];
+        let (o, _) = simulate(&answers, None);
+        assert_eq!(
+            o,
+            Outcome::Failed {
+                attempts: LOGIN_NETWORK_MAX_FAILURES,
+                failure: LoginFailure::Network
+            }
+        );
+        // Our own portal deadline is never auto-retried, and a
+        // 503 inside a longer number is not an edge 503.
+        assert_eq!(
+            classify_login_failure("portal_external_timeout: 超过 120 秒未返回"),
+            LoginFailure::Other
+        );
+        assert_eq!(classify_login_failure("code 5030"), LoginFailure::Other);
     }
 
     #[test]

@@ -1263,7 +1263,9 @@ where
 {
     match tokio::time::timeout(limit, fut).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(e.to_string()),
+        // Alternate Display keeps the anyhow error chain
+        // (URL, transport source) for classification/logging.
+        Ok(Err(e)) => Err(format!("{e:#}")),
         Err(_) => Err(format!(
             "{PORTAL_EXTERNAL_TIMEOUT_CODE}: {what} 超过 {} 秒未返回，已放弃本次调用并释放门户锁；             远端可能已经受理该请求，请先核对状态，不要盲目重试",
             limit.as_secs()
