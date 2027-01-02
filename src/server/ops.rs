@@ -579,9 +579,26 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
 pub async fn notices(state: &AppState, live_app_id: Option<Value>) -> Value {
     let app_id = match live_app_id {
         Some(v) => v,
-        None => app_id_snapshot(&state.db).await.unwrap_or_else(|| {
-            app_id_usage_value(None, None, None, None)
-        }),
+        None => match app_id_snapshot(&state.db).await {
+            Some(v) => v,
+            None => {
+                // 还没从 Apple 查到快照（快捷签名不走列 AppID 的
+                // 路径）：按服务器已记录的不同应用估算，标
+                // estimated，别回 0/0 让界面以为没用 AppID。
+                let used: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT bundle_id) FROM apps",
+                )
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(0);
+                let mut v = app_id_usage_value(
+                    Some(used), Some(APP_ID_FREE_LIMIT), None, None);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("estimated".into(), json!(true));
+                }
+                v
+            }
+        },
     };
     let backup = backup_value(&state.db).await;
     let refresh = refresh_failures(&state.db).await;

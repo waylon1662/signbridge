@@ -112,6 +112,7 @@ pub fn router(state: AppState) -> Router {
             post(revoke_device_token),
         )
         .route("/helper/api/admin/certificates", get(admin_certificates))
+        .route("/helper/api/admin/certificates/delete", post(admin_delete_certificate))
         .route(
             "/helper/api/admin/accounts/{id}/primary",
             post(admin_switch_primary),
@@ -243,10 +244,12 @@ struct DestructiveRequest {
 // ---------------------------------------------------------------------------
 
 fn app_expiry(app: &db::AppRow, now: i64, window_secs: i64) -> (Option<i64>, &'static str) {
-    let Some(installed) = app.installed_at else {
+    // installed_at 可能还没回填（快捷 USB 安装成功不回服务器），
+    // last_refreshed 有值同样能算到期，别报剩余未知。
+    let Some(last) = app.last_refreshed.or(app.installed_at) else {
         return (None, "not_installed");
     };
-    let last = app.last_refreshed.unwrap_or(installed).max(installed);
+    let last = last.max(app.installed_at.unwrap_or(last));
     let expires_at = last + CERT_LIFETIME_SECS;
     let status = if expires_at <= now {
         "expired"
@@ -282,13 +285,10 @@ async fn devices_json(state: &AppState) -> Result<Vec<Value>, Response> {
         let apps = db::list_apps_for_device(&state.db, &d.id)
             .await
             .map_err(internal)?;
-        let (mut app_count, mut expiring, mut expired) = (0usize, 0usize, 0usize);
+        let (app_count, mut expiring, mut expired) = (apps.len(), 0usize, 0usize);
         let mut next_expires_at: Option<i64> = None;
         for app in &apps {
             let (expires_at, status) = app_expiry(app, now, window_secs);
-            if app.installed_at.is_some() {
-                app_count += 1;
-            }
             match status {
                 "expired" => expired += 1,
                 "expiring_soon" => expiring += 1,
@@ -1507,6 +1507,160 @@ async fn admin_certificates(
     .into_response()
 }
 
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteCertRequest {
+    #[serde(default)]
+    serial_number: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default, alias = "password")]
+    admin_password: Option<String>,
+}
+
+/// POST /helper/api/admin/certificates/delete — 删除（吊销）一张
+/// 开发证书。管理员密码复核；删的是本服务器在用的证书
+/// （machineName=jas 或未知）时先隔离本地私钥再吊销，成功删
+/// 私钥、明确失败回滚、超时保持隔离，与门户 revoke_all 同口径。
+/// 用这张证书签的应用会失效，界面二次确认写清。
+async fn admin_delete_certificate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let token_id = match helper::require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let req: DeleteCertRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) =
+        require_password_recheck(&token_id, &headers, req.admin_password.as_deref()).await
+    {
+        return resp;
+    }
+    let Some(serial) = req.serial_number.as_deref().map(str::trim)
+        .filter(|x| !x.is_empty() && x.len() <= 128
+            && x.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_string)
+    else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request",
+            "没拿到证书序列号，刷新证书列表后再删");
+    };
+    if api::active_sign_jobs() > 0 {
+        return api_error(StatusCode::CONFLICT, "sign_in_progress",
+            "正在签名，等签名结束再删证书");
+    }
+    let row = match req.account_id.as_deref().filter(|x| !x.trim().is_empty()) {
+        Some(id) => match db::list_accounts(&state.db).await {
+            Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+                Some(row) => row,
+                None => return not_found("账号"),
+            },
+            Err(e) => return internal(e),
+        },
+        None => match api::primary_account_row(&state).await {
+            Some(row) => row,
+            None => return api_error(StatusCode::CONFLICT, "not_logged_in",
+                "还没有 Apple ID 账号"),
+        },
+    };
+    let encrypted_spd: Option<Vec<u8>> = match sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT session_blob FROM apple_accounts WHERE id = ?",
+    ).bind(&row.id).fetch_optional(&state.db).await {
+        Ok(v) => v.flatten().filter(|b| !b.is_empty()),
+        Err(e) => return internal(e),
+    };
+    let Some(encrypted_spd) = encrypted_spd else {
+        return api_error(StatusCode::CONFLICT, "session_missing",
+            "这个账号的登录会话已丢失，请重新登录 Apple ID");
+    };
+    let _portal_guard = match auth::acquire_portal_lock().await {
+        Ok(guard) => guard,
+        Err(_) => return auth::portal_busy_response(),
+    };
+    let mut dev_session = match api::dev_session(&state, &row, &encrypted_spd).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let team = match api::fetch_team(&mut dev_session, &row).await {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let certs = match auth::with_portal_timeout("列出证书",
+        auth::PORTAL_EXTERNAL_TIMEOUT, dev_session.list_ios_certs(&team)).await {
+        Ok(c) => c,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, "internal",
+            format!("查询证书失败，未删除：{e}")),
+    };
+    let Some(cert) = certs.iter()
+        .find(|c| c.serial_number.as_deref() == Some(serial.as_str()))
+    else {
+        return api_error(StatusCode::NOT_FOUND, "not_found",
+            "这张证书已经不在了，刷新列表看看");
+    };
+    let own = cert.machine_name.as_deref().is_none_or(|m| m == "jas");
+    // 本服务器在用的证书：先隔离本地私钥，隔离失败不吊销。
+    let mut quarantines = Vec::new();
+    if own {
+        use sha2::Digest;
+        let prefix = sideload::account_storage_prefix(&row.apple_id);
+        let mut keys: Vec<String> = Vec::new();
+        for email in [row.apple_id.clone(), row.apple_id.to_lowercase()] {
+            let hash = hex::encode(sha2::Sha256::digest(email.as_bytes()));
+            let key = format!("{prefix}/{hash}/key");
+            if !keys.contains(&key) { keys.push(key); }
+        }
+        for key in &keys {
+            match db::storage::prepare_revoked_key_quarantine(
+                &state.db, &state.crypto, key).await {
+                Ok(q) => quarantines.push(q),
+                Err(e) => {
+                    for q in &quarantines {
+                        let _ = db::storage::rollback_revoked_key_quarantine(
+                            &state.db, q).await;
+                    }
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal",
+                        format!("删除已中止（证书还没删）：{e}"));
+                }
+            }
+        }
+    }
+    let result = auth::with_portal_timeout("吊销证书",
+        auth::PORTAL_EXTERNAL_TIMEOUT,
+        dev_session.revoke_development_cert(&team, &serial, None)).await;
+    match result {
+        Ok(()) => {
+            for q in &quarantines {
+                let _ = db::storage::delete_quarantined_revoked_key(
+                    &state.db, &state.crypto, q).await;
+            }
+            api::clear_portal_caches(&state);
+            tracing::info!("证书 {} 已通过小助手删除", auth::mask_tail(&serial));
+            Json(json!({"ok": true, "revoked": true,
+                "certCount": certs.len().saturating_sub(1)})).into_response()
+        }
+        Err(e) => {
+            let timed_out = auth::is_portal_external_timeout(&e);
+            if !timed_out {
+                for q in &quarantines {
+                    let _ = db::storage::rollback_revoked_key_quarantine(
+                        &state.db, q).await;
+                }
+            }
+            api::clear_portal_caches(&state);
+            api_error(StatusCode::BAD_GATEWAY, "internal", if timed_out {
+                format!("删证书超时，结果未确认：刷新证书列表核对还在不在，不要马上重试（{e}）")
+            } else {
+                format!("删证书失败，证书还在：{e}")
+            })
+        }
+    }
+}
+
 /// POST /helper/api/admin/accounts/{id}/primary — 切换主 ID。
 /// 门户没有这个操作（is_primary 以前只能靠首登/删号晋升），这里
 /// 补上：签名进行中拒绝（在跑的任务按旧主 ID 读的账号），切换后
@@ -1986,13 +2140,28 @@ async fn admin_device_sync(
     // 助手插 USB 时本地读已装列表上报（source=usb）：服务端在
     // VPS 上够不着家里局域网 IP，不该逼用户手填 IP。没上报才
     // 走服务端按已识别 IP（mDNS/已存）实连。
-    let reported: Option<std::collections::HashSet<String>> =
-        serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
-            v.get("installedBundleIds")?.as_array().map(|a| {
+    let body_json: Option<Value> = serde_json::from_slice(&body).ok();
+    let parse_ids = |key: &str| -> Option<std::collections::HashSet<String>> {
+        body_json.as_ref().and_then(|v| {
+            v.get(key)?.as_array().map(|a| {
                 a.iter().filter_map(|x| x.as_str().map(|x| x.to_string()))
                     .filter(|x| !x.is_empty() && x.len() <= 255).collect()
             })
-        }).filter(|set: &std::collections::HashSet<String>| !set.is_empty());
+        }).filter(|set: &std::collections::HashSet<String>| !set.is_empty())
+    };
+    let reported = parse_ids("installedBundleIds");
+    // 助手按开发签名筛出的侧载应用（免费名额真值），与手机全部
+    // 应用列表分开：同步文案只报侧载数，不把 52 个普通应用算进去。
+    let sideload_reported = parse_ids("sideloadBundleIds");
+    if let Some(used) = body_json.as_ref()
+        .and_then(|v| v.get("freeSlotsUsed")).and_then(|v| v.as_i64())
+        .filter(|n| (0..=99).contains(n))
+    {
+        let sb = body_json.as_ref()
+            .and_then(|v| v.get("sbInstalled")).and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let _ = ops::record_free_slots(&state.db, &device.udid, used, sb).await;
+    }
     let installed = if let Some(set) = reported {
         set
     } else {
@@ -2039,11 +2208,19 @@ async fn admin_device_sync(
         Ok(rows) => rows,
         Err(e) => return internal(e),
     };
-    let known: Vec<_> = rows.iter().filter(|r| r.installed_at.is_some() || installed.contains(&r.bundle_id)).collect();
+    // 签后 bundle 带团队后缀（com.SideStore.SideStore.<TEAMID>），
+    // 只认全等会把已装应用判缺席、installed_at 永远补不上。
+    let on_device = |bundle: &str| installed.iter().any(|b| {
+        b == bundle || b.strip_prefix(bundle).is_some_and(|r| r.starts_with('.'))
+    });
+    let known: Vec<_> = rows.iter()
+        .filter(|r| r.installed_at.is_some() || r.last_refreshed.is_some() || on_device(&r.bundle_id))
+        .collect();
     let missing: Vec<_> = known
         .iter()
-        .filter(|r| !installed.contains(&r.bundle_id))
+        .filter(|r| !on_device(&r.bundle_id))
         .collect();
+    let matched_count = rows.iter().filter(|r| on_device(&r.bundle_id)).count();
     if known.len() >= 4 && missing.len() * 2 > known.len() {
         return api_error(
             StatusCode::CONFLICT,
@@ -2054,10 +2231,10 @@ async fn admin_device_sync(
     let mut pruned: Vec<String> = Vec::new();
     let mut pending_stale: Vec<String> = Vec::new();
     for app in &rows {
-        if app.installed_at.is_none() && !installed.contains(&app.bundle_id) {
+        if app.installed_at.is_none() && app.last_refreshed.is_none() && !on_device(&app.bundle_id) {
             continue;
         }
-        if installed.contains(&app.bundle_id) {
+        if on_device(&app.bundle_id) {
             // USB 同步实证已装：补 installed_at，剩余天数不再未知；
             // SideBridge 补挂已存原包，图标/续签不再报无 IPA。
             let sb_ipa = crate::server::api::sidebridge_ipa_path(&state);
@@ -2108,8 +2285,12 @@ async fn admin_device_sync(
     Json(json!({
         "ok": true,
         "deviceId": device.id,
-        "installedCount": installed.len(),
-        "knownCount": known.len(),
+        // installedCount 是侧载数（助手上报优先，否则与服务器
+        // 记录对上的数）；手机全部应用数单独给 deviceAppCount，
+        // 不再把系统/App Store 应用算进「已装」。
+        "installedCount": sideload_reported.as_ref().map(|s| s.len()).unwrap_or(matched_count),
+        "deviceAppCount": installed.len(),
+        "knownCount": rows.len(),
         "missingCount": missing.len(),
         "prunedCount": pruned.len(),
         "prunedBundleIds": pruned,
