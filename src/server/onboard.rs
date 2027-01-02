@@ -60,7 +60,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use tracing::{info, warn};
 
-use crate::server::{admin, api, auth, helper, sideload, state::AppState};
+use crate::server::{admin, api, auth, helper, ops, sideload, state::AppState};
 
 pub(crate) const SESSION_TTL_SECS: i64 = 2 * 3600;
 pub(crate) const PAIRING_UPLOAD_WINDOW_SECS: i64 = 15 * 60;
@@ -3400,11 +3400,13 @@ pub(crate) async fn cert_status_value_forced(
         }
     };
     // Free (personal) teams hold at most 2 active development
-    // certificates; paid teams get no number here.
-    let cert_limit = match team.r#type.as_deref() {
-        Some(t) if t.to_lowercase().contains("free") => Some(api::FREE_TEAM_CERT_LIMIT),
-        _ => None,
-    };
+    // certificates; paid teams get no number here. Type alone
+    // cannot decide (free personal teams report "Individual"),
+    // so combine it with the stored AppID quota snapshot.
+    let cert_limit = api::cert_limit_for(
+        team.r#type.as_deref(),
+        ops::stored_app_id_max(&state.db).await,
+    );
     match auth::with_portal_timeout(
         "列出证书",
         auth::PORTAL_EXTERNAL_TIMEOUT,
