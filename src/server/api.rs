@@ -691,6 +691,13 @@ async fn status_snapshot(
     Some(snap)
 }
 
+/// 助手 overview/status 用：查苹果真实 AppID 用量（60s 快照+
+/// 单飞，查不到回 None 走快照/估算兜底），不再只靠估算。
+pub(crate) async fn live_app_id_usage(state: &AppState) -> Option<serde_json::Value> {
+    let (row, spd) = first_account(state).await.ok()??;
+    status_snapshot(state, &row, &spd).await.and_then(|s| s.usage)
+}
+
 async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let device_udid = match auth::require_device_auth(&state, &headers).await {
         Ok(u) => u,

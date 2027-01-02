@@ -3295,6 +3295,12 @@ fn cert_query_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// 不限年龄的旧证书缓存（查询超时兜底显示真值）。
+pub(crate) fn cert_status_stale_for(account_id: &str) -> Option<Value> {
+    cert_cache().lock().unwrap_or_else(|p| p.into_inner()).clone()
+        .filter(|(_, id, _)| id == account_id).map(|(_, _, v)| v)
+}
+
 pub(crate) async fn cert_status_value(state: &AppState) -> Result<Value, Response> {
     cert_status_value_forced(state, false).await
 }

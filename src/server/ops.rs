@@ -574,6 +574,20 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
     })
 }
 
+/// 现有应用安装/续签时间都空时，用最近一次成功签名任务
+/// 完成时间补齐（快捷 USB 装完旧版没回写），下次到期不再横杠。
+pub async fn backfill_installed_from_jobs(pool: &SqlitePool) {
+    let _ = sqlx::query(
+        "UPDATE apps SET installed_at = COALESCE(installed_at, \
+           (SELECT MAX(finished_at) FROM jobs WHERE jobs.app_id = apps.id \
+            AND jobs.status = 'done' AND jobs.finished_at IS NOT NULL)), \
+         last_refreshed = COALESCE(last_refreshed, \
+           (SELECT MAX(finished_at) FROM jobs WHERE jobs.app_id = apps.id \
+            AND jobs.status = 'done' AND jobs.finished_at IS NOT NULL)) \
+         WHERE installed_at IS NULL OR last_refreshed IS NULL",
+    ).execute(pool).await;
+}
+
 /// /status 与小助手 status 共用的提醒块。
 /// `live_app_id` 有实时用量时优先，并顺手存快照。
 pub async fn notices(state: &AppState, live_app_id: Option<Value>) -> Value {

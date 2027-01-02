@@ -585,7 +585,9 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
         _ => (Value::Null, Value::Null, None),
     };
     let latest = apple_login::latest_login(&state).await;
-    let notices = ops::notices(&state, None).await;
+    ops::backfill_installed_from_jobs(&state.db).await;
+    let live = crate::server::api::live_app_id_usage(&state).await;
+    let notices = ops::notices(&state, live).await;
     let transport = ops::transport_mode(&state.db).await;
     Json(json!({
         "mustChangePassword": admin::must_change_password(),
@@ -722,7 +724,7 @@ async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Opti
     // cert query can queue behind another cert query / portal work;
     // helper status polling must never stall for the full queue wait.
     match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(20),
         onboard::cert_status_value(state),
     )
     .await
@@ -732,11 +734,19 @@ async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Opti
             value.get("certLimit").cloned().unwrap_or(Value::Null),
             None,
         ),
-        _ => (
-            Value::Null,
-            Value::Null,
-            Some("证书状态查询失败，稍后重试".to_string()),
-        ),
+        _ => match onboard::cert_status_stale_for(account_id) {
+            // 查苹果超时先给上次真值，别横杠；下次刷新再更新。
+            Some(cached) => (
+                cached.get("certCount").cloned().unwrap_or(Value::Null),
+                cached.get("certLimit").cloned().unwrap_or(Value::Null),
+                None,
+            ),
+            None => (
+                Value::Null,
+                Value::Null,
+                Some("证书状态查询失败，稍后重试".to_string()),
+            ),
+        },
     }
 }
 

@@ -437,6 +437,7 @@ async fn require_app_scope(
 }
 
 async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    ops::backfill_installed_from_jobs(&state.db).await;
     let caller = match helper::require_admin_or_device(&state, &headers).await {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -496,7 +497,8 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
             (devices, apps, jobs)
         }
     };
-    let notices = ops::notices(&state, None).await;
+    let live = api::live_app_id_usage(&state).await;
+    let notices = ops::notices(&state, live).await;
     let count_status = |s: &str| {
         apps.iter()
             .filter(|a| a["expiryStatus"] == json!(s))
@@ -2374,9 +2376,14 @@ async fn admin_device_sync(
                 && sb_ipa.is_file())
                 .then(|| sb_ipa.to_string_lossy().to_string());
             let _ = sqlx::query(
-                "UPDATE apps SET installed_at = COALESCE(installed_at, ?), \
+                "UPDATE apps SET installed_at = COALESCE(installed_at, \
+                   COALESCE((SELECT MAX(finished_at) FROM jobs WHERE jobs.app_id = apps.id \
+                     AND jobs.status = 'done' AND jobs.finished_at IS NOT NULL), ?)), \
+                 last_refreshed = COALESCE(last_refreshed, \
+                   COALESCE((SELECT MAX(finished_at) FROM jobs WHERE jobs.app_id = apps.id \
+                     AND jobs.status = 'done' AND jobs.finished_at IS NOT NULL), ?)), \
                  ipa_path = COALESCE(ipa_path, ?) WHERE id = ?")
-                .bind(auth::now()).bind(&sb_ipa).bind(&app.id)
+                .bind(auth::now()).bind(auth::now()).bind(&sb_ipa).bind(&app.id)
                 .execute(&state.db).await;
             let _ = sqlx::query("UPDATE apps SET stale_count = 0, stale_since = NULL WHERE id = ?")
                 .bind(&app.id)
