@@ -473,6 +473,9 @@ pub async fn enqueue_job(state: &AppState, req: JobRequest) -> Result<(), String
 
 async fn remove_unshared_ipa(state: &AppState, app: &db::AppRow) {
     let Some(path) = &app.ipa_path else { return };
+    if std::path::Path::new(path) == crate::server::api::sidebridge_ipa_path(state) {
+        return;
+    }
     let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
         .bind(path)
         .fetch_one(&state.db)
@@ -915,8 +918,15 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             let app = db::get_app(&state.db, &req.app_id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("App {} not found", req.app_id))?;
-            app.ipa_path
-                .ok_or_else(|| anyhow::anyhow!("App has no stored IPA"))?
+            match app.ipa_path {
+                Some(path) => path,
+                None if app.bundle_id == "com.SideStore.SideStore" => {
+                    crate::server::api::sidebridge_ipa_path(state)
+                        .to_string_lossy()
+                        .to_string()
+                }
+                None => return Err(anyhow::anyhow!("App has no stored IPA")),
+            }
         }
     };
 
