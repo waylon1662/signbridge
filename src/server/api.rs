@@ -539,6 +539,27 @@ fn team_is_free(team_type: Option<&str>, max_quantity: Option<u64>) -> bool {
         || max_quantity.map(|q| q <= 10).unwrap_or(true)
 }
 
+/// Certificate limit to display. Apple does not report a cert
+/// limit directly: free (personal) teams hold at most
+/// FREE_TEAM_CERT_LIMIT, paid teams get no number here. The
+/// team type alone cannot decide it -- a free personal team
+/// reports type "Individual", same as a paid individual team;
+/// only the AppID quota separates them (free-shaped <= 10).
+/// Unknown quota + non-free type stays unknown (None) instead
+/// of fabricating a limit.
+pub(crate) fn cert_limit_for(team_type: Option<&str>, max_quantity: Option<u64>) -> Option<usize> {
+    if team_type
+        .map(|t| t.to_lowercase().contains("free"))
+        .unwrap_or(false)
+    {
+        return Some(FREE_TEAM_CERT_LIMIT);
+    }
+    match max_quantity {
+        Some(q) if q <= 10 => Some(FREE_TEAM_CERT_LIMIT),
+        _ => None,
+    }
+}
+
 fn status_snapshot_cell() -> &'static Mutex<Option<StatusSnapshot>> {
     static CELL: OnceLock<Mutex<Option<StatusSnapshot>>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(None))
@@ -6977,6 +6998,20 @@ mod entitlement_tests {
         // non-free-looking type and no quota signal.
         assert!(team_is_free(None, None));
         assert!(team_is_free(Some("Individual"), None));
+    }
+
+    #[test]
+    fn cert_limit_for_matches_free_team_shape() {
+        // Free personal team: type is "Individual", AppID quota
+        // 10 -- this is the shape that used to show a dash.
+        assert_eq!(cert_limit_for(Some("Individual"), Some(10)), Some(2));
+        assert_eq!(cert_limit_for(Some("Free"), None), Some(2));
+        assert_eq!(cert_limit_for(None, Some(3)), Some(2));
+        // Paid individual: same type string, paid quota.
+        assert_eq!(cert_limit_for(Some("Individual"), Some(100)), None);
+        // Unknown quota must not fabricate a limit.
+        assert_eq!(cert_limit_for(Some("Individual"), None), None);
+        assert_eq!(cert_limit_for(None, None), None);
     }
 
     #[test]
