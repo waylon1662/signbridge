@@ -1071,7 +1071,7 @@ async fn sign_sidebridge(
         }
     }
     if let Some(expect) = &expect_sha256 {
-        let got = format!("{:x}", hasher.finalize());
+        let got = hex::encode(hasher.finalize());
         if &got != expect {
             return Err(anyhow::anyhow!(
                 "SideBridge 包校验和对不上（期望 {expect}，实际 {got}），已拒绝"));
