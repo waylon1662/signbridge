@@ -19,6 +19,7 @@
 //!   POST /helper/api/admin/devices/{id}/refresh         续签整台设备
 //!   POST /helper/api/admin/apps/{id}/refresh-enabled    {enabled}
 //!   POST /helper/api/admin/devices/{id}/ip              {ip}
+//!   POST /helper/api/admin/devices/{id}/name            {name,udid} USB 识别真名回写
 //!   POST /helper/api/admin/settings/anisette            {url}
 //! P2 补齐（令牌即可，配对导出/导入另加密码复核）：
 //!   GET  /helper/api/admin/certificates[?accountId=]  单张证书列表
@@ -94,6 +95,7 @@ pub fn router(state: AppState) -> Router {
             post(set_refresh_enabled),
         )
         .route("/helper/api/admin/devices/{id}/ip", post(change_device_ip))
+        .route("/helper/api/admin/devices/{id}/name", post(change_device_name))
         .route("/helper/api/admin/settings/anisette", post(set_anisette))
         .route("/helper/api/admin/devices/{id}/delete", post(delete_device))
         .route("/helper/api/admin/accounts/{id}/delete", post(delete_account))
@@ -846,6 +848,68 @@ async fn change_device_ip(
     }
     match db::update_device_ip(&state.db, &id, &ip).await {
         Ok(()) => Json(json!({ "ok": true, "ip": ip })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+
+#[derive(Deserialize)]
+struct DeviceNameRequest {
+    name: String,
+    #[serde(default)]
+    udid: Option<String>,
+}
+
+/// POST /helper/api/admin/devices/{id}/name — 助手 USB 识别到
+/// lockdown DeviceName 真名时自动回写，已注册设备不用重跑向导
+/// 就从尾号占位名变成真名。带 udid 时必须与该设备一致，
+/// 防把 A 机的名字写到 B 机记录上。
+async fn change_device_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let req: DeviceNameRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(name) = onboard::sanitize_device_name(Some(&req.name)) else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "设备名不能为空");
+    };
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return not_found("设备"),
+        Err(e) => return internal(e),
+    };
+    if let Some(udid) = req.udid.as_deref().filter(|u| !u.trim().is_empty()) {
+        let same = auth::normalize_udid(udid)
+            .zip(auth::normalize_udid(&device.udid))
+            .is_some_and(|(a, b)| a == b);
+        if !same {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "设备 UDID 与记录不一致，未改名",
+            );
+        }
+    }
+    if device.name == name {
+        return Json(json!({ "ok": true, "name": name, "changed": false })).into_response();
+    }
+    match sqlx::query("UPDATE devices SET name = ? WHERE id = ?")
+        .bind(&name)
+        .bind(&id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => {
+            api::clear_portal_caches(&state);
+            Json(json!({ "ok": true, "name": name, "changed": true })).into_response()
+        }
         Err(e) => internal(e),
     }
 }

@@ -517,7 +517,7 @@ async fn set_step_inner(
     }
 }
 
-fn sanitize_device_name(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_device_name(raw: Option<&str>) -> Option<String> {
     let name: String = raw?
         .chars()
         .filter(|c| !c.is_control())
