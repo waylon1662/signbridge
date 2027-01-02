@@ -2056,7 +2056,7 @@ async fn admin_job_signed_ipa(
 }
 
 /// POST /helper/api/admin/devices/{id}/sign-sidebridge — SB 快捷：
-/// 服务端直接下载 nightly 最新包到临时文件夹签名，不绕助手
+/// 服务端直接下载 nightly-redo 的 SideBridge-redo.ipa到临时文件夹签名，不绕助手
 /// 下载再上传。助手轮询任务（downloading 真实百分比/signing），
 /// done 后下载 signed.ipa USB 安装，装完调 DELETE 清理。
 async fn admin_sign_sidebridge(

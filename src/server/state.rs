@@ -63,7 +63,7 @@ pub enum JobKind {
     /// 只签名不网络安装：已签包写到 out_dir/signed.ipa，
     /// 助手下载后 USB 安装（USB-only 设备走这条）。
     SignOnly { ipa_path: String, out_dir: String },
-    /// SB 快捷：服务端自己下载 nightly 最新包到 temp_dir
+    /// SB 快捷：服务端自己下载 nightly-redo 的 SideBridge-redo.ipa到 temp_dir
     /// （sign-jobs/<job_id> 独立临时文件夹）签名；原包签完即删，
     /// 已签包等助手下载+USB 装完调清理接口连文件夹一起删，
     /// 失败/取消整文件夹删，过期清理兜底。不绕助手下载再上传。

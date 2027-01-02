@@ -963,7 +963,20 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
     .await
 }
 
-/// SB 快捷服务端直下：查 nightly 最新 IPA -> 下载到独立临时
+/// SB 快捷包来源写死：重做版 nightly-redo 发布里的
+/// SideBridge-redo.ipa（旧 bundle com.SideStore.SideStore 真覆盖）。
+/// 不按后缀挑第一个 .ipa，防同发布里串到别的包。
+const SIDEBRIDGE_RELEASE_URL: &str =
+    "https://api.github.com/repos/waylon1662/sidebridge/releases/tags/nightly-redo";
+const SIDEBRIDGE_ASSET_NAME: &str = "SideBridge-redo.ipa";
+
+fn pick_sidebridge_asset(release: &serde_json::Value) -> Option<&serde_json::Value> {
+    release.get("assets")?.as_array()?.iter().find(|a| {
+        a.get("name").and_then(|n| n.as_str()) == Some(SIDEBRIDGE_ASSET_NAME)
+    })
+}
+
+/// SB 快捷服务端直下：查 nightly-redo 的 SideBridge-redo.ipa -> 下载到独立临时
 /// 文件夹 -> 签名（signed.ipa 同文件夹）-> 原包立即删。
 /// 任一步失败由 execute_job 整文件夹删；成功只留 signed.ipa，
 /// 助手下载+USB 装完调 DELETE signed.ipa 连文件夹删，
@@ -983,7 +996,7 @@ async fn sign_sidebridge(
         .user_agent("SignBridge")
         .build()?;
     let release: serde_json::Value = client
-        .get("https://api.github.com/repos/waylon1662/sidebridge/releases/tags/nightly")
+        .get(SIDEBRIDGE_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
         .send().await
         .map_err(|e| anyhow::anyhow!("查最新 SideBridge 包失败：{e}"))?
@@ -992,10 +1005,9 @@ async fn sign_sidebridge(
         .bytes().await
         .map_err(|e| anyhow::anyhow!("查最新 SideBridge 包失败：{e}"))
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| anyhow::anyhow!("解析 GitHub 响应失败：{e}")))?;
-    let asset = release.get("assets").and_then(|a| a.as_array())
-        .and_then(|assets| assets.iter().find(|a| a.get("name").and_then(|n| n.as_str())
-            .map(|n| n.to_lowercase().ends_with(".ipa")).unwrap_or(false)))
-        .ok_or_else(|| anyhow::anyhow!("最新发布里没有 IPA 安装包"))?;
+    let asset = pick_sidebridge_asset(&release)
+        .ok_or_else(|| anyhow::anyhow!(
+            "nightly-redo 发布里没有 {SIDEBRIDGE_ASSET_NAME}"))?;
     let url = asset.get("browser_download_url").and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("SB 包没有下载地址"))?.to_string();
     // 只认本仓库 GitHub 下载地址，不跟任意 URL。
@@ -1003,6 +1015,12 @@ async fn sign_sidebridge(
         return Err(anyhow::anyhow!("SB 包下载地址不合法"));
     }
     let expect_size = asset.get("size").and_then(|v| v.as_u64());
+    // GitHub 资产 digest（sha256:<hex>）有就必须验，防下载串包/损坏；
+    // 没有 digest 时退回大小+PK 头+IPA 信息校验，不假装验过。
+    let expect_sha256 = asset.get("digest").and_then(|v| v.as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|h| h.to_ascii_lowercase());
     let mut resp = client.get(&url).send().await
         .map_err(|e| anyhow::anyhow!("下载 SideBridge 包失败：{e}"))?
         .error_for_status()
@@ -1013,6 +1031,8 @@ async fn sign_sidebridge(
     let mut done: u64 = 0;
     let mut last_pct: i64 = -1;
     let mut head_ok = false;
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
     loop {
         if job_cancel_requested(&req.job_id) {
             return Err(anyhow::anyhow!("用户取消"));
@@ -1026,6 +1046,7 @@ async fn sign_sidebridge(
                 return Err(anyhow::anyhow!("下载到的不是安装包"));
             }
         }
+        hasher.update(&chunk);
         done += chunk.len() as u64;
         if done > 512 * 1024 * 1024 {
             return Err(anyhow::anyhow!("SideBridge 包超过 512MB，已拒绝"));
@@ -1049,6 +1070,13 @@ async fn sign_sidebridge(
             return Err(anyhow::anyhow!("SideBridge 包没下完整（{done}/{t} 字节），重试一次"));
         }
     }
+    if let Some(expect) = &expect_sha256 {
+        let got = format!("{:x}", hasher.finalize());
+        if &got != expect {
+            return Err(anyhow::anyhow!(
+                "SideBridge 包校验和对不上（期望 {expect}，实际 {got}），已拒绝"));
+        }
+    }
     let info = crate::server::sideload::read_ipa_info_file(&orig)
         .map_err(|e| anyhow::anyhow!("无法读取 IPA 信息：{e}"))?;
     // 占位 app 行按真实包信息校正（bundle/display/version）。
@@ -1069,6 +1097,19 @@ async fn sign_sidebridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebridge_asset_pinned_to_redo_name() {
+        let release = serde_json::json!({"assets":[
+            {"name":"SideStore.ipa","size":1},
+            {"name":"SideBridge-redo.ipa","size":476482},
+            {"name":"other.ipa","size":2}]});
+        let a = pick_sidebridge_asset(&release).unwrap();
+        assert_eq!(a["name"], "SideBridge-redo.ipa");
+        assert!(SIDEBRIDGE_RELEASE_URL.ends_with("/tags/nightly-redo"));
+        let none = serde_json::json!({"assets":[{"name":"SideStore.ipa"}]});
+        assert!(pick_sidebridge_asset(&none).is_none());
+    }
 
     #[test]
     fn live_job_guard_registers_and_releases() {
