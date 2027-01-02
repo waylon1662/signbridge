@@ -323,21 +323,20 @@ fn verified_cache() -> &'static Mutex<Option<(String, String, i64)>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-pub fn verify_password(password: &str) -> bool {
-    // Passwords are exact: no trimming (a trailing space is part of it).
-    let Some(line) = read_hash_line() else {
-        return false;
-    };
-    let pw_hash = auth::hash_hex(password);
-    {
-        let cache = verified_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((cached_line, cached_pw, expiry)) = cache.as_ref() {
-            if cached_line == &line && cached_pw == &pw_hash && *expiry > auth::now() {
-                return true;
-            }
-        }
-    }
+/// Pure check of a presented password against a hash line.
+/// Surrounding whitespace is ignored: the initial password is
+/// delivered by email/log and copy-paste routinely drags a
+/// trailing space or newline along, which used to make the
+/// correct initial password report "旧密码不对" on change
+/// (login was remembered, so the paste only happened there).
+/// New passwords are trimmed the same way when stored
+/// (change_password / change_submit), so both sides agree.
+fn password_matches(password: &str, line: &str) -> bool {
+    let password = password.trim();
     let parts: Vec<&str> = line.split('$').collect();
+    if parts.len() < 4 {
+        return false;
+    }
     let iterations: u32 = parts[1].parse().unwrap_or(LEGACY_HASH_ITERATIONS);
     let candidate = if parts[0] == "v2" {
         match hex::decode(parts[2]) {
@@ -351,7 +350,24 @@ pub fn verify_password(password: &str) -> bool {
     } else {
         hash_password_legacy(password, parts[2], iterations)
     };
-    let ok = constant_time_eq(candidate.as_bytes(), parts[3].as_bytes());
+    constant_time_eq(candidate.as_bytes(), parts[3].as_bytes())
+}
+
+pub fn verify_password(password: &str) -> bool {
+    let password = password.trim();
+    let Some(line) = read_hash_line() else {
+        return false;
+    };
+    let pw_hash = auth::hash_hex(password);
+    {
+        let cache = verified_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_line, cached_pw, expiry)) = cache.as_ref() {
+            if cached_line == &line && cached_pw == &pw_hash && *expiry > auth::now() {
+                return true;
+            }
+        }
+    }
+    let ok = password_matches(password, &line);
     if !ok {
         *failed_cache().lock().unwrap_or_else(|p| p.into_inner()) =
             Some((line.clone(), pw_hash.clone(), auth::now() + 10));
@@ -373,6 +389,7 @@ fn failed_cache() -> &'static Mutex<Option<(String, String, i64)>> {
 /// Basic credential in one request; the second ask must not burn
 /// another rate-limit reservation and another 600k-round KDF.
 pub fn password_recently_failed(password: &str) -> bool {
+    let password = password.trim();
     let Some(line) = read_hash_line() else {
         return false;
     };
@@ -384,6 +401,7 @@ pub fn password_recently_failed(password: &str) -> bool {
 /// True when this exact password was verified moments ago (cache
 /// hit): no KDF and no rate-limit reservation needed.
 pub fn password_recently_verified(password: &str) -> bool {
+    let password = password.trim();
     let Some(line) = read_hash_line() else {
         return false;
     };
@@ -1502,8 +1520,8 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
     {
         return Redirect::to("/admin/password?error=1").into_response();
     }
-    // Exact passwords, no trimming.
-    let new = form.new_password.as_str();
+    // Surrounding whitespace ignored both sides (paste from email).
+    let new = form.new_password.trim();
     if !verify_password_async(&form.current).await {
         return Redirect::to("/admin/password?error=1").into_response();
     }
@@ -1512,7 +1530,7 @@ async fn change_submit(headers: HeaderMap, Form(form): Form<ChangeForm>) -> Resp
     if new.chars().count() < MIN_NEW_PASSWORD_LEN
         || new.len() > 1024
         || new != form.confirm.as_str()
-        || new == form.current.as_str()
+        || new == form.current.trim()
     {
         return Redirect::to("/admin/password?error=1").into_response();
     }
@@ -1569,6 +1587,8 @@ pub async fn change_password(
     new: &str,
     bucket: &str,
 ) -> Result<(), ChangePasswordError> {
+    let current = current.trim();
+    let new = new.trim();
     if current.len() > 1024 || new.len() > 1024 {
         return Err(ChangePasswordError::TooLong);
     }
@@ -1608,6 +1628,19 @@ pub fn router() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_paste_whitespace_tolerated() {
+        // Initial password copied from email often drags a trailing
+        // space/newline; it must still verify (change-password
+        // used to report 旧密码不对 for the correct initial one).
+        let line = make_hash_line_flagged("abcdef-123456-abcdef", true);
+        assert!(password_matches("abcdef-123456-abcdef", &line));
+        assert!(password_matches("abcdef-123456-abcdef ", &line));
+        assert!(password_matches("  abcdef-123456-abcdef\n", &line));
+        assert!(!password_matches("abcdef-123456-abcdee", &line));
+        assert!(!password_matches("abcdef -123456-abcdef", &line));
+    }
 
     #[test]
     fn strict_admin_and_body_cap_paths() {
