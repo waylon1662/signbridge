@@ -7,8 +7,8 @@ use crate::server::{
     state::{AppState, JobKind, JobRequest},
 };
 
-/// Jobs currently executing (including retry backoff). The
-/// shutdown path waits for this to drain instead of exiting
+/// Jobs currently executing. The shutdown path waits for this
+/// to drain instead of exiting
 /// mid-sign; queued-but-not-started jobs stay queued in the DB
 /// and are failed as orphans on next start, as before.
 static ACTIVE_JOBS: std::sync::atomic::AtomicUsize =
@@ -16,11 +16,11 @@ static ACTIVE_JOBS: std::sync::atomic::AtomicUsize =
 
 /// In-process cancel requests for running jobs. Queued jobs are
 /// cancelled in the DB (claim CAS then refuses them); a running
-/// job stops at its next checkpoint — before an attempt, during
-/// retry backoff, or instead of retrying after a failure. A sign
-/// already inside Apple portal calls is not aborted mid-flight
-/// (remote state would be unknown); if it succeeds the job is
-/// done, if it fails it lands as cancelled, never retried.
+/// job stops at its next checkpoint — before it starts, or
+/// instead of landing as failed after an error. A sign already
+/// inside Apple portal calls is not aborted mid-flight (remote
+/// state would be unknown); if it succeeds the job is done, if
+/// it fails it lands as cancelled.
 fn cancel_requests(
 ) -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static REQ: std::sync::OnceLock<
@@ -57,11 +57,8 @@ pub fn active_jobs() -> usize {
 /// Live job ids (refcounted), authoritative for the stuck-job
 /// reclaim below: single-instance lock means every 'running'
 /// row is owned by this process, so a job whose execute_job is
-/// still alive — in an attempt, in retry backoff, or waiting to
-/// re-acquire a worker permit — must never be reclaimed as
-/// stuck, however old last_attempt_at looks. The 65-minute
-/// heuristic alone could mislabel exactly that job (60-minute
-/// attempt timeout + backoff + permit queue > 5-minute margin).
+/// still alive must never be reclaimed as stuck, however old
+/// last_attempt_at looks.
 fn live_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
     static LIVE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, usize>>,
@@ -108,9 +105,9 @@ impl Drop for ActiveJobGuard {
 }
 
 /// Reclaim 'running' jobs with no live worker past the
-/// per-attempt ceiling. Candidates are re-checked per row
+/// execution ceiling. Candidates are re-checked per row
 /// (status + age + not live) at update time, so a job that
-/// started a new attempt or finished meanwhile is untouched.
+/// finished meanwhile is untouched.
 async fn reclaim_stuck_jobs(state: &AppState) {
     let cutoff = chrono::Utc::now().timestamp() - 65 * 60;
     let candidates: Vec<String> = match sqlx::query_scalar(
@@ -178,12 +175,12 @@ async fn check_and_enqueue(state: &AppState) {
         Ok(_) => {}
         Err(e) => warn!("Scheduler: terminal job prune failed: {e}"),
     }
-    // SB-SRV-16: a job stuck 'running' past the per-attempt
+    // SB-SRV-16: a job stuck 'running' past the execution
     // ceiling (60min + margin) with no live worker (panic /
     // terminal-write failure) is failed in-process instead of
     // waiting for a restart. Live execute_job ids are exempt
     // (see live_jobs), so the time heuristic can no longer
-    // mislabel a job in retry backoff / permit queue.
+    // mislabel a job that is still executing.
     reclaim_stuck_jobs(state).await;
     let window = state.config.scheduler.refresh_window_days;
     let apps = match db::apps_needing_refresh(&state.db, window).await {
@@ -516,13 +513,13 @@ pub async fn run_workers(state: AppState, mut rx: mpsc::Receiver<JobRequest>) {
         };
         let Some(req) = rx.recv().await else { break };
         let state = state.clone();
-        let semaphore = semaphore.clone();
         // SB-SRV-16: supervise the worker task; a panic must mark
-        // the job failed (with retries), not leave it 'running'.
+        // the job failed (terminal write retried), not leave it
+        // 'running'.
         tokio::spawn(async move {
             let job_id = req.job_id.clone();
             let db = state.db.clone();
-            let handle = tokio::spawn(execute_job(state, req, permit, semaphore));
+            let handle = tokio::spawn(execute_job(state, req, permit));
             if let Err(e) = handle.await {
                 error!("Job {job_id} worker panicked: {e}");
                 for attempt in 0..3 {
@@ -549,12 +546,11 @@ pub async fn run_workers(state: AppState, mut rx: mpsc::Receiver<JobRequest>) {
 async fn execute_job(
     state: AppState,
     req: JobRequest,
-    mut permit: tokio::sync::OwnedSemaphorePermit,
-    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _active_guard = ActiveJobGuard::new(&req.job_id);
-    // Hold the disk reservation for the whole execution
-    // (including retry backoff); released when this returns.
+    // Hold the disk reservation for the whole execution;
+    // released when this returns.
     let _disk_reservation = req.disk_reservation.clone();
     let job_id = &req.job_id;
     info!(
@@ -610,23 +606,15 @@ async fn execute_job(
         }
     }
 
-    // 续签（定时/手动都走这里）失败自动重试：最多 3 次，
-    // 间隔 20s/60s；每次都记 attempts，队列页与 /status 可查。
-    // 安装任务不重试（用户在场，失败直接报）。
-    let max_attempts: u32 = match &req.kind {
-        JobKind::Refresh => 3,
-        JobKind::Install { .. } | JobKind::SignOnly { .. } | JobKind::SignSideBridge { .. } => 1,
-    };
-    let mut attempt: u32 = 0;
-    let result = loop {
-        if job_cancel_requested(job_id) {
-            break Err(anyhow::anyhow!("用户取消"));
-        }
-        attempt += 1;
+    // 所有任务只跑一次：续签（定时/手动都走这里）失败也不
+    // 自动重试，直接落终态。attempts 字段保留并记为 1，
+    // 队列页与 /status 仍可查。
+    let result = if job_cancel_requested(job_id) {
+        Err(anyhow::anyhow!("用户取消"))
+    } else {
         if let Err(e) = sqlx::query(
-            "UPDATE jobs SET attempts = ?, last_attempt_at = ? WHERE id = ?",
+            "UPDATE jobs SET attempts = 1, last_attempt_at = ? WHERE id = ?",
         )
-        .bind(attempt as i64)
         .bind(chrono::Utc::now().timestamp())
         .bind(job_id)
         .execute(&state.db)
@@ -634,52 +622,11 @@ async fn execute_job(
         {
             warn!("Job {job_id}: attempts update failed: {e}");
         }
-        // Total per-attempt ceiling: a hung portal/device call
+        // Total execution ceiling: a hung portal/device call
         // must not hold a worker slot forever.
-        let attempt_result = tokio::time::timeout(
-            Duration::from_secs(60 * 60),
-            run_job(&state, &req),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!("任务超时（60 分钟），已中止"))
-        });
-        match attempt_result {
-            Ok(v) => break Ok(v),
-            Err(e) if attempt < max_attempts
-                && !job_cancel_requested(job_id)
-                && crate::server::api::is_transient_portal_error(&e.to_string()) =>
-            {
-                warn!(
-                    "Job {job_id} attempt {attempt}/{max_attempts} failed: {e}; retrying"
-                );
-                // Direct reset: update_job_progress is monotonic
-                // and would refuse to rewind to 0 for the retry.
-                let _ = sqlx::query(
-                    "UPDATE jobs SET progress = 0, stage = ? WHERE id = ?",
-                )
-                .bind(format!("refresh_retry_{attempt}_of_{max_attempts}"))
-                .bind(job_id)
-                .execute(&state.db)
-                .await;
-                let delay = if attempt == 1 { 20 } else { 60 };
-                // Release the worker slot while backing off.
-                drop(permit);
-                // Backoff is cancellable in 500ms slices.
-                let deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(delay);
-                while tokio::time::Instant::now() < deadline
-                    && !job_cancel_requested(job_id)
-                {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                permit = match semaphore.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break Err(anyhow::anyhow!("worker pool closed during retry")),
-                };
-            }
-            Err(e) => break Err(e),
-        }
+        tokio::time::timeout(Duration::from_secs(60 * 60), run_job(&state, &req))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("任务超时（60 分钟），已中止")))
     };
 
     // A one-shot install IPA under ipa_dir/tmp is deleted once the
@@ -784,11 +731,7 @@ async fn execute_job(
             info!("Job {job_id} cancelled");
         }
         Err(e) => {
-            let msg = if attempt > 1 {
-                format!("续签失败（已自动重试 {attempt} 次）：{e}")
-            } else {
-                e.to_string()
-            };
+            let msg = e.to_string();
             error!("Job {job_id} failed: {msg}");
             let mut fail_err = None;
             for attempt in 0..3 {
@@ -1134,8 +1077,7 @@ mod tests {
     #[test]
     fn live_job_guard_registers_and_releases() {
         // Stuck reclaim must exempt a job whose execute_job is
-        // alive (attempt / backoff / permit queue), however old
-        // last_attempt_at looks.
+        // still alive, however old last_attempt_at looks.
         let id = format!("live-test-{}", std::process::id());
         assert!(!job_is_live(&id));
         let guard = ActiveJobGuard::new(&id);

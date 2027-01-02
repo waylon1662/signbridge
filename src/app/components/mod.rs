@@ -50,12 +50,13 @@ pub fn job_stage_label(stage: &str) -> String {
         "installing" => "安装中".to_string(),
         "refreshing" => "续签中".to_string(),
         s if s.starts_with("refresh_retry_") => {
+            // 旧版遗留 stage（新版续签不再自动重试）：
             // refresh_retry_<已失败次数>_of_<上限>
             let parts: Vec<&str> = s.split('_').collect();
             if parts.len() == 5 {
-                format!("续签失败，自动重试中（第 {}/{} 次）", parts[2], parts[4])
+                format!("续签失败（旧版重试记录，第 {}/{} 次）", parts[2], parts[4])
             } else {
-                "续签失败，自动重试中".to_string()
+                "续签失败（旧版重试记录）".to_string()
             }
         }
         other => other.to_string(),
