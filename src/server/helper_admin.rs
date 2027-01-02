@@ -2693,23 +2693,34 @@ async fn admin_app_icon(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    // 管理员令牌（小助手）或本设备令牌（手机，只许取自己设备
+    // 的应用图标）二选一。先验令牌再查应用：无令牌一律 401，
+    // 不泄露应用是否存在。
+    let admin_ok = helper::require_helper_admin(&state, &headers).await;
+    let device_udid = if admin_ok.is_err() {
+        match auth::require_device_auth(&state, &headers).await {
+            Ok(udid) => udid,
+            Err(_) => return admin_ok.unwrap_err(),
+        }
+    } else {
+        None
+    };
     let app = match db::get_app(&state.db, &id).await {
         Ok(Some(app)) => app,
         Ok(None) => return not_found("应用"),
         Err(e) => return internal(e),
     };
-    // 管理员令牌（小助手）或本设备令牌（手机，只许取自己设备
-    // 的应用图标）二选一；都没有按管理员令牌的原错误返回。
-    if let Err(admin_resp) = helper::require_helper_admin(&state, &headers).await {
-        let device_ok = match auth::require_device_auth(&state, &headers).await {
-            Ok(Some(udid)) => match db::get_device(&state.db, &app.device_id).await {
-                Ok(Some(device)) => device.udid == udid,
-                _ => false,
-            },
+    if let Some(udid) = device_udid {
+        let owns = match db::get_device(&state.db, &app.device_id).await {
+            Ok(Some(device)) => device.udid == udid,
             _ => false,
         };
-        if !device_ok {
-            return admin_resp;
+        if !owns {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "device_token_invalid",
+                "设备令牌只能取本设备应用的图标",
+            );
         }
     }
     // 存量 SideBridge 记录 ipa_path 为空时回退到服务器存的自家包，
