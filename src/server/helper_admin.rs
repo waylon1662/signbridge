@@ -97,6 +97,8 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/admin/logs", get(list_logs))
         .route("/helper/api/admin/settings", get(get_settings))
         .route("/helper/api/admin/apps/{id}/refresh", post(refresh_app))
+        .route("/helper/api/admin/apps/{id}/sign-refresh", post(sign_refresh_app))
+        .route("/helper/api/admin/apps/{id}/local-installed", post(local_installed_app))
         .route("/helper/api/admin/devices/{id}/refresh", post(refresh_device))
         .route(
             "/helper/api/admin/apps/{id}/refresh-enabled",
@@ -819,6 +821,84 @@ async fn refresh_app(
     match enqueue_refresh(&state, &app).await {
         Ok(job_id) => Json(json!({ "ok": true, "jobId": job_id })).into_response(),
         Err(resp) => resp,
+    }
+}
+
+/// POST apps/{id}/sign-refresh — 手机本地直连/回环续签：
+/// 服务器只用已存 IPA 签名（SignOnly），已签包走
+/// jobs/{jobId}/signed.ipa 下载，手机自己装回本机；
+/// 装好后调 local-installed 回写剩余。服务器不连设备。
+async fn sign_refresh_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c, Err(resp) => return resp,
+    };
+    let app = match db::get_app(&state.db, &id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return not_found("应用"),
+        Err(e) => return internal(e),
+    };
+    if let Err(resp) = require_app_scope(&state, &caller, &app).await { return resp; }
+    let Some(account_id) = app.account_id.clone() else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "此应用未关联账号，无法续签");
+    };
+    let ipa_path = match &app.ipa_path {
+        Some(path) => path.clone(),
+        None if app.bundle_id == "com.SideStore.SideStore" =>
+            api::sidebridge_ipa_path(&state).to_string_lossy().to_string(),
+        None => return api_error(StatusCode::BAD_REQUEST, "bad_request", "无已存 IPA，无法续签"),
+    };
+    if let Some(existing) = db::active_job_for_app(&state.db, &app.id).await {
+        return Json(json!({ "ok": true, "jobId": existing, "alreadyQueued": true })).into_response();
+    }
+    let ipa_len = tokio::fs::metadata(&ipa_path).await.map(|m| m.len()).unwrap_or(0);
+    let disk_reservation = match api::reserve_disk_bytes(&state, api::portal_sign_reserve_bytes(ipa_len)).await {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "bad_request", e),
+    };
+    let job_id = uuid::Uuid::new_v4().to_string();
+    match db::insert_job(&state.db, &job_id, &app.id, "sign").await {
+        Ok(true) => {}
+        Ok(false) => return api_error(StatusCode::CONFLICT, "sign_in_progress", "此应用已有排队/运行中的任务"),
+        Err(e) => return internal(e),
+    }
+    let out_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir)
+        .join("sign-jobs").join(&job_id);
+    let req = JobRequest {
+        job_id: job_id.clone(), app_id: app.id.clone(),
+        device_id: app.device_id.clone(), account_id,
+        kind: JobKind::SignOnly { ipa_path, out_dir: out_dir.to_string_lossy().to_string() },
+        disk_reservation: Some(disk_reservation),
+    };
+    if let Err(e) = scheduler::enqueue_job(&state, req).await {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e);
+    }
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true, "jobId": job_id }))).into_response()
+}
+
+/// POST apps/{id}/local-installed — 手机本地直连/回环装好后回写：
+/// 只认本设备令牌/管理员且应用属本设备，更新 installed/last_refreshed，
+/// 剩余天数随之刷新。不接受客户端传时间，服务器时钟为准。
+async fn local_installed_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c, Err(resp) => return resp,
+    };
+    let app = match db::get_app(&state.db, &id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return not_found("应用"),
+        Err(e) => return internal(e),
+    };
+    if let Err(resp) = require_app_scope(&state, &caller, &app).await { return resp; }
+    match db::mark_app_installed(&state.db, &app.id, &app.bundle_id).await {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal(e),
     }
 }
 

@@ -683,6 +683,8 @@ fn device_daily_path(path: &str) -> bool {
     matches!(
         (kind, action),
         ("apps", "refresh")
+            | ("apps", "sign-refresh")
+            | ("apps", "local-installed")
             | ("apps", "refresh-enabled")
             | ("apps", "icon")
             | ("devices", "refresh")
