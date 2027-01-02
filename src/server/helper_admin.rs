@@ -48,6 +48,13 @@
 //! （已安装时）再删行。全部走既有 deletion claim + portal
 //! 锁 + 活跃任务拒绝，不另开后门。
 //!
+//! 日常路径（overview/settings 只读、app/device refresh、
+//! refresh-enabled、install-ipa/sign-ipa、signed.ipa 下载与
+//! 清理、app 图标）也认设备令牌 `X-Device-Token`，且只能
+//! 操作本机 UDID 范围（overview 只回本机设备/应用/任务，
+//! settings 不下发服务器路径）；其余管理/破坏性操作仍只
+//! 认管理员令牌。
+//!
 //! 错误统一 `{error:{code,message}}` 中文 message，只复用
 //! 现行契约错误码。Apple ID 只下发脱敏值；UDID 与 status
 //! 同口径下发完整值供 Helper 精确匹配（界面只显示尾号）。
@@ -409,10 +416,28 @@ fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
     limit.unwrap_or(default).clamp(1, 100)
 }
 
-async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
+/// 设备令牌范围校验（应用）：管理员恒过，设备令牌只能动
+/// 本机应用。设备行缺失按未找到处理，不放行。
+async fn require_app_scope(
+    state: &AppState,
+    caller: &helper::Caller,
+    app: &db::AppRow,
+) -> Result<(), Response> {
+    if caller.device_udid().is_none() {
+        return Ok(());
     }
+    match db::get_device(&state.db, &app.device_id).await {
+        Ok(Some(device)) => helper::require_device_scope(caller, &device.udid),
+        Ok(None) => Err(not_found("设备")),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let devices = match devices_json(&state).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -429,6 +454,45 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
         Ok(rows) => rows.iter().map(job_json).collect::<Vec<_>>(),
         Err(e) => return internal(e),
     };
+    // 设备令牌只回本机：设备/应用/任务按 UDID 过滤，账号
+    // 仍是脱敏值（装包选账号要用）；计数随过滤后列表走。
+    let (devices, apps, jobs) = match caller.device_udid() {
+        None => (devices, apps, jobs),
+        Some(own) => {
+            let own_norm = auth::normalize_udid(own);
+            let devices: Vec<Value> = devices
+                .into_iter()
+                .filter(|d| {
+                    d["udid"]
+                        .as_str()
+                        .and_then(auth::normalize_udid)
+                        .zip(own_norm.clone())
+                        .is_some_and(|(a, b)| a == b)
+                })
+                .collect();
+            let own_ids: Vec<String> = devices
+                .iter()
+                .filter_map(|d| d["id"].as_str().map(str::to_string))
+                .collect();
+            let apps: Vec<Value> = apps
+                .into_iter()
+                .filter(|a| {
+                    a["deviceId"]
+                        .as_str()
+                        .is_some_and(|id| own_ids.iter().any(|o| o == id))
+                })
+                .collect();
+            let jobs: Vec<Value> = jobs
+                .into_iter()
+                .filter(|j| {
+                    j["deviceId"]
+                        .as_str()
+                        .is_some_and(|id| own_ids.iter().any(|o| o == id))
+                })
+                .collect();
+            (devices, apps, jobs)
+        }
+    };
     let notices = ops::notices(&state, None).await;
     let count_status = |s: &str| {
         apps.iter()
@@ -443,12 +507,18 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
         "expiringSoonCount": count_status("expiring_soon"),
         "expiredCount": count_status("expired"),
         // 活跃任务直查计数，不拿最近 50 条截断冒充总数。
-        "activeJobCount": sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')",
-        )
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0),
+        "activeJobCount": match caller.device_udid() {
+            None => sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')",
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0),
+            Some(_) => jobs
+                .iter()
+                .filter(|j| matches!(j["status"].as_str(), Some("queued" | "running")))
+                .count() as i64,
+        },
         "devices": devices,
         "accounts": accounts,
         "apps": apps,
@@ -635,18 +705,21 @@ async fn list_logs(
 }
 
 async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let cfg = &state.config;
+    // 设备令牌不下发服务器内部路径/绑定地址（手机用不上）。
+    let device_view = caller.device_udid().is_some();
     Json(json!({
         "mustChangePassword": admin::must_change_password(),
         "transport": ops::transport_mode(&state.db).await,
         "anisetteUrl": state.anisette_url.read().await.clone(),
-        "bind": cfg.server.bind,
-        "logLevel": cfg.server.log_level,
-        "databasePath": cfg.storage.database_path,
-        "ipaDir": cfg.storage.ipa_dir,
+        "bind": if device_view { "" } else { &cfg.server.bind },
+        "logLevel": if device_view { "" } else { &cfg.server.log_level },
+        "databasePath": if device_view { "" } else { &cfg.storage.database_path },
+        "ipaDir": if device_view { "" } else { &cfg.storage.ipa_dir },
         "intervalHours": cfg.scheduler.interval_hours,
         "refreshWindowDays": cfg.scheduler.refresh_window_days,
         "workerThreads": cfg.scheduler.worker_threads,
@@ -730,14 +803,18 @@ async fn refresh_app(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let app = match db::get_app(&state.db, &id).await {
         Ok(Some(app)) => app,
         Ok(None) => return not_found("应用"),
         Err(e) => return internal(e),
     };
+    if let Err(resp) = require_app_scope(&state, &caller, &app).await {
+        return resp;
+    }
     match enqueue_refresh(&state, &app).await {
         Ok(job_id) => Json(json!({ "ok": true, "jobId": job_id })).into_response(),
         Err(resp) => resp,
@@ -749,11 +826,16 @@ async fn refresh_device(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     match db::get_device(&state.db, &id).await {
-        Ok(Some(_)) => {}
+        Ok(Some(device)) => {
+            if let Err(resp) = helper::require_device_scope(&caller, &device.udid) {
+                return resp;
+            }
+        }
         Ok(None) => return not_found("设备"),
         Err(e) => return internal(e),
     }
@@ -807,17 +889,21 @@ async fn set_refresh_enabled(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let req: RefreshEnabledRequest = match parse_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match db::get_app(&state.db, &id).await {
-        Ok(Some(_)) => {}
+    let app = match db::get_app(&state.db, &id).await {
+        Ok(Some(app)) => app,
         Ok(None) => return not_found("应用"),
         Err(e) => return internal(e),
+    };
+    if let Err(resp) = require_app_scope(&state, &caller, &app).await {
+        return resp;
     }
     match db::set_app_refresh(&state.db, &id, req.enabled).await {
         Ok(()) => Json(json!({ "ok": true, "enabled": req.enabled })).into_response(),
@@ -1199,10 +1285,17 @@ async fn delete_app(
                     .filter(|x| !x.is_empty() && x.len() <= 255).collect()
             })
         }).filter(|set: &std::collections::HashSet<String>| !set.is_empty());
-    let installed = if let Some(set) = reported {
-        set
-    } else {
-    let pairing_bytes = match state.crypto.decrypt_with_context(
+    // 上报列表里已没有这个应用 = 助手已在本地卸载，只删记录；
+    // 还在列表里或没上报，走服务端实连卸载（原流程）。
+    let already_gone = reported.as_ref().is_some_and(|set| {
+        !set.iter().any(|b| {
+            b == &app.bundle_id
+                || b.strip_prefix(&app.bundle_id)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    });
+    if !already_gone {
+        let pairing_bytes = match state.crypto.decrypt_with_context(
             &crate::server::crypto::ctx_device_pairing(&device.udid),
             &device.pairing_blob,
         ) {
@@ -1230,6 +1323,7 @@ async fn delete_app(
                 "bad_request",
                 format!("从设备卸载失败，未删除记录：{e}"),
             );
+        }
         }
     }
     let ipa_path = app.ipa_path.clone();
@@ -2074,6 +2168,37 @@ async fn admin_sign_ipa(
     admin_install_ipa_inner(state, headers, id, q, multipart, true).await
 }
 
+/// 设备令牌范围校验（任务）：经 job→app→device 核 UDID。
+/// 任务/应用/设备任一缺失都按已签包不存在处理，不泄漏
+/// 他人任务是否存在。
+async fn require_job_scope(
+    state: &AppState,
+    caller: &helper::Caller,
+    job_id: &str,
+) -> Result<(), Response> {
+    if caller.device_udid().is_none() {
+        return Ok(());
+    }
+    let not_found_resp = || {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "signed_ipa_not_found",
+            "已签安装包不存在（签名还没完成或已过期），确认任务完成后再下载",
+        )
+    };
+    let job = match db::get_job(&state.db, job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return Err(not_found_resp()),
+        Err(e) => return Err(internal(e)),
+    };
+    let app = match db::get_app(&state.db, &job.app_id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return Err(not_found_resp()),
+        Err(e) => return Err(internal(e)),
+    };
+    require_app_scope(state, caller, &app).await
+}
+
 /// GET /helper/api/admin/jobs/{job_id}/signed.ipa — 已签包下载
 /// （sign-ipa 任务 done 后）：路径由 job_id 推导，只认本服务
 /// 生成的 UUID 目录，不接受任意路径。
@@ -2082,11 +2207,15 @@ async fn admin_job_signed_ipa(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     if uuid::Uuid::parse_str(&job_id).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "任务号格式不对");
+    }
+    if let Err(resp) = require_job_scope(&state, &caller, &job_id).await {
+        return resp;
     }
     let path = std::path::PathBuf::from(&state.config.storage.ipa_dir)
         .join("sign-jobs")
@@ -2176,11 +2305,15 @@ async fn admin_job_signed_ipa_delete(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     if uuid::Uuid::parse_str(&job_id).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "bad_request", "任务号格式不对");
+    }
+    if let Err(resp) = require_job_scope(&state, &caller, &job_id).await {
+        return resp;
     }
     let dir = std::path::PathBuf::from(&state.config.storage.ipa_dir)
         .join("sign-jobs").join(&job_id);
@@ -2196,9 +2329,10 @@ async fn admin_install_ipa_inner(
     mut multipart: Multipart,
     sign_only: bool,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     // 一次只收一个 IPA 上传（与门户同理，防并发打爆磁盘/队列）。
     static UPLOAD_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     let _upload_permit = match UPLOAD_SEM
@@ -2219,6 +2353,9 @@ async fn admin_install_ipa_inner(
         Ok(None) => return not_found("设备"),
         Err(e) => return internal(e),
     };
+    if let Err(resp) = helper::require_device_scope(&caller, &device.udid) {
+        return resp;
+    }
     if !sign_only {
         if let Err(e) = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), sideload::pairing_port(device.port)).await {
             return api_error(
@@ -2693,35 +2830,17 @@ async fn admin_app_icon(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    // 管理员令牌（小助手）或本设备令牌（手机，只许取自己设备
-    // 的应用图标）二选一。先验令牌再查应用：无令牌一律 401，
-    // 不泄露应用是否存在。
-    let admin_ok = helper::require_helper_admin(&state, &headers).await;
-    let device_udid = if admin_ok.is_err() {
-        match auth::require_device_auth(&state, &headers).await {
-            Ok(udid) => udid,
-            Err(_) => return admin_ok.unwrap_err(),
-        }
-    } else {
-        None
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
     };
     let app = match db::get_app(&state.db, &id).await {
         Ok(Some(app)) => app,
         Ok(None) => return not_found("应用"),
         Err(e) => return internal(e),
     };
-    if let Some(udid) = device_udid {
-        let owns = match db::get_device(&state.db, &app.device_id).await {
-            Ok(Some(device)) => device.udid == udid,
-            _ => false,
-        };
-        if !owns {
-            return api_error(
-                StatusCode::FORBIDDEN,
-                "device_token_invalid",
-                "设备令牌只能取本设备应用的图标",
-            );
-        }
+    if let Err(resp) = require_app_scope(&state, &caller, &app).await {
+        return resp;
     }
     // 存量 SideBridge 记录 ipa_path 为空时回退到服务器存的自家包，
     // 不用重装就有图标。
@@ -3265,6 +3384,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Path("d1".to_string()),
+            axum::body::Bytes::new(),
         ))
         .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

@@ -12,6 +12,10 @@
 //!   POST /helper/api/backup/ack       {lastBackupAt}「我已备份」
 //!   POST /helper/api/settings/transport {transport: auto|direct|loopback}
 //!                                     下发传输模式，手机读 /status 生效
+//!   POST /helper/api/device-token/issue {udid, confirmRotate}
+//!                                     给已配对完整的设备签发设备令牌
+//!                                     （30 天滑动续期；已有令牌且未确认
+//!                                     轮换回 409 token_already_issued）
 //!   POST /helper/api/free-slots       {udid, used, sbInstalled}
 //!                                     设备侧采集的免费名额真值上报
 //!   POST /helper/api/onboard/sessions -> {sessionToken, code,
@@ -87,6 +91,7 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/settings/transport", post(set_transport))
         .route("/helper/api/free-slots", post(report_free_slots))
         .route("/helper/api/device-token/revoke", post(revoke_device_token))
+        .route("/helper/api/device-token/issue", post(issue_device_token))
         .route("/helper/api/onboard/sessions", post(onboard_session))
         .route("/helper/api/apple-login", post(apple_login_begin))
         .route("/helper/api/apple-login/2fa", post(apple_login_2fa))
@@ -179,6 +184,95 @@ pub(crate) async fn require_helper_admin(
     .execute(&state.db)
     .await;
     Ok(id)
+}
+
+/// 日常接口调用方：管理员令牌（全权）或设备令牌（只限本机
+/// UDID 范围）。手机日常路径（overview/settings/续签/装包/
+/// 下载已签包/传输模式）两者都认，管理写操作仍只认管理员。
+pub(crate) enum Caller {
+    Admin,
+    Device(String),
+}
+
+impl Caller {
+    /// 设备令牌调用时返回其绑定的 UDID；管理员返回 None。
+    pub(crate) fn device_udid(&self) -> Option<&str> {
+        match self {
+            Caller::Admin => None,
+            Caller::Device(udid) => Some(udid),
+        }
+    }
+}
+
+pub(crate) fn presented_device_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 管理员令牌优先；管理员令牌缺失/失效但带了有效设备令牌
+/// 时按设备范围放行（手机同时带两个头，管理员临时令牌
+/// 过期不该挡住日常续签）。两个都没有回管理员缺失错误，
+/// 与既有口径一致；设备令牌不对回 device_token_invalid。
+pub(crate) async fn require_admin_or_device(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Caller, Response> {
+    if presented_token(headers).is_some() {
+        match require_helper_admin(state, headers).await {
+            Ok(_id) => return Ok(Caller::Admin),
+            Err(admin_resp) => {
+                if presented_device_token(headers).is_none() {
+                    return Err(admin_resp);
+                }
+            }
+        }
+    }
+    let Some(token) = presented_device_token(headers) else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "helper_admin_token_missing",
+            "缺少小助手登录令牌，请先在小助手里登录",
+        ));
+    };
+    match auth::verify_device_token_result(state, &token).await {
+        Ok(Some(udid)) => Ok(Caller::Device(udid)),
+        Ok(None) => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "device_token_invalid",
+            "设备令牌不对、已过期或已被更换，请在小助手里重新签发并填进 SideBridge",
+        )),
+        Err(e) => {
+            tracing::warn!("device token verification DB error: {}", auth::redact_sensitive(&e));
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "device_token_check_failed",
+                "服务器暂时无法校验设备令牌，请稍后重试",
+            ))
+        }
+    }
+}
+
+/// 设备范围校验：管理员恒过；设备令牌只能动自己 UDID 的
+/// 设备/应用/任务，越界 403 device_token_udid_mismatch。
+pub(crate) fn require_device_scope(caller: &Caller, target_udid: &str) -> Result<(), Response> {
+    let Some(udid) = caller.device_udid() else {
+        return Ok(());
+    };
+    let same = auth::normalize_udid(udid)
+        .zip(auth::normalize_udid(target_udid))
+        .is_some_and(|(a, b)| a == b);
+    if same {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::FORBIDDEN,
+            "device_token_udid_mismatch",
+            "设备令牌只能操作本机，不能操作其他设备",
+        ))
+    }
 }
 
 /// Wizard-step gate: portal login (web wizard, unchanged) or a valid
@@ -370,6 +464,14 @@ async fn admin_change_password(headers: HeaderMap, body: axum::body::Bytes) -> R
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // 只有设备令牌时没有管理员令牌可撤销，直接成功（手机
+    // 重新锁定只清管理员临时令牌，设备令牌保留日常用）。
+    if presented_token(&headers).is_none() && presented_device_token(&headers).is_some() {
+        return match require_admin_or_device(&state, &headers).await {
+            Ok(_) => Json(json!({ "ok": true })).into_response(),
+            Err(resp) => resp,
+        };
+    }
     let id = match require_helper_admin(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -773,9 +875,21 @@ async fn revoke_device_token(
     }
 }
 
-/// 传输模式下发：全局存 ops_state，手机端读 /status 的 transport
-/// 生效，小助手 status 也回同一字段对齐显示。
-async fn set_transport(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueDeviceTokenRequest {
+    udid: String,
+    #[serde(default, alias = "confirm_rotate")]
+    confirm_rotate: bool,
+}
+
+/// POST /helper/api/device-token/issue — 小助手给已接入设备
+/// 签发设备令牌（手机日常接口用，30 天滑动续期）。只认
+/// 管理员令牌；设备须已存在且双配对（lockdown+rppairing，
+/// 老设备 devices.pairing_blob 算 rppairing）齐全；已有
+/// 有效令牌且 confirmRotate=false 回 409 不覆盖，确认
+/// 轮换后旧令牌立即失效。明文只回这一次。
+async fn issue_device_token(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -783,6 +897,112 @@ async fn set_transport(
     if let Err(resp) = require_helper_admin(&state, &headers).await {
         return resp;
     }
+    let req: IssueDeviceTokenRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Some(udid) = auth::normalize_udid(&req.udid) else {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "udid 格式不对");
+    };
+    let device = match sqlx::query(
+        "SELECT udid, pairing_blob FROM devices WHERE upper(udid) = ?",
+    )
+    .bind(&udid)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "device_not_registered",
+                "这台设备还没接入服务器，先在小助手里完成添加设备",
+            )
+        }
+        Err(e) => {
+            tracing::warn!("device-token issue device lookup failed: {e}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "服务器内部错误，请稍后再试",
+            );
+        }
+    };
+    let pairing_types: Vec<String> = match sqlx::query_scalar(
+        "SELECT pairing_type FROM device_pairings WHERE upper(udid) = ?",
+    )
+    .bind(&udid)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("device-token issue pairing lookup failed: {e}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "服务器内部错误，请稍后再试",
+            );
+        }
+    };
+    let has_lockdown = pairing_types.iter().any(|t| t == "lockdown");
+    let legacy_blob: Vec<u8> = device.get("pairing_blob");
+    let has_rppairing =
+        pairing_types.iter().any(|t| t == "rppairing") || !legacy_blob.is_empty();
+    if !has_lockdown || !has_rppairing {
+        let missing = match (has_lockdown, has_rppairing) {
+            (false, false) => "lockdown 与 rppairing 配对都缺",
+            (false, true) => "缺 lockdown 配对",
+            _ => "缺 rppairing 配对",
+        };
+        return api_error(
+            StatusCode::CONFLICT,
+            "pairing_incomplete",
+            format!("这台设备配对不完整（{missing}），先在小助手里补齐配对再签发令牌"),
+        );
+    }
+    match auth::issue_device_token(&state, &udid, req.confirm_rotate).await {
+        Ok(Some(token)) => {
+            let mut resp = Json(json!({
+                "ok": true,
+                "deviceToken": token,
+                "udidTail": auth::mask_tail(&udid),
+                "expiresInDays": auth::DEVICE_TOKEN_TTL_SECS / 86400,
+            }))
+            .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            resp
+        }
+        Ok(None) => api_error(
+            StatusCode::CONFLICT,
+            "token_already_issued",
+            "这台设备已有令牌；重新生成会让旧令牌失效，确认后带 confirmRotate=true 再提交",
+        ),
+        Err(e) => {
+            tracing::warn!("device-token issue failed: {}", auth::redact_sensitive(&e));
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "服务器内部错误，请稍后再试",
+            )
+        }
+    }
+}
+
+/// 传输模式下发：全局存 ops_state，手机端读 /status 的 transport
+/// 生效，小助手 status 也回同一字段对齐显示。
+async fn set_transport(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let caller = match require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let req: TransportRequest = match parse_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -803,6 +1023,18 @@ async fn set_transport(
             }
         },
         _ => None,
+    };
+    // 设备令牌只能改本机传输模式：未带 udid 时落到本机，
+    // 带了别人的 udid 拒绝；管理员不带 udid 仍是全局默认。
+    let udid = match (caller.device_udid(), udid) {
+        (Some(own), None) => auth::normalize_udid(own),
+        (Some(_), Some(target)) => {
+            if let Err(resp) = require_device_scope(&caller, &target) {
+                return resp;
+            }
+            Some(target)
+        }
+        (None, target) => target,
     };
     if let Err(e) = ops::set_transport_mode_for(&state.db, udid.as_deref(), mode).await {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
@@ -1119,5 +1351,215 @@ mod tests {
         assert!(text.contains("\"internal\""), "body: {text}");
         assert!(!text.contains("helper_admin_tokens"), "body: {text}");
         assert!(!text.contains("no such table"), "body: {text}");
+    }
+    async fn test_state() -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for ddl in [
+            "CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT, udid TEXT UNIQUE, \
+             ip TEXT, port INTEGER, pairing_blob BLOB, last_seen INTEGER, \
+             discovery TEXT, mdns_ip TEXT, mdns_seen_at INTEGER)",
+            "CREATE TABLE device_pairings (udid TEXT, pairing_type TEXT, \
+             pairing_blob BLOB, updated_at INTEGER, PRIMARY KEY (udid, pairing_type))",
+            "CREATE TABLE device_tokens (udid TEXT PRIMARY KEY, token_hash TEXT, \
+             created_at INTEGER, last_used_at INTEGER, revoked_at INTEGER, \
+             expires_at INTEGER)",
+            "CREATE TABLE helper_admin_tokens (id TEXT PRIMARY KEY, token_hash TEXT, \
+             admin_hash_fp TEXT, created_at INTEGER, expires_at INTEGER, \
+             last_used_at INTEGER, revoked_at INTEGER)",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
+        let (job_tx, _job_rx) = tokio::sync::mpsc::channel(1);
+        AppState::new(
+            pool,
+            crate::server::config::Config::default(),
+            [7u8; 32],
+            job_tx,
+            "https://ani.example.com".to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn device_token_sliding_renewal_converges_and_throttles() {
+        let state = test_state().await;
+        let udid = "00008110-001A2B3C4D5E6F70";
+        let now = auth::now();
+        // 旧 365 天令牌：验证后收敛到 now+30天。
+        sqlx::query(
+            "INSERT INTO device_tokens VALUES (?, ?, ?, NULL, NULL, ?)",
+        )
+        .bind(udid)
+        .bind(auth::hash_hex("old-token"))
+        .bind(now - 86400)
+        .bind(now + 364 * 86400)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let got = auth::verify_device_token_result(&state, "old-token")
+            .await
+            .unwrap();
+        assert_eq!(got.as_deref(), Some(udid));
+        let exp: i64 = sqlx::query_scalar(
+            "SELECT expires_at FROM device_tokens WHERE udid = ?",
+        )
+        .bind(udid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(
+            (now + auth::DEVICE_TOKEN_TTL_SECS - 5..=now + auth::DEVICE_TOKEN_TTL_SECS + 5)
+                .contains(&exp),
+            "expires_at {exp} not converged to now+30d"
+        );
+        // 窗口内（剩余 29.5 天）不写 expires_at。
+        let in_window = now + 29 * 86400 + 43200;
+        sqlx::query("UPDATE device_tokens SET expires_at = ? WHERE udid = ?")
+            .bind(in_window)
+            .bind(udid)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert!(auth::verify_device_token_result(&state, "old-token")
+            .await
+            .unwrap()
+            .is_some());
+        let exp2: i64 = sqlx::query_scalar(
+            "SELECT expires_at FROM device_tokens WHERE udid = ?",
+        )
+        .bind(udid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(exp2, in_window);
+        // 剩余 <29 天续到 now+30天；过期令牌不复活。
+        sqlx::query("UPDATE device_tokens SET expires_at = ? WHERE udid = ?")
+            .bind(now + 10 * 86400)
+            .bind(udid)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert!(auth::verify_device_token_result(&state, "old-token")
+            .await
+            .unwrap()
+            .is_some());
+        let exp3: i64 = sqlx::query_scalar(
+            "SELECT expires_at FROM device_tokens WHERE udid = ?",
+        )
+        .bind(udid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(exp3 >= now + auth::DEVICE_TOKEN_TTL_SECS - 5);
+        sqlx::query("UPDATE device_tokens SET expires_at = ? WHERE udid = ?")
+            .bind(now - 1)
+            .bind(udid)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert!(auth::verify_device_token_result(&state, "old-token")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_device_token_requires_pairing_and_confirm_rotate() {
+        let state = test_state().await;
+        let udid = "00008110-001A2B3C4D5E6F70";
+        let now = auth::now();
+        sqlx::query(
+            "INSERT INTO helper_admin_tokens VALUES ('t1', ?, ?, ?, ?, NULL, NULL)",
+        )
+        .bind(auth::hash_hex("admin-token"))
+        .bind(admin::password_fingerprint())
+        .bind(now)
+        .bind(now + 86400)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-helper-admin-token", "admin-token".parse().unwrap());
+        let body = |confirm: bool| {
+            axum::body::Bytes::from(
+                json!({"udid": udid, "confirmRotate": confirm}).to_string(),
+            )
+        };
+        // 设备不存在 404；无管理员令牌 401。
+        let resp = issue_device_token(
+            State(state.clone()),
+            headers.clone(),
+            body(false),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp =
+            issue_device_token(State(state.clone()), HeaderMap::new(), body(false))
+                .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        // 设备在但配对不完整 409。
+        sqlx::query(
+            "INSERT INTO devices (id, name, udid, ip, port, pairing_blob, discovery) \
+             VALUES ('d1', 'phone', ?, '192.168.1.2', 62078, X'', 'static')",
+        )
+        .bind(udid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let resp = issue_device_token(
+            State(state.clone()),
+            headers.clone(),
+            body(false),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        // 双配对齐全签发成功，30 天。
+        for kind in ["lockdown", "rppairing"] {
+            sqlx::query("INSERT INTO device_pairings VALUES (?, ?, X'01', ?)")
+                .bind(udid)
+                .bind(kind)
+                .bind(now)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        let resp = issue_device_token(
+            State(state.clone()),
+            headers.clone(),
+            body(false),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["expiresInDays"], json!(30));
+        assert!(v["deviceToken"].as_str().is_some_and(|t| t.len() == 64));
+        // 已有令牌未确认轮换 409；确认后轮换成功。
+        let resp = issue_device_token(
+            State(state.clone()),
+            headers.clone(),
+            body(false),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp = issue_device_token(State(state), headers, body(true)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn device_scope_only_own_udid() {
+        let caller = Caller::Device("00008110-001a2b3c4d5e6f70".to_string());
+        assert!(require_device_scope(&caller, "00008110-001A2B3C4D5E6F70").is_ok());
+        let err = require_device_scope(&caller, "00008110-001A2B3C4D5E6F71")
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        let admin = Caller::Admin;
+        assert!(require_device_scope(&admin, "00008110-001A2B3C4D5E6F71").is_ok());
     }
 }

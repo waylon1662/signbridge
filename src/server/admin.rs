@@ -654,6 +654,44 @@ fn must_change_block(path: &str, method: &axum::http::Method) -> Response {
     resp
 }
 
+/// 手机日常路径：带设备令牌头即可过门禁，handler 再验
+/// 令牌并做本机 UDID 范围校验。管理写操作（删设备/改
+/// ID/改密码/配对导出等）不在此列，设备令牌到不了。
+fn device_daily_path(path: &str) -> bool {
+    if matches!(
+        path,
+        "/helper/api/admin/overview"
+            | "/helper/api/admin/settings"
+            | "/helper/api/settings/transport"
+            | "/helper/api/logout"
+    ) {
+        return true;
+    }
+    // /helper/api/admin/{apps,devices,jobs}/{id}/{action}
+    let Some(rest) = path.strip_prefix("/helper/api/admin/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(kind), Some(id), Some(action), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if id.is_empty() {
+        return false;
+    }
+    matches!(
+        (kind, action),
+        ("apps", "refresh")
+            | ("apps", "refresh-enabled")
+            | ("apps", "icon")
+            | ("devices", "refresh")
+            | ("devices", "install-ipa")
+            | ("devices", "sign-ipa")
+            | ("jobs", "signed.ipa")
+    )
+}
+
 fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
     if matches!(
         path,
@@ -721,6 +759,16 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    // 设备令牌日常路径：门禁无 DB 状态，只看头在不在，
+    // handler 验真伪+本机范围；假头到 handler 仍是 401。
+    let device_token_present = headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if device_token_present && device_daily_path(path) {
+        return true;
+    }
     helper_admin_present
         && (path.starts_with("/helper/api/")
             || matches!(
@@ -1621,6 +1669,47 @@ pub fn router() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_daily_paths_only() {
+        for path in [
+            "/helper/api/admin/overview",
+            "/helper/api/admin/settings",
+            "/helper/api/settings/transport",
+            "/helper/api/logout",
+            "/helper/api/admin/apps/a1/refresh",
+            "/helper/api/admin/apps/a1/refresh-enabled",
+            "/helper/api/admin/apps/a1/icon",
+            "/helper/api/admin/devices/d1/refresh",
+            "/helper/api/admin/devices/d1/install-ipa",
+            "/helper/api/admin/devices/d1/sign-ipa",
+            "/helper/api/admin/jobs/j1/signed.ipa",
+        ] {
+            assert!(device_daily_path(path), "{path}");
+        }
+        for path in [
+            "/helper/api/admin/devices/d1/delete",
+            "/helper/api/admin/devices/d1/revoke-token",
+            "/helper/api/admin/devices/d1/pairing/export",
+            "/helper/api/admin/devices/d1/sign-sidebridge",
+            "/helper/api/admin/accounts/a1/delete",
+            "/helper/api/admin/accounts/a1/primary",
+            "/helper/api/admin/settings/anisette",
+            "/helper/api/admin/password",
+            "/helper/api/device-token/issue",
+            "/helper/api/admin/devices",
+            "/helper/api/admin/apps//refresh",
+            "/helper/api/admin/apps/a1/refresh/extra",
+        ] {
+            assert!(!device_daily_path(path), "{path}");
+        }
+        // 带设备令牌头日常路径过门禁，管理路径不过。
+        let mut h = HeaderMap::new();
+        h.insert("x-device-token", "tok".parse().unwrap());
+        assert!(is_exempt("/helper/api/admin/overview", &h));
+        assert!(!is_exempt("/helper/api/admin/devices/d1/delete", &h));
+        assert!(!is_exempt("/helper/api/admin/overview", &HeaderMap::new()));
+    }
 
     #[test]
     fn strict_admin_and_body_cap_paths() {

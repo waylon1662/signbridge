@@ -19,7 +19,9 @@
 //! `x-sb-client-ip` stamps (client-supplied copies are stripped).
 //!
 //! Device tokens: issued by the onboarding wizard (bound to a UDID,
-//! shown once, stored hashed, 365-day expiry, revocable; re-issuing
+//! shown once, stored hashed, 30-day sliding expiry (every successful
+//! verification renews it, so an active phone never re-pairs),
+//! revocable; re-issuing
 //! rotates). Required on every channel for the client API.
 
 use std::{
@@ -1302,7 +1304,12 @@ pub fn portal_busy_response() -> Response {
 // Device tokens
 // ---------------------------------------------------------------------------
 
-pub const DEVICE_TOKEN_TTL_SECS: i64 = 365 * 24 * 3600;
+/// 设备令牌有效期 30 天，滑动续期：每次验证成功时若剩余
+/// 不在 [29天, 30天] 内就把 expires_at 推到 now+30天
+/// （节流到约每天至多写一次）。活跃设备无感永续；旧
+/// 365 天令牌下次验证后收敛到 30 天滑动；连续 30 天
+/// 不用的令牌自然过期，须经小助手重新签发。
+pub const DEVICE_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 
 /// Issue (or rotate) the device token for a UDID. Plaintext is returned
 /// exactly once; only its hash is stored.
@@ -1376,33 +1383,66 @@ pub async fn verify_device_token_result(
     state: &AppState,
     token: &str,
 ) -> Result<Option<String>, String> {
-    let udid: Option<String> = sqlx::query_scalar(
-        "SELECT udid FROM device_tokens WHERE token_hash = ? AND revoked_at IS NULL \
-         AND (expires_at IS NULL OR expires_at > ?)",
+    let token_hash = hash_hex(token.trim());
+    let now_ts = now();
+    let row: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT udid, expires_at FROM device_tokens WHERE token_hash = ? \
+         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
     )
-    .bind(hash_hex(token.trim()))
-    .bind(now())
+    .bind(&token_hash)
+    .bind(now_ts)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| e.to_string())?;
-    if let Some(udid) = &udid {
-        // Throttled last-used stamp: polling must not write per call.
-        // A failed stamp does not invalidate a verified token, but
-        // it is logged instead of silently swallowed.
-        if let Err(e) = sqlx::query(
-            "UPDATE device_tokens SET last_used_at = ? WHERE udid = ? \
-             AND (last_used_at IS NULL OR last_used_at < ?)",
+    let Some((udid, expires_at)) = row else {
+        return Ok(None);
+    };
+    // 滑动续期：剩余不在 [29天, 30天] 内（快过期、旧 365
+    // 天长令牌、或无过期时间）就推到 now+30天，顺带刷
+    // last_used_at；窗口内只做节流的 last_used_at 打点，
+    // 轮询不每请求写库。更新带 token_hash+未吊销守卫，
+    // 并发轮换/吊销后不复活旧令牌。续期写失败不推翻
+    // 本次验证（令牌此刻仍有效），只记日志。
+    let renew = match expires_at {
+        None => true,
+        Some(exp) => {
+            exp < now_ts + DEVICE_TOKEN_TTL_SECS - 24 * 3600
+                || exp > now_ts + DEVICE_TOKEN_TTL_SECS
+        }
+    };
+    let result = if renew {
+        sqlx::query(
+            "UPDATE device_tokens SET expires_at = ?, last_used_at = ? \
+             WHERE udid = ? AND token_hash = ? AND revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at > ?)",
         )
-        .bind(now())
-        .bind(udid)
-        .bind(now() - 60)
+        .bind(now_ts + DEVICE_TOKEN_TTL_SECS)
+        .bind(now_ts)
+        .bind(&udid)
+        .bind(&token_hash)
+        .bind(now_ts)
         .execute(&state.db)
         .await
-        {
-            warn!("device token last_used_at update failed: {}", redact_sensitive(&e.to_string()));
-        }
+    } else {
+        sqlx::query(
+            "UPDATE device_tokens SET last_used_at = ? WHERE udid = ? \
+             AND token_hash = ? AND revoked_at IS NULL \
+             AND (last_used_at IS NULL OR last_used_at < ?)",
+        )
+        .bind(now_ts)
+        .bind(&udid)
+        .bind(&token_hash)
+        .bind(now_ts - 60)
+        .execute(&state.db)
+        .await
+    };
+    if let Err(e) = result {
+        warn!(
+            "device token sliding-renewal update failed: {}",
+            redact_sensitive(&e.to_string())
+        );
     }
-    Ok(udid)
+    Ok(Some(udid))
 }
 
 /// Compatibility wrapper for callers that only need valid/invalid.
