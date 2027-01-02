@@ -6797,7 +6797,8 @@ mod range_tests {
 mod entitlement_tests {
     use super::{
         classify_entitlement_key, merge_capabilities, parse_enabled_capabilities,
-        plan_capabilities, profile_cache_key, team_is_free, EntitlementClass, RefreshItem,
+        cert_limit_for, plan_capabilities, profile_cache_key, team_is_free, EntitlementClass,
+        RefreshItem,
     };
     use serde_json::json;
 
