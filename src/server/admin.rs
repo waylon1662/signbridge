@@ -1085,7 +1085,11 @@ fn upload_budget(path: &str) -> Option<(&'static str, u64, usize)> {
         Some(("install_ipa", 720 * MB, 1))
     } else if path == "/sign" {
         Some(("sign", 512 * MB, 4))
-    } else if path == "/admin/backup/import" {
+    } else if path == "/admin/backup/import"
+        || path == "/helper/api/admin/backup/import"
+    {
+        // 门户与助手两条备份导入同类：100MB 包 + multipart 开销；
+        // 不加助手路径会被 2MB 小请求上限拦掉真备份。
         Some(("backup_import", 101 * MB, 1))
     } else if path == "/onboard/api/pairing" {
         Some(("pairing", MB + 4096, 8))
@@ -1749,6 +1753,10 @@ mod tests {
         assert_eq!(upload_budget("/sign"), Some(("sign", 512 * MB, 4)));
         assert_eq!(
             upload_budget("/admin/backup/import"),
+            Some(("backup_import", 101 * MB, 1))
+        );
+        assert_eq!(
+            upload_budget("/helper/api/admin/backup/import"),
             Some(("backup_import", 101 * MB, 1))
         );
         assert_eq!(

@@ -27,7 +27,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-use crate::server::{auth, config::Config, crypto::Crypto, ops, state::AppState};
+use crate::server::{
+    admin, auth, config::Config, crypto::Crypto, helper, ops, state::AppState,
+};
 
 #[derive(Debug, Clone)]
 pub struct BackupManifest {
@@ -162,7 +164,70 @@ pub fn router(state: AppState) -> Router {
             "/admin/backup/import",
             post(import_backup).layer(DefaultBodyLimit::max(BACKUP_MAX_BYTES + 1024 * 1024)),
         )
+        // BridgeHelper 通道：门禁只放行 /helper/api/* 带助手令牌的
+        // 请求，handler 再验令牌 + 管理员密码复核（与配对导出/
+        // 删除类操作同级）。门户 /admin/backup/* 严格登录不变，
+        // 不因助手通道放宽。
+        .route("/helper/api/admin/backup/export", post(helper_export_backup))
+        .route(
+            "/helper/api/admin/backup/import",
+            post(helper_import_backup)
+                .layer(DefaultBodyLimit::max(BACKUP_MAX_BYTES + 1024 * 1024)),
+        )
         .with_state(state)
+}
+
+/// 助手备份的管理员密码复核：令牌先验（调用方已验并拿到
+/// token id），再验请求里的管理员密码；初始密码未改直接
+/// 拒绝。与 helper_admin::require_password_recheck 同口径
+/// （错误码、限流桶一致），文案换成备份场景。
+async fn require_backup_recheck(
+    token_id: &str,
+    headers: &HeaderMap,
+    password: Option<&str>,
+) -> Result<(), Response> {
+    if admin::must_change_password() {
+        return Err(auth::api_error(
+            StatusCode::FORBIDDEN,
+            "password_change_required",
+            "管理员密码还是初始密码：先去服务器门户改密，改完重新登录小助手再做备份导出/导入",
+        ));
+    }
+    let Some(password) = password.filter(|p| !p.is_empty()) else {
+        return Err(auth::api_error(
+            StatusCode::FORBIDDEN,
+            "admin_login_required",
+            "备份导出/导入需要输入管理员密码复核后才能继续",
+        ));
+    };
+    if password.len() > 1024 {
+        return Err(auth::api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "管理员密码太长",
+        ));
+    }
+    let bucket = format!(
+        "helper-admin-recheck:{token_id}:{}",
+        auth::client_ip(headers)
+    );
+    if !admin::password_recently_verified(password)
+        && !auth::rate_limit_reserve(&bucket, 10, 600)
+    {
+        return Err(auth::api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "密码复核尝试太多次，请稍后再试",
+        ));
+    }
+    if !admin::verify_password_async(password).await {
+        return Err(auth::api_error(
+            StatusCode::UNAUTHORIZED,
+            "admin_password_wrong",
+            "管理员密码不对，备份未执行",
+        ));
+    }
+    Ok(())
 }
 
 fn data_dir(config: &Config) -> PathBuf {
@@ -486,6 +551,10 @@ async fn snapshot_db(
 #[derive(Deserialize)]
 struct ExportRequest {
     password: String,
+    /// 仅助手通道用：管理员密码复核。门户通道忽略此字段
+    /// （门户已走严格管理员登录）。
+    #[serde(default, rename = "adminPassword")]
+    admin_password: Option<String>,
 }
 
 async fn backup_page(headers: HeaderMap) -> Response {
@@ -523,6 +592,35 @@ async fn export_backup(
     if let Err(resp) = auth::require_admin_login(&headers).await {
         return resp;
     }
+    export_backup_authorized(state, headers, body).await
+}
+
+/// 助手导出：助手令牌 + 管理员密码复核，两道都过才导出。
+async fn helper_export_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let token_id = match helper::require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let admin_password = serde_json::from_slice::<ExportRequest>(&body)
+        .ok()
+        .and_then(|r| r.admin_password);
+    if let Err(resp) =
+        require_backup_recheck(&token_id, &headers, admin_password.as_deref()).await
+    {
+        return resp;
+    }
+    export_backup_authorized(state, headers, body).await
+}
+
+async fn export_backup_authorized(
+    state: AppState,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let _backup_permit = match backup_semaphore().try_acquire() {
         Ok(p) => p,
         Err(_) => {
@@ -1035,11 +1133,34 @@ async fn upgrade_imported_db(pool: &sqlx::SqlitePool) -> Result<i64, String> {
 async fn import_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Response {
     if let Err(resp) = auth::require_admin_login(&headers).await {
         return resp;
     }
+    import_backup_authorized(state, headers, multipart, None).await
+}
+
+/// 助手导入：先验助手令牌再读上传；管理员密码复核在读完
+/// multipart 字段、解密暂存之前做（见 authorized 内）。
+async fn helper_import_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    let token_id = match helper::require_helper_admin(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    import_backup_authorized(state, headers, multipart, Some(token_id)).await
+}
+
+async fn import_backup_authorized(
+    state: AppState,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+    helper_token_id: Option<String>,
+) -> Response {
     let wants_html = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -1095,6 +1216,7 @@ async fn import_backup(
     let dir = data_dir(&state.config);
     let tmp_path = dir.join(format!(".backup-import-{}.tmp", uuid::Uuid::new_v4()));
     let mut password: Option<String> = None;
+    let mut admin_password: Option<String> = None;
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut field_count = 0usize;
     loop {
@@ -1120,8 +1242,11 @@ async fn import_backup(
             );
         }
         match field.name().unwrap_or_default() {
-            "password" => {
-                if password.is_some() {
+            "password" | "adminPassword" => {
+                let is_admin = field.name() == Some("adminPassword");
+                if (is_admin && admin_password.is_some())
+                    || (!is_admin && password.is_some())
+                {
                     return fail(
                         StatusCode::BAD_REQUEST,
                         "bad_request",
@@ -1153,7 +1278,13 @@ async fn import_backup(
                     }
                 }
                 match String::from_utf8(buf) {
-                    Ok(text) => password = Some(text),
+                    Ok(text) => {
+                        if is_admin {
+                            admin_password = Some(text);
+                        } else {
+                            password = Some(text);
+                        }
+                    }
                     Err(_) => {
                         return fail(
                             StatusCode::BAD_REQUEST,
@@ -1267,6 +1398,15 @@ async fn import_backup(
             "缺少备份文件或导出密码".into(),
         );
     };
+    // 助手通道：解密/暂存前先做管理员密码复核，复核不过
+    // 不碰备份内容、不暂存任何东西。
+    if let Some(token_id) = &helper_token_id {
+        if let Err(resp) =
+            require_backup_recheck(token_id, &headers, admin_password.as_deref()).await
+        {
+            return resp;
+        }
+    }
 
     // Reserve the password attempt before the KDF runs so
     // concurrent guesses cannot all pass the check first.
@@ -2078,6 +2218,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn helper_backup_export_requires_helper_token() {
+        // 助手备份通道无令牌必须 401，绝不导出任何数据
+        // （handler 自验令牌，不靠门禁）。
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (job_tx, _job_rx) = tokio::sync::mpsc::channel(1);
+        let state = AppState::new(
+            pool,
+            crate::server::config::Config::default(),
+            [7u8; 32],
+            job_tx,
+            "https://ani.example.com".to_string(),
+        );
+        let resp = Box::pin(helper_export_backup(
+            State(state),
+            HeaderMap::new(),
+            axum::body::Bytes::from(
+                r#"{"password":"export-password-123","adminPassword":"x"}"#,
+            ),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]
