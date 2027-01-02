@@ -370,6 +370,14 @@ pub async fn record_app_id_usage(pool: &SqlitePool, used: i64, max: Option<i64>,
     ops_set_logged(pool, "app_id_usage", &v.to_string()).await;
 }
 
+/// 最近一次 AppID 用量快照里的上限（判免费团队用，见
+/// api::cert_limit_for）。没快照/上限未知回 None，不编数。
+pub async fn stored_app_id_max(pool: &SqlitePool) -> Option<u64> {
+    let raw = ops_get(pool, "app_id_usage").await?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("max").and_then(|x| x.as_u64())
+}
+
 pub fn app_id_usage_value(used: Option<i64>, max: Option<i64>, available: Option<i64>, checked_at: Option<i64>) -> Value {
     // Unknown max (Apple did not report one, e.g. paid teams) must
     // not be inferred as the free limit: no warning, max reported 0
