@@ -60,7 +60,7 @@ Apple ID 登录态与签名私钥只在服务器；手机端不用登 Apple ID�
   必须剥离客户端自带的 `Remote-*`、`X-Forwarded-User`、`X-Auth-Request-*` 头。
 - 部署：默认只绑 `127.0.0.1:3000`（不要直接绑公网，公网入口只走反代）；
   `compose.yaml` 拉 GHCR 镜像，在 `.env` 里把 `JAS_IMAGE_TAG` 设为要部署的
-  commit sha 标签，并强制设备令牌。`idevice` 精确锁定 `=0.1.68`。
+  commit sha 标签，并强制设备令牌。`idevice` 精确锁定 `=0.1.69`。
 - 单实例（强制）：同一数据目录只允许一个 SignBridge 进程。启动最早期
   （管理员密码生成、备份导入、数据库迁移/恢复之前）先对数据目录的
   `signbridge.lock` 取操作系统文件锁并持有到进程退出；第二个进程指向
@@ -227,7 +227,7 @@ whitelisted contents encrypted with a PBKDF2-derived key; import applies on rest
   to the public internet; public entry is the reverse proxy only);
   `compose.yaml` pulls the GHCR image — set `JAS_IMAGE_TAG` in `.env`
   to the commit-sha tag to deploy — and requires device tokens.
-  `idevice` is pinned to `=0.1.68`.
+  `idevice` is pinned to `=0.1.69`.
 - Proxy/channel rules: channels are classified by peer IP, never the
   Host header. Invalid CIDR entries in `SIGNBRIDGE_TRUSTED_PROXIES` /
   `SIGNBRIDGE_MANAGEMENT_CIDRS` refuse startup (fail-fast). Login-bypass
