@@ -810,8 +810,24 @@ async fn verified_own_credential(headers: &HeaderMap) -> bool {
     let Some(state) = GATE_STATE.get() else {
         return false;
     };
-    if let Some(token) = headers.get("x-device-token").and_then(|v| v.to_str().ok()) {
-        if auth::verify_device_token(state, token.trim()).await.is_some() {
+    // 设备令牌两种放法都认：X-Device-Token 头或
+    // Authorization: Bearer（与 handler presented_device_token 同口径，
+    // 否则 Bearer 形式过门禁却被 CSRF 拦下）。
+    let device_token = headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(token) = device_token {
+        if auth::verify_device_token(state, token).await.is_some() {
             return true;
         }
     }
