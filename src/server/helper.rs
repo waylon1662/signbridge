@@ -210,6 +210,16 @@ pub(crate) fn presented_device_token(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        // 手机端也可能把设备令牌放 Authorization: Bearer；
+        // handler 仍验真伪+本机范围，假令牌照样 401。
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 /// 管理员令牌优先；管理员令牌缺失/失效但带了有效设备令牌

@@ -518,7 +518,7 @@ async fn backup_value(pool: &SqlitePool) -> Value {
 
 async fn refresh_failures(pool: &SqlitePool) -> Value {
     let job_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs WHERE kind = 'refresh' AND status = 'failed' \
+        "SELECT COUNT(*) FROM jobs WHERE kind IN ('refresh', 'sign') AND status = 'failed' \
          AND finished_at > ?",
     )
     .bind(now() - 7 * 86400)
@@ -528,7 +528,7 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
     let rows = sqlx::query(
         "SELECT j.id, j.error, j.finished_at, a.display_name AS app_name, d.name AS device_name \
          FROM jobs j JOIN apps a ON a.id = j.app_id JOIN devices d ON d.id = a.device_id \
-         WHERE j.kind = 'refresh' AND j.status = 'failed' AND j.finished_at > ? \
+         WHERE j.kind IN ('refresh', 'sign') AND j.status = 'failed' AND j.finished_at > ? \
          ORDER BY j.finished_at DESC LIMIT 5",
     )
     .bind(now() - 7 * 86400)
@@ -574,15 +574,18 @@ async fn refresh_failures(pool: &SqlitePool) -> Value {
     })
 }
 
-/// 现有应用安装/续签时间都空时，用最近一次成功签名任务
-/// 完成时间补齐（快捷 USB 装完旧版没回写），下次到期不再横杠。
+/// 现有应用安装/续签时间都空时，用最近一次真装到设备的
+/// 成功任务（refresh/install）完成时间补齐，下次到期不再横杠。
+/// sign-only 只签名没装机，绝不能拿来冒充已安装/已续签。
 pub async fn backfill_installed_from_jobs(pool: &SqlitePool) {
     let _ = sqlx::query(
         "UPDATE apps SET installed_at = COALESCE(installed_at, \
            (SELECT MAX(finished_at) FROM jobs WHERE jobs.app_id = apps.id \
+            AND jobs.kind IN ('refresh', 'install') \
             AND jobs.status = 'done' AND jobs.finished_at IS NOT NULL)), \
          last_refreshed = COALESCE(last_refreshed, \
            (SELECT MAX(finished_at) FROM jobs WHERE jobs.app_id = apps.id \
+            AND jobs.kind IN ('refresh', 'install') \
             AND jobs.status = 'done' AND jobs.finished_at IS NOT NULL)) \
          WHERE installed_at IS NULL OR last_refreshed IS NULL",
     ).execute(pool).await;

@@ -661,6 +661,11 @@ fn device_daily_path(path: &str) -> bool {
     if matches!(
         path,
         "/helper/api/admin/overview"
+            | "/helper/api/admin/devices"
+            | "/helper/api/admin/accounts"
+            | "/helper/api/admin/apps"
+            | "/helper/api/admin/jobs"
+            | "/helper/api/admin/logs"
             | "/helper/api/admin/settings"
             | "/helper/api/settings/transport"
             | "/helper/api/logout"
@@ -685,12 +690,15 @@ fn device_daily_path(path: &str) -> bool {
         ("apps", "refresh")
             | ("apps", "sign-refresh")
             | ("apps", "local-installed")
+            | ("apps", "local-install-failed")
             | ("apps", "refresh-enabled")
             | ("apps", "icon")
             | ("devices", "refresh")
+            | ("devices", "ip")
             | ("devices", "install-ipa")
             | ("devices", "sign-ipa")
             | ("jobs", "signed.ipa")
+            | ("jobs", "cancel")
     )
 }
 
@@ -767,7 +775,12 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
         .get("x-device-token")
         .and_then(|v| v.to_str().ok())
         .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("Bearer ") && !s[7..].trim().is_empty())
+            .unwrap_or(false);
     if device_token_present && device_daily_path(path) {
         return true;
     }
@@ -1683,7 +1696,17 @@ mod tests {
             "/helper/api/admin/settings",
             "/helper/api/settings/transport",
             "/helper/api/logout",
+            "/helper/api/admin/devices",
+            "/helper/api/admin/accounts",
+            "/helper/api/admin/apps",
+            "/helper/api/admin/jobs",
+            "/helper/api/admin/logs",
             "/helper/api/admin/apps/a1/refresh",
+            "/helper/api/admin/apps/a1/sign-refresh",
+            "/helper/api/admin/apps/a1/local-installed",
+            "/helper/api/admin/apps/a1/local-install-failed",
+            "/helper/api/admin/devices/d1/ip",
+            "/helper/api/admin/jobs/j1/cancel",
             "/helper/api/admin/apps/a1/refresh-enabled",
             "/helper/api/admin/apps/a1/icon",
             "/helper/api/admin/devices/d1/refresh",
@@ -1703,7 +1726,7 @@ mod tests {
             "/helper/api/admin/settings/anisette",
             "/helper/api/admin/password",
             "/helper/api/device-token/issue",
-            "/helper/api/admin/devices",
+            "/helper/api/admin/jobs/j1/delete",
             "/helper/api/admin/apps//refresh",
             "/helper/api/admin/apps/a1/refresh/extra",
         ] {

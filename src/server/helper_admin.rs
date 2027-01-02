@@ -16,6 +16,9 @@
 //!   GET  /helper/api/admin/settings   设置摘要（与门户设置页同八项，只读）
 //! P1 操作（令牌即可）：
 //!   POST /helper/api/admin/apps/{id}/refresh            续签单个应用
+//!   POST /helper/api/admin/apps/{id}/sign-refresh       手机本地续签只签名（设备令牌本机范围）
+//!   POST /helper/api/admin/apps/{id}/local-installed    {jobId?} 本地装好回写+整条任务收尾
+//!   POST /helper/api/admin/apps/{id}/local-install-failed {jobId?,error} 本地装失败，整条任务翻 failed
 //!   POST /helper/api/admin/devices/{id}/refresh         续签整台设备
 //!   POST /helper/api/admin/apps/{id}/refresh-enabled    {enabled}
 //!   POST /helper/api/admin/devices/{id}/ip              {ip,ips?} 管理员手动改 / 手机自动上报本机直连 IP
@@ -99,6 +102,7 @@ pub fn router(state: AppState) -> Router {
         .route("/helper/api/admin/apps/{id}/refresh", post(refresh_app))
         .route("/helper/api/admin/apps/{id}/sign-refresh", post(sign_refresh_app))
         .route("/helper/api/admin/apps/{id}/local-installed", post(local_installed_app))
+        .route("/helper/api/admin/apps/{id}/local-install-failed", post(local_install_failed_app))
         .route("/helper/api/admin/devices/{id}/refresh", post(refresh_device))
         .route(
             "/helper/api/admin/apps/{id}/refresh-enabled",
@@ -436,6 +440,30 @@ async fn require_app_scope(
     }
 }
 
+/// 设备令牌调用时返回本机 device id 集合；管理员返回 None
+/// （不过滤）。列表接口据此只回本机数据。
+async fn own_device_ids(
+    state: &AppState,
+    caller: &helper::Caller,
+) -> Result<Option<Vec<String>>, Response> {
+    let Some(own) = caller.device_udid() else {
+        return Ok(None);
+    };
+    let own_norm = auth::normalize_udid(own);
+    let devices = db::list_devices(&state.db).await.map_err(internal)?;
+    Ok(Some(
+        devices
+            .iter()
+            .filter(|d| {
+                auth::normalize_udid(&d.udid)
+                    .zip(own_norm.clone())
+                    .is_some_and(|(a, b)| a == b)
+            })
+            .map(|d| d.id.clone())
+            .collect(),
+    ))
+}
+
 async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
     ops::backfill_installed_from_jobs(&state.db).await;
     let caller = match helper::require_admin_or_device(&state, &headers).await {
@@ -540,12 +568,22 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
 }
 
 async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let own_ids = match own_device_ids(&state, &caller).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     match devices_json(&state).await {
         Ok(devices) => Json(json!({
-            "devices": devices,
+            "devices": match &own_ids {
+                None => devices,
+                Some(ids) => devices.into_iter()
+                    .filter(|d| d["id"].as_str().is_some_and(|id| ids.iter().any(|o| o == id)))
+                    .collect::<Vec<_>>(),
+            },
             "serverTime": auth::now(),
         }))
         .into_response(),
@@ -554,7 +592,8 @@ async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 async fn list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+    // 账号只下发脱敏值，设备令牌与 overview 同口径可读。
+    if let Err(resp) = helper::require_admin_or_device(&state, &headers).await {
         return resp;
     }
     match accounts_json(&state).await {
@@ -579,12 +618,22 @@ async fn list_apps(
     headers: HeaderMap,
     Query(q): Query<AppsQuery>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let own_ids = match own_device_ids(&state, &caller).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     match apps_json(&state, q.device_id.as_deref().filter(|s| !s.is_empty())).await {
         Ok(apps) => Json(json!({
-            "apps": apps,
+            "apps": match &own_ids {
+                None => apps,
+                Some(ids) => apps.into_iter()
+                    .filter(|a| a["deviceId"].as_str().is_some_and(|id| ids.iter().any(|o| o == id)))
+                    .collect::<Vec<_>>(),
+            },
             "serverTime": auth::now(),
         }))
         .into_response(),
@@ -603,12 +652,22 @@ async fn list_jobs(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
-    match db::list_jobs(&state.db, clamp_limit(q.limit, 20)).await {
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let own_ids = match own_device_ids(&state, &caller).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // 设备令牌先多取再按本机过滤，避免别机任务挤掉本机轮询结果。
+    let fetch_limit = if own_ids.is_some() { 100 } else { clamp_limit(q.limit, 20) };
+    match db::list_jobs(&state.db, fetch_limit).await {
         Ok(rows) => Json(json!({
-            "jobs": rows.iter().map(job_json).collect::<Vec<_>>(),
+            "jobs": rows.iter()
+                .filter(|j| own_ids.as_ref().is_none_or(|ids| ids.iter().any(|o| o == &j.device_id)))
+                .take(clamp_limit(q.limit, 20) as usize)
+                .map(job_json).collect::<Vec<_>>(),
             "serverTime": auth::now(),
         }))
         .into_response(),
@@ -623,8 +682,25 @@ async fn cancel_job(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.device_udid().is_some() {
+        match db::get_job(&state.db, &id).await {
+            Ok(Some(job)) => {
+                let app = match db::get_app(&state.db, &job.app_id).await {
+                    Ok(Some(app)) => app,
+                    Ok(None) => return api_error(StatusCode::NOT_FOUND, "job_not_found", "未找到任务"),
+                    Err(e) => return internal(e),
+                };
+                if let Err(resp) = require_app_scope(&state, &caller, &app).await {
+                    return resp;
+                }
+            }
+            Ok(None) => return api_error(StatusCode::NOT_FOUND, "job_not_found", "未找到任务"),
+            Err(e) => return internal(e),
+        }
     }
     match db::cancel_queued_job(&state.db, &id).await {
         Ok(Some(status)) if status == "cancelled" => {
@@ -692,16 +768,25 @@ async fn list_logs(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
-    let rows = match db::list_jobs(&state.db, clamp_limit(q.limit, 50)).await {
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let own_ids = match own_device_ids(&state, &caller).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let fetch_limit = if own_ids.is_some() { 100 } else { clamp_limit(q.limit, 50) };
+    let rows = match db::list_jobs(&state.db, fetch_limit).await {
         Ok(rows) => rows,
         Err(e) => return internal(e),
     };
     let notices = ops::notices(&state, None).await;
     Json(json!({
-        "logs": rows.iter().map(job_json).collect::<Vec<_>>(),
+        "logs": rows.iter()
+            .filter(|j| own_ids.as_ref().is_none_or(|ids| ids.iter().any(|o| o == &j.device_id)))
+            .take(clamp_limit(q.limit, 50) as usize)
+            .map(job_json).collect::<Vec<_>>(),
         "refreshFailures": notices["refreshFailures"].clone(),
         "notices": notices["messages"].clone(),
         "serverTime": auth::now(),
@@ -884,10 +969,13 @@ async fn sign_refresh_app(
 /// POST apps/{id}/local-installed — 手机本地直连/回环装好后回写：
 /// 只认本设备令牌/管理员且应用属本设备，更新 installed/last_refreshed，
 /// 剩余天数随之刷新。不接受客户端传时间，服务器时钟为准。
+/// 带 jobId 时整条续签任务一并收尾：签名 done 只是半程，
+/// 本地装好才算整条完成（stage=installed，finished_at 刷新到装好时刻）。
 async fn local_installed_app(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     let caller = match helper::require_admin_or_device(&state, &headers).await {
         Ok(c) => c, Err(resp) => return resp,
@@ -898,10 +986,109 @@ async fn local_installed_app(
         Err(e) => return internal(e),
     };
     if let Err(resp) = require_app_scope(&state, &caller, &app).await { return resp; }
+    let req: LocalInstallReport = if body.is_empty() {
+        LocalInstallReport::default()
+    } else {
+        match parse_body(&body) { Ok(r) => r, Err(resp) => return resp }
+    };
     match db::mark_app_installed(&state.db, &app.id, &app.bundle_id).await {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => internal(e),
+        Ok(_) => {
+            if let Some(job_id) = req.job_id.as_deref().filter(|j| !j.trim().is_empty()) {
+                // 只收尾本应用的 sign 任务；对不上不误伤别的任务。
+                let _ = sqlx::query(
+                    "UPDATE jobs SET stage = 'installed', progress = 100, finished_at = ? \
+                     WHERE id = ? AND app_id = ? AND kind = 'sign' AND status = 'done'",
+                )
+                .bind(auth::now())
+                .bind(job_id.trim())
+                .bind(&app.id)
+                .execute(&state.db)
+                .await;
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => {
+            // 回写本身失败也算整条续签失败：任务翻 failed，
+            // 队列/上次结果与手机报错一致，不再假完成。
+            if let Some(job_id) = req.job_id.as_deref().filter(|j| !j.trim().is_empty()) {
+                mark_sign_job_failed(&state, job_id.trim(), &app.id,
+                    &format!("本地安装回写失败：{e}")).await;
+            }
+            internal(e)
+        }
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LocalInstallReport {
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// sign 任务整条失败收尾：签名 done 只是半程，本地安装/回写
+/// 失败时翻 failed 并记原因，队列与 refreshFailures 同源。
+async fn mark_sign_job_failed(state: &AppState, job_id: &str, app_id: &str, error: &str) {
+    let _ = sqlx::query(
+        "UPDATE jobs SET status = 'failed', stage = 'local_install_failed', \
+         error = ?, finished_at = ? \
+         WHERE id = ? AND app_id = ? AND kind = 'sign' \
+         AND status IN ('done', 'running', 'queued')",
+    )
+    .bind(auth::redact_sensitive(error))
+    .bind(auth::now())
+    .bind(job_id)
+    .bind(app_id)
+    .execute(&state.db)
+    .await;
+}
+
+/// POST apps/{id}/local-install-failed — 手机本地安装失败回写：
+/// {jobId, error}。整条续签以失败收尾，队列/上次结果显示失败，
+/// 不再签名 done 就假完成。只认本设备令牌/管理员且应用属本设备。
+async fn local_install_failed_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c, Err(resp) => return resp,
+    };
+    let app = match db::get_app(&state.db, &id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return not_found("应用"),
+        Err(e) => return internal(e),
+    };
+    if let Err(resp) = require_app_scope(&state, &caller, &app).await { return resp; }
+    let req: LocalInstallReport = if body.is_empty() {
+        LocalInstallReport::default()
+    } else {
+        match parse_body(&body) { Ok(r) => r, Err(resp) => return resp }
+    };
+    let error = req.error.as_deref().map(str::trim).filter(|e| !e.is_empty())
+        .unwrap_or("本地安装失败");
+    let message = format!("本地安装失败：{error}");
+    // 有 jobId 精确翻那条；没带则翻本应用最近一条 sign done
+    // （旧客户端不带 jobId 也能把整条状态对齐）。
+    let job_id = match req.job_id.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+        Some(j) => Some(j.to_string()),
+        None => sqlx::query_scalar::<_, String>(
+            "SELECT id FROM jobs WHERE app_id = ? AND kind = 'sign' AND status = 'done' \
+             ORDER BY finished_at DESC LIMIT 1",
+        )
+        .bind(&app.id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten(),
+    };
+    if let Some(job_id) = &job_id {
+        mark_sign_job_failed(&state, job_id, &app.id, &message).await;
+    }
+    Json(json!({ "ok": true, "jobId": job_id, "status": "failed" })).into_response()
 }
 
 async fn refresh_device(
