@@ -235,8 +235,42 @@ async fn open_cdtunnel_inner(
     Ok((handle, handshake))
 }
 
-/// Manual IP first (operator-configured, and a manual change clears
-/// mDNS), mDNS-discovered address as fallback.
+/// 可用的设备直连候选：主地址在前、fallback 在后，空值和
+/// 格式不对的直接跳过。手机自动上报前 ip 可能为空、只有
+/// mDNS/fallback 地址，这时不能先拿空字符串去校验而报
+/// 「IP 格式不对」把续签打死；两个都没有才给明确中文原因，
+/// 告诉用户打开 SideBridge 自动上报，不用手填。
+pub fn device_address_candidates<'a>(
+    manual_ip: &'a str,
+    fallback_ip: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for candidate in [Some(manual_ip), fallback_ip].into_iter().flatten() {
+        let candidate = candidate.trim();
+        if candidate.is_empty() || out.contains(&candidate) {
+            continue;
+        }
+        if crate::server::auth::validate_device_ip(candidate).is_ok() {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+pub fn ensure_device_address(
+    manual_ip: &str,
+    fallback_ip: Option<&str>,
+) -> anyhow::Result<()> {
+    if device_address_candidates(manual_ip, fallback_ip).is_empty() {
+        return Err(anyhow::anyhow!(
+            "还没有拿到这台设备的直连 IP：请在手机上打开 SideBridge、连同一 Wi-Fi 后再点续签，应用会自动上报 IP，不用手填"
+        ));
+    }
+    Ok(())
+}
+
+/// 主地址优先，fallback（mDNS 或手机上报的备选地址）兜底；
+/// 空/无效主地址直接跳过，不再误报 IP 格式不对。
 async fn open_cdtunnel_preferring_mdns(
     manual_ip: &str,
     mdns_ip: Option<&str>,
@@ -244,22 +278,25 @@ async fn open_cdtunnel_preferring_mdns(
     pairing_bytes: &[u8],
     expected_udid: &str,
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
-    match open_cdtunnel_verified(manual_ip, pairing_port, pairing_bytes, expected_udid).await {
-        Ok(out) => Ok(out),
-        Err(manual_err) => {
-            if let Some(ip) = mdns_ip.filter(|ip| *ip != manual_ip) {
-                info!(
-                    "Manual IP {} failed; trying mDNS IP {}",
-                    mask_tail(manual_ip),
-                    mask_tail(ip)
-                );
-                return open_cdtunnel_verified(ip, pairing_port, pairing_bytes, expected_udid).await.map_err(|mdns_err| {
-                    anyhow::anyhow!("{manual_err} (mDNS fallback also failed: {mdns_err})")
-                });
+    let candidates = device_address_candidates(manual_ip, mdns_ip);
+    ensure_device_address(manual_ip, mdns_ip)?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for (index, ip) in candidates.iter().enumerate() {
+        match open_cdtunnel_verified(ip, pairing_port, pairing_bytes, expected_udid).await {
+            Ok(out) => return Ok(out),
+            Err(e) => {
+                if index + 1 < candidates.len() {
+                    info!(
+                        "Device address {} failed; trying fallback {}",
+                        mask_tail(ip),
+                        mask_tail(candidates[index + 1])
+                    );
+                }
+                last_err = Some(e);
             }
-            Err(manual_err)
         }
     }
+    Err(last_err.expect("candidates checked non-empty"))
 }
 
 pub async fn list_installed_bundle_ids(
@@ -418,18 +455,16 @@ pub async fn tcp_ping(
     mdns_ip: Option<&str>,
     pairing_port: u16,
 ) -> anyhow::Result<u64> {
-    match tcp_ping_one(device_ip, pairing_port).await {
-        Ok(ms) => Ok(ms),
-        Err(manual_err) => {
-            if let Some(ip) = mdns_ip.filter(|&m| m != device_ip) {
-                info!("Manual IP {} unreachable; trying mDNS IP {}", mask_tail(device_ip), mask_tail(ip));
-                return tcp_ping_one(ip, pairing_port).await.map_err(|mdns_err| {
-                    anyhow::anyhow!("{manual_err} (mDNS IP also unreachable: {mdns_err})")
-                });
-            }
-            Err(manual_err)
+    let candidates = device_address_candidates(device_ip, mdns_ip);
+    ensure_device_address(device_ip, mdns_ip)?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for ip in candidates {
+        match tcp_ping_one(ip, pairing_port).await {
+            Ok(ms) => return Ok(ms),
+            Err(e) => last_err = Some(e),
         }
     }
+    Err(last_err.expect("candidates checked non-empty"))
 }
 
 /// Pairing-file key requirements, modelled on minimuxer's upstream
@@ -1788,6 +1823,8 @@ pub async fn install_ipa(
             .await
             .map_err(|e| anyhow::anyhow!("zip budget task panicked: {e}"))??;
     }
+    ensure_device_address(device_ip, mdns_ip)?;
+    progress_cb(5, "connecting");
     let pairing_bytes = crypto
         .decrypt_with_context(
             &crate::server::crypto::ctx_device_pairing(device_udid),
@@ -1796,6 +1833,7 @@ pub async fn install_ipa(
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
     let (mut handle, mut handshake) =
         open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_port, &pairing_bytes, device_udid).await?;
+    progress_cb(15, "signing");
 
     // Portal segment only: session, team, device registration,
     // signing. The lock is dropped before zipping/upload/install.
@@ -1912,7 +1950,7 @@ async fn install_signed_app(
     let afc_path = format!("PublicStaging/{}", ipa_name);
 
     info!("Zipping {} into {}", app_name, ipa_name);
-    progress_cb(0, "zipping");
+    progress_cb(70, "zipping");
     // Next to the signed bundle (data volume), not env temp_dir:
     // in the container /tmp is a 512MB tmpfs and a large IPA zip
     // would eat RAM / fail outright.
@@ -1970,7 +2008,8 @@ async fn install_signed_app(
                 let pct = written * 90 / total;
                 if pct > last_pct {
                     info!("AFC upload: {}%", pct);
-                    progress_cb(pct, "uploading");
+                    // 总进度口径：连接/签名占前 70，上传 70-90，安装 90-100。
+                    progress_cb(70 + pct * 20 / 90, "uploading");
                     last_pct = pct;
                 }
             }
@@ -2037,6 +2076,8 @@ pub async fn refresh_provisioning_profile(
     anisette_url: &str,
     preferred_team_id: Option<&str>,
 ) -> anyhow::Result<()> {
+    // 没地址先说清，不先跑一遍 Apple 门户再因空 IP 失败。
+    ensure_device_address(device_ip, mdns_ip)?;
     // Portal segment under the lock; device segment after dropping it.
     // SB-SRV-03: explicit 5-minute total for the Apple segment.
     let profile = {
@@ -2115,6 +2156,22 @@ pub async fn refresh_provisioning_profile(
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn empty_manual_ip_falls_back_without_format_error() {
+        assert_eq!(
+            device_address_candidates("", Some("192.168.1.50")),
+            vec!["192.168.1.50"]
+        );
+        assert_eq!(
+            device_address_candidates("not-an-ip", Some("100.64.1.2")),
+            vec!["100.64.1.2"]
+        );
+        assert!(ensure_device_address("", Some("192.168.1.50")).is_ok());
+        let err = ensure_device_address("", None).unwrap_err().to_string();
+        assert!(err.contains("自动上报"), "{err}");
+        assert!(!err.contains("格式不对"), "{err}");
+    }
 
     #[test]
     fn each_retry_changes_both_strings() {

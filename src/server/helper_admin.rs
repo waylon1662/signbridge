@@ -18,7 +18,7 @@
 //!   POST /helper/api/admin/apps/{id}/refresh            续签单个应用
 //!   POST /helper/api/admin/devices/{id}/refresh         续签整台设备
 //!   POST /helper/api/admin/apps/{id}/refresh-enabled    {enabled}
-//!   POST /helper/api/admin/devices/{id}/ip              {ip}
+//!   POST /helper/api/admin/devices/{id}/ip              {ip,ips?} 管理员手动改 / 手机自动上报本机直连 IP
 //!   POST /helper/api/admin/devices/{id}/name            {name,udid} USB 识别真名回写
 //!   POST /helper/api/admin/settings/anisette            {url}
 //! P2 补齐（令牌即可，配对导出/导入另加密码复核）：
@@ -49,8 +49,9 @@
 //! 锁 + 活跃任务拒绝，不另开后门。
 //!
 //! 日常路径（overview/settings 只读、app/device refresh、
-//! refresh-enabled、install-ipa/sign-ipa、signed.ipa 下载与
-//! 清理、app 图标）也认设备令牌 `X-Device-Token`，且只能
+//! refresh-enabled、设备 IP 自动上报、install-ipa/sign-ipa、
+//! signed.ipa 下载与清理、app 图标）也认设备令牌
+//! `X-Device-Token`，且只能
 //! 操作本机 UDID 范围（overview 只回本机设备/应用/任务，
 //! settings 不下发服务器路径）；其余管理/破坏性操作仍只
 //! 认管理员令牌。
@@ -847,6 +848,7 @@ async fn refresh_device(
     // IPA 且关联账号的应用；单项失败不拖垮整批，全部失败才报错。
     let mut queued = 0usize;
     let mut skipped = 0usize;
+    let mut job_ids: Vec<String> = Vec::new();
     let mut last_error: Option<String> = None;
     for app in &apps {
         if !app.refresh_enabled
@@ -862,7 +864,10 @@ async fn refresh_device(
             continue;
         }
         match enqueue_refresh(&state, app).await {
-            Ok(_) => queued += 1,
+            Ok(job_id) => {
+                queued += 1;
+                job_ids.push(job_id);
+            }
             Err(resp) => {
                 skipped += 1;
                 last_error = Some(format!("{} 入队失败", app.display_name));
@@ -875,7 +880,7 @@ async fn refresh_device(
             return api_error(StatusCode::BAD_REQUEST, "bad_request", message);
         }
     }
-    Json(json!({ "ok": true, "queued": queued, "skipped": skipped })).into_response()
+    Json(json!({ "ok": true, "queued": queued, "skipped": skipped, "jobIds": job_ids })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -913,37 +918,84 @@ async fn set_refresh_enabled(
 
 #[derive(Deserialize)]
 struct DeviceIpRequest {
-    ip: String,
+    #[serde(default)]
+    ip: Option<String>,
+    /// 手机自动上报的候选地址（已按可达性排序：Tailscale/Wi-Fi 等），
+    /// 第一个作主地址、第二个作 fallback；不用用户手填。
+    #[serde(default)]
+    ips: Vec<String>,
 }
 
+/// POST /helper/api/admin/devices/{id}/ip
+/// 管理员：手动改设备 IP（清 mDNS fallback，旧口径）。
+/// 设备令牌：只能给本机自动上报直连候选 IP，写主地址 +
+/// fallback 并刷新 last_seen，不清配对端口。续签前手机先
+/// 调这个，服务端不再拿空 IP 去连而报格式不对。
 async fn change_device_ip(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
+    let caller = match helper::require_admin_or_device(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let req: DeviceIpRequest = match parse_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let ip = match auth::validate_device_ip(&req.ip) {
-        Ok(ip) => ip.to_string(),
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "bad_request", e),
+    let mut raw_candidates: Vec<String> = Vec::new();
+    if let Some(ip) = req.ip.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        raw_candidates.push(ip.to_string());
+    }
+    for ip in &req.ips {
+        let ip = ip.trim();
+        if !ip.is_empty() && !raw_candidates.iter().any(|v| v == ip) {
+            raw_candidates.push(ip.to_string());
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for raw in &raw_candidates {
+        if let Ok(ip) = auth::validate_device_ip(raw) {
+            let ip = ip.to_string();
+            if !candidates.contains(&ip) {
+                candidates.push(ip);
+            }
+        }
+    }
+    let Some(ip) = candidates.first().cloned() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "没拿到可用的直连 IP：请连同一 Wi-Fi 后在 SideBridge 里重试，应用会自动上报，不用手填",
+        );
     };
-    match db::get_device(&state.db, &id).await {
-        Ok(Some(_)) => {}
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(device)) => device,
         Ok(None) => return not_found("设备"),
         Err(e) => return internal(e),
+    };
+    if let Err(resp) = helper::require_device_scope(&caller, &device.udid) {
+        return resp;
     }
-    match db::update_device_ip(&state.db, &id, &ip).await {
-        Ok(()) => Json(json!({ "ok": true, "ip": ip })).into_response(),
+    let fallback = candidates.get(1).map(String::as_str);
+    let result = match caller {
+        helper::Caller::Device(_) => {
+            db::update_device_reported_endpoint(&state.db, &id, &ip, fallback).await
+        }
+        helper::Caller::Admin => db::update_device_ip(&state.db, &id, &ip).await,
+    };
+    match result {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "ip": ip,
+            "fallbackIp": fallback,
+        }))
+        .into_response(),
         Err(e) => internal(e),
     }
 }
-
 
 #[derive(Deserialize)]
 struct DeviceNameRequest {

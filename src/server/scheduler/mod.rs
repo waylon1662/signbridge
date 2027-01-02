@@ -852,7 +852,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             .ok_or_else(|| anyhow::anyhow!("App {} not found", req.app_id))?;
 
         let job_id = req.job_id.clone();
-        let _ = db::update_job_progress(&state.db, &job_id, 0, "refreshing").await;
+        let _ = db::update_job_progress(&state.db, &job_id, 10, "refreshing").await;
 
         match crate::server::sideload::refresh_provisioning_profile(
             &state.db,
@@ -934,6 +934,9 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
     let job_id = req.job_id.clone();
     // Progress callbacks spawn unordered writes; only forward
     // monotonic progress so a late low value cannot rewind the UI.
+    // 续签先走 profile 刷新（已到 10%），失败回退全量安装时
+    // 进度只进不退、阶段照常更新，手机进度条不会倒回去。
+    let progress_floor: i64 = if matches!(req.kind, JobKind::Refresh) { 10 } else { 0 };
     let last_progress = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
     crate::server::sideload::install_ipa(
         &state.db,
@@ -953,7 +956,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         false,
         account_team_id.as_deref(),
         move |progress, stage| {
-            let progress_i = progress as i64;
+            let progress_i = (progress as i64).max(progress_floor);
             let prev = last_progress.fetch_max(
                 progress_i,
                 std::sync::atomic::Ordering::SeqCst,
@@ -965,7 +968,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             let job_id = job_id.clone();
             tokio::spawn(async move {
                 let _ =
-                    crate::server::db::update_job_progress(&db, &job_id, progress as i64, stage)
+                    crate::server::db::update_job_progress(&db, &job_id, progress_i, stage)
                         .await;
             });
         },

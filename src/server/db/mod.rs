@@ -417,6 +417,35 @@ pub async fn update_device_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Re
     Ok(())
 }
 
+/// 手机自动上报的直连候选地址：主地址写 ip、备选写 mdns_ip
+/// （沿用既有 fallback 字段，不加迁移），同时刷新 last_seen。
+/// 与管理员手动改 IP 不同，这里不清 mDNS、不重置配对端口；
+/// 没有备选时保留原 fallback，避免一次只拿到 Wi-Fi 地址就
+/// 把还能用的备选地址抹掉。
+pub async fn update_device_reported_endpoint(
+    pool: &SqlitePool,
+    id: &str,
+    ip: &str,
+    fallback_ip: Option<&str>,
+) -> sqlx::Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query(
+        "UPDATE devices SET ip = ?, \
+         mdns_ip = COALESCE(?, mdns_ip), \
+         mdns_seen_at = CASE WHEN ? IS NULL THEN mdns_seen_at ELSE ? END, \
+         last_seen = ? WHERE id = ?",
+    )
+    .bind(ip)
+    .bind(fallback_ip)
+    .bind(fallback_ip)
+    .bind(now)
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn clear_device_mdns(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
     sqlx::query("UPDATE devices SET mdns_ip = NULL, mdns_seen_at = NULL, port = 49152 WHERE id = ?")
         .bind(id)

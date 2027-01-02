@@ -64,6 +64,7 @@
     "job_not_found",
     "job_not_ready",
     "login_in_progress",
+    "not_found",
     "not_logged_in",
     "onboard_code_mismatch",
     "onboard_session_expired",
