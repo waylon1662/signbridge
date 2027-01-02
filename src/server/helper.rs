@@ -713,7 +713,7 @@ async fn report_free_slots(
 /// queue or an Apple-side failure degrades to nulls + certError
 /// instead of failing the whole status (and never stalls status
 /// polling behind a signing job for the full queue wait).
-async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Option<String>) {
+pub(crate) async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Option<String>) {
     if let Some(cached) = onboard::cert_status_cached_for(account_id) {
         return (
             cached.get("certCount").cloned().unwrap_or(Value::Null),
@@ -724,6 +724,14 @@ async fn cert_summary(state: &AppState, account_id: &str) -> (Value, Value, Opti
     // Probe only: the guard drops at the semicolon, before the query.
     let portal_busy = auth::try_acquire_portal_lock().is_none();
     if portal_busy {
+        // 门户忙也先给上次真值，别横杠。
+        if let Some(cached) = onboard::cert_status_stale_for(account_id) {
+            return (
+                cached.get("certCount").cloned().unwrap_or(Value::Null),
+                cached.get("certLimit").cloned().unwrap_or(Value::Null),
+                None,
+            );
+        }
         return (
             Value::Null,
             Value::Null,

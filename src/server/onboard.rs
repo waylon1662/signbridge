@@ -3296,6 +3296,15 @@ fn cert_query_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// 不限年龄的旧证书缓存（查询超时兜底显示真值）。
+/// 证书列表接口查到真值后回填缓存，overview/status 共用。
+pub(crate) fn store_cert_cache(account_id: &str, count: usize, limit: Option<usize>) {
+    *cert_cache().lock().unwrap_or_else(|p| p.into_inner()) = Some((
+        auth::now(),
+        account_id.to_string(),
+        json!({ "loggedIn": true, "certCount": count, "certLimit": limit }),
+    ));
+}
+
 pub(crate) fn cert_status_stale_for(account_id: &str) -> Option<Value> {
     cert_cache().lock().unwrap_or_else(|p| p.into_inner()).clone()
         .filter(|(_, id, _)| id == account_id).map(|(_, _, v)| v)

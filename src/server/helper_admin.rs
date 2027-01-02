@@ -527,6 +527,20 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
     };
     let live = api::live_app_id_usage(&state).await;
     let notices = ops::notices(&state, live).await;
+    // 首页证书数：overview 以前不带这个字段，助手只能横杠。
+    // 这里只读缓存不查苹果（不拖慢 overview），真值由
+    // /helper/api/status 查询后回填缓存，助手打开后补拉 status。
+    let cert_cached = match api::primary_account_row(&state).await {
+        Some(row) => onboard::cert_status_stale_for(&row.id),
+        None => None,
+    };
+    let (cert_count, cert_limit) = match &cert_cached {
+        Some(v) => (
+            v.get("certCount").cloned().unwrap_or(Value::Null),
+            v.get("certLimit").cloned().unwrap_or(Value::Null),
+        ),
+        None => (Value::Null, Value::Null),
+    };
     let count_status = |s: &str| {
         apps.iter()
             .filter(|a| a["expiryStatus"] == json!(s))
@@ -558,6 +572,8 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
         "jobs": jobs,
         "transport": ops::transport_mode(&state.db).await,
         "version": ops::version_info(),
+        "certCount": cert_count,
+        "certLimit": cert_limit,
         "appIdUsage": notices["appIdUsage"].clone(),
         "backup": notices["backup"].clone(),
         "refreshFailures": notices["refreshFailures"].clone(),
@@ -1794,6 +1810,7 @@ async fn admin_certificates(
             )
         }
     };
+    onboard::store_cert_cache(&row.id, certs.len(), cert_limit);
     let now = auth::now();
     let certificates: Vec<Value> = certs
         .iter()
