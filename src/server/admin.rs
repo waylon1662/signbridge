@@ -1031,11 +1031,11 @@ fn upload_budget(path: &str) -> Option<(&'static str, u64, usize)> {
     } else if path == "/device/pairing" {
         Some(("device_pairing", 2 * MB, 8))
     } else if path.starts_with("/helper/api/admin/devices/")
-        && path.ends_with("/install-ipa")
+        && (path.ends_with("/install-ipa") || path.ends_with("/sign-ipa"))
     {
-        // Helper arbitrary-IPA install streams to disk (512MB cap
-        // in the handler); without an upload class the 2MB
-        // small-body cap would reject every real IPA.
+        // Helper arbitrary-IPA install / sign-only streams to disk
+        // (512MB cap in the handler); without an upload class the
+        // 2MB small-body cap would reject every real IPA.
         Some(("helper_install_ipa", 513 * MB, 1))
     } else if path.starts_with("/helper/api/admin/devices/")
         && path.ends_with("/pairing/import")
@@ -1659,6 +1659,10 @@ mod tests {
         );
         assert_eq!(
             upload_budget("/helper/api/admin/devices/d1/install-ipa"),
+            Some(("helper_install_ipa", 513 * MB, 1))
+        );
+        assert_eq!(
+            upload_budget("/helper/api/admin/devices/d1/sign-ipa"),
             Some(("helper_install_ipa", 513 * MB, 1))
         );
         assert_eq!(
