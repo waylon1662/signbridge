@@ -558,7 +558,7 @@ async fn execute_job(
         "Running job {job_id} ({:?})",
         match &req.kind {
             JobKind::Install { .. } => "install",
-            JobKind::SignOnly { .. } => "sign",
+            JobKind::SignOnly { .. } | JobKind::SignSideBridge { .. } => "sign",
             JobKind::Refresh => "refresh",
         }
     );
@@ -588,6 +588,9 @@ async fn execute_job(
                     .await;
                 }
             }
+            if let JobKind::SignSideBridge { temp_dir } = &req.kind {
+                let _ = tokio::fs::remove_dir_all(temp_dir).await;
+            }
             clear_job_cancel(job_id);
             return;
         }
@@ -609,7 +612,7 @@ async fn execute_job(
     // 安装任务不重试（用户在场，失败直接报）。
     let max_attempts: u32 = match &req.kind {
         JobKind::Refresh => 3,
-        JobKind::Install { .. } | JobKind::SignOnly { .. } => 1,
+        JobKind::Install { .. } | JobKind::SignOnly { .. } | JobKind::SignSideBridge { .. } => 1,
     };
     let mut attempt: u32 = 0;
     let result = loop {
@@ -689,9 +692,15 @@ async fn execute_job(
         }
     }
 
+    if result.is_err() {
+        if let JobKind::SignSideBridge { temp_dir } = &req.kind {
+            // 失败/取消：临时文件夹连原包/半成品一起删，不留残留。
+            let _ = tokio::fs::remove_dir_all(temp_dir).await;
+        }
+    }
     match result {
         Ok(real_bundle_id) => {
-            if matches!(req.kind, JobKind::SignOnly { .. }) {
+            if matches!(req.kind, JobKind::SignOnly { .. } | JobKind::SignSideBridge { .. }) {
                 // 只签名：还没装到手机，不标已安装；助手 USB
                 // 装完后同步设备记录。任务 done = 已签包可下载。
                 let _ = db::update_job_progress(&state.db, job_id, 100, "signed").await;
@@ -874,6 +883,10 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         }
     }
 
+    if let JobKind::SignSideBridge { temp_dir } = &req.kind {
+        return sign_sidebridge(state, req, &device, temp_dir).await;
+    }
+
     if let JobKind::SignOnly { ipa_path, out_dir } = &req.kind {
         let _ = db::update_job_progress(&state.db, &req.job_id, 0, "signing").await;
         let dir = std::path::PathBuf::from(out_dir);
@@ -897,7 +910,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
 
     let ipa_path = match &req.kind {
         JobKind::Install { ipa_path } => ipa_path.clone(),
-        JobKind::SignOnly { .. } => unreachable!("handled above"),
+        JobKind::SignOnly { .. } | JobKind::SignSideBridge { .. } => unreachable!("handled above"),
         JobKind::Refresh => {
             let app = db::get_app(&state.db, &req.app_id)
                 .await?
@@ -948,6 +961,109 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         },
     )
     .await
+}
+
+/// SB 快捷服务端直下：查 nightly 最新 IPA -> 下载到独立临时
+/// 文件夹 -> 签名（signed.ipa 同文件夹）-> 原包立即删。
+/// 任一步失败由 execute_job 整文件夹删；成功只留 signed.ipa，
+/// 助手下载+USB 装完调 DELETE signed.ipa 连文件夹删，
+/// 助手没调到则 sign-jobs 过期清理（24h）兜底。
+async fn sign_sidebridge(
+    state: &AppState,
+    req: &JobRequest,
+    device: &db::DeviceRow,
+    temp_dir: &str,
+) -> anyhow::Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let dir = std::path::PathBuf::from(temp_dir);
+    tokio::fs::create_dir_all(&dir).await?;
+    let _ = db::update_job_progress(&state.db, &req.job_id, 0, "downloading").await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20 * 60))
+        .user_agent("SignBridge")
+        .build()?;
+    let release: serde_json::Value = client
+        .get("https://api.github.com/repos/waylon1662/sidebridge/releases/tags/nightly")
+        .header("Accept", "application/vnd.github+json")
+        .send().await
+        .map_err(|e| anyhow::anyhow!("查最新 SideBridge 包失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("查最新 SideBridge 包失败：{e}"))?
+        .bytes().await
+        .map_err(|e| anyhow::anyhow!("查最新 SideBridge 包失败：{e}"))
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| anyhow::anyhow!("解析 GitHub 响应失败：{e}")))?;
+    let asset = release.get("assets").and_then(|a| a.as_array())
+        .and_then(|assets| assets.iter().find(|a| a.get("name").and_then(|n| n.as_str())
+            .map(|n| n.to_lowercase().ends_with(".ipa")).unwrap_or(false)))
+        .ok_or_else(|| anyhow::anyhow!("最新发布里没有 IPA 安装包"))?;
+    let url = asset.get("browser_download_url").and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("SB 包没有下载地址"))?.to_string();
+    // 只认本仓库 GitHub 下载地址，不跟任意 URL。
+    if !url.starts_with("https://github.com/waylon1662/sidebridge/releases/download/") {
+        return Err(anyhow::anyhow!("SB 包下载地址不合法"));
+    }
+    let expect_size = asset.get("size").and_then(|v| v.as_u64());
+    let mut resp = client.get(&url).send().await
+        .map_err(|e| anyhow::anyhow!("下载 SideBridge 包失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("下载 SideBridge 包失败：{e}"))?;
+    let total = resp.content_length().or(expect_size);
+    let orig = dir.join("original.ipa");
+    let mut file = tokio::fs::File::create(&orig).await?;
+    let mut done: u64 = 0;
+    let mut last_pct: i64 = -1;
+    let mut head_ok = false;
+    loop {
+        if job_cancel_requested(&req.job_id) {
+            return Err(anyhow::anyhow!("用户取消"));
+        }
+        let chunk = resp.chunk().await
+            .map_err(|e| anyhow::anyhow!("下载 SideBridge 包中断：{e}"))?;
+        let Some(chunk) = chunk else { break };
+        if !head_ok {
+            head_ok = true;
+            if chunk.get(..2) != Some(b"PK") {
+                return Err(anyhow::anyhow!("下载到的不是安装包"));
+            }
+        }
+        done += chunk.len() as u64;
+        if done > 512 * 1024 * 1024 {
+            return Err(anyhow::anyhow!("SideBridge 包超过 512MB，已拒绝"));
+        }
+        file.write_all(&chunk).await?;
+        if let Some(t) = total.filter(|t| *t > 0) {
+            let pct = (done as f64 * 100.0 / t as f64) as i64;
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = db::update_job_progress(&state.db, &req.job_id, pct, "downloading").await;
+            }
+        }
+    }
+    file.flush().await.ok();
+    drop(file);
+    if done < 1024 {
+        return Err(anyhow::anyhow!("下载到的 SideBridge 包不完整（{done} 字节）"));
+    }
+    if let Some(t) = total.filter(|t| *t > 0) {
+        if done != t {
+            return Err(anyhow::anyhow!("SideBridge 包没下完整（{done}/{t} 字节），重试一次"));
+        }
+    }
+    let info = crate::server::sideload::read_ipa_info_file(&orig)
+        .map_err(|e| anyhow::anyhow!("无法读取 IPA 信息：{e}"))?;
+    // 占位 app 行按真实包信息校正（bundle/display/version）。
+    let _ = sqlx::query(
+        "UPDATE apps SET bundle_id = ?, display_name = ?, version = COALESCE(?, version) WHERE id = ?",
+    ).bind(&info.bundle_id).bind(&info.display_name).bind(&info.version).bind(&req.app_id)
+    .execute(&state.db).await;
+    let _ = db::update_job_progress(&state.db, &req.job_id, 0, "signing").await;
+    let bundle_id = crate::server::api::sign_ipa_guarded(
+        state, &orig, &dir, false, true, None, None, None, None,
+        Some(&device.udid),
+    ).await.map_err(|e| anyhow::anyhow!(e))?;
+    // 原包用完即删，临时文件夹只留 signed.ipa 等助手下载。
+    let _ = tokio::fs::remove_file(&orig).await;
+    Ok(bundle_id)
 }
 
 #[cfg(test)]

@@ -27,8 +27,10 @@
 //!   POST /helper/api/admin/devices/{id}/pairing/import {adminPassword}
 //!   POST /helper/api/admin/devices/{id}/sync           同步已装应用
 //!   POST /helper/api/admin/devices/{id}/install-ipa    multipart 任意 IPA
-//!   POST /helper/api/admin/devices/{id}/sign-ipa       multipart 只签名不安装
+//!   POST /helper/api/admin/devices/{id}/sign-ipa       multipart 只签名不安装（本地 IPA）
+//!   POST /helper/api/admin/devices/{id}/sign-sidebridge 服务端直下 SB 包签名（临时文件夹用完删净）
 //!   GET  /helper/api/admin/jobs/{job_id}/signed.ipa    下载已签包
+//!   DELETE /helper/api/admin/jobs/{job_id}/signed.ipa  删已签包连临时文件夹
 //!   GET  /helper/api/admin/apps/{id}/icon              IPA 图标 PNG
 //! 破坏性操作（令牌 + 管理员密码复核，body 带 adminPassword）：
 //!   POST /helper/api/admin/devices/{id}/delete
@@ -128,8 +130,12 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(IPA_UPLOAD_LIMIT + 1024 * 1024)),
         )
         .route(
+            "/helper/api/admin/devices/{id}/sign-sidebridge",
+            post(admin_sign_sidebridge),
+        )
+        .route(
             "/helper/api/admin/jobs/{job_id}/signed.ipa",
-            get(admin_job_signed_ipa),
+            get(admin_job_signed_ipa).delete(admin_job_signed_ipa_delete),
         )
         .route("/helper/api/admin/apps/{id}/icon", get(admin_app_icon))
         .with_state(state)
@@ -1983,6 +1989,87 @@ async fn admin_job_signed_ipa(
     api::stream_file_response(path, "signed.ipa")
         .await
         .unwrap_or_else(|resp| resp)
+}
+
+/// POST /helper/api/admin/devices/{id}/sign-sidebridge — SB 快捷：
+/// 服务端直接下载 nightly 最新包到临时文件夹签名，不绕助手
+/// 下载再上传。助手轮询任务（downloading 真实百分比/signing），
+/// done 后下载 signed.ipa USB 安装，装完调 DELETE 清理。
+async fn admin_sign_sidebridge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    let device = match db::get_device(&state.db, &id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return not_found("设备"),
+        Err(e) => return internal(e),
+    };
+    let account = match api::primary_account_row(&state).await {
+        Some(row) => row,
+        None => return api_error(StatusCode::CONFLICT, "not_logged_in",
+            "还没有 Apple ID 账号，先在小助手里登录"),
+    };
+    let disk_reservation = match api::reserve_disk_bytes(
+        &state, api::portal_sign_reserve_bytes(64 * 1024 * 1024)).await {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "bad_request", e),
+    };
+    // 占位 app 行（真实 bundle 下载后校正）；ipa_path 不指向
+    // 临时包，删净后不留悬空引用。
+    let app_id = match db::upsert_app(&state.db, &uuid::Uuid::new_v4().to_string(),
+        &device.id, "com.SideStore.SideStore", "SideBridge", None, None,
+        Some(&account.id)).await {
+        Ok(id) => id,
+        Err(e) => return internal(e),
+    };
+    let job_id = uuid::Uuid::new_v4().to_string();
+    match db::insert_job(&state.db, &job_id, &app_id, "sign").await {
+        Ok(true) => {}
+        Ok(false) => return api_error(StatusCode::CONFLICT, "job_in_progress",
+            "此应用已有排队/运行中的任务"),
+        Err(e) => return internal(e),
+    }
+    let temp_dir = std::path::PathBuf::from(&state.config.storage.ipa_dir)
+        .join("sign-jobs").join(&job_id);
+    let req = JobRequest {
+        job_id: job_id.clone(), app_id: app_id.clone(),
+        device_id: device.id.clone(), account_id: account.id.clone(),
+        kind: JobKind::SignSideBridge {
+            temp_dir: temp_dir.to_string_lossy().to_string(),
+        },
+        disk_reservation: Some(disk_reservation),
+    };
+    if let Err(e) = scheduler::enqueue_job(&state, req).await {
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e);
+    }
+    (StatusCode::ACCEPTED, Json(json!({
+        "ok": true, "jobId": job_id, "appId": app_id,
+        "deviceId": device.id, "displayName": "SideBridge",
+    }))).into_response()
+}
+
+/// DELETE /helper/api/admin/jobs/{job_id}/signed.ipa — 助手 USB
+/// 装完（或放弃）后清理：已签包连临时文件夹一起删，不留残留。
+async fn admin_job_signed_ipa_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Response {
+    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
+        return resp;
+    }
+    if uuid::Uuid::parse_str(&job_id).is_err() {
+        return api_error(StatusCode::BAD_REQUEST, "bad_request", "任务号格式不对");
+    }
+    let dir = std::path::PathBuf::from(&state.config.storage.ipa_dir)
+        .join("sign-jobs").join(&job_id);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn admin_install_ipa_inner(
