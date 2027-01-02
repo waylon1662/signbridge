@@ -349,7 +349,10 @@ fn app_json(app: &db::AppRow, device_name: &str, now: i64, window_secs: i64) -> 
         "bundleId": app.bundle_id,
         "displayName": app.display_name,
         "version": app.version,
-        "hasIpa": app.ipa_path.is_some(),
+        // SideBridge 自家包存服务器 ipas/sidebridge.ipa，快捷签
+        // 记录可能没挂 ipa_path，也算有包（图标/续签走兜底）。
+        "hasIpa": app.ipa_path.is_some() || app.bundle_id == "com.SideStore.SideStore",
+        "iconUrl": format!("/helper/api/admin/apps/{}/icon", app.id),
         "accountId": app.account_id,
         "installedAt": app.installed_at,
         "lastRefreshed": app.last_refreshed,
@@ -662,7 +665,7 @@ async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Resp
 /// 单个应用入队续签（与门户 refresh_app 同逻辑）：已有活跃
 /// 任务直接回其 id（幂等，不重复入队）。
 async fn enqueue_refresh(state: &AppState, app: &db::AppRow) -> Result<String, Response> {
-    if app.ipa_path.is_none() {
+    if app.ipa_path.is_none() && app.bundle_id != "com.SideStore.SideStore" {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -681,7 +684,10 @@ async fn enqueue_refresh(state: &AppState, app: &db::AppRow) -> Result<String, R
     }
     let ipa_len = match &app.ipa_path {
         Some(path) => tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0),
-        None => 0,
+        None => tokio::fs::metadata(api::sidebridge_ipa_path(state))
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0),
     };
     let disk_reservation = api::reserve_disk_bytes(
         state,
@@ -762,7 +768,7 @@ async fn refresh_device(
     let mut last_error: Option<String> = None;
     for app in &apps {
         if !app.refresh_enabled
-            || app.ipa_path.is_none()
+            || (app.ipa_path.is_none() && app.bundle_id != "com.SideStore.SideStore")
             || app.installed_at.is_none()
             || app.account_id.is_none()
         {
@@ -959,6 +965,10 @@ async fn set_anisette(
 /// 无共享 IPA 文件清理（与门户 remove_unshared_ipa_file 同
 /// 安全口径：只删 ipa_dir 内的普通文件，符号链接只 unlink）。
 async fn remove_unshared_ipa_file(state: &AppState, path: &str) {
+    // 服务器存的 SideBridge 自家包是共享资产，删应用/设备不删它。
+    if std::path::Path::new(path) == api::sidebridge_ipa_path(state) {
+        return;
+    }
     let shared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
         .bind(path)
         .fetch_one(&state.db)
@@ -2641,15 +2651,32 @@ async fn admin_app_icon(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
-        return resp;
-    }
     let app = match db::get_app(&state.db, &id).await {
         Ok(Some(app)) => app,
         Ok(None) => return not_found("应用"),
         Err(e) => return internal(e),
     };
-    let Some(ipa_path) = app.ipa_path.clone() else {
+    // 管理员令牌（小助手）或本设备令牌（手机，只许取自己设备
+    // 的应用图标）二选一；都没有按管理员令牌的原错误返回。
+    if let Err(admin_resp) = helper::require_helper_admin(&state, &headers).await {
+        let device_ok = match auth::require_device_auth(&state, &headers).await {
+            Ok(Some(udid)) => match db::get_device(&state.db, &app.device_id).await {
+                Ok(Some(device)) => device.udid == udid,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !device_ok {
+            return admin_resp;
+        }
+    }
+    // 存量 SideBridge 记录 ipa_path 为空时回退到服务器存的自家包，
+    // 不用重装就有图标。
+    let ipa_path = app.ipa_path.clone().or_else(|| {
+        (app.bundle_id == "com.SideStore.SideStore")
+            .then(|| api::sidebridge_ipa_path(&state).to_string_lossy().to_string())
+    });
+    let Some(ipa_path) = ipa_path else {
         return api_error(
             StatusCode::NOT_FOUND,
             "icon_not_found",

@@ -703,6 +703,19 @@ fn is_exempt(path: &str, headers: &HeaderMap) -> bool {
     if path == "/onboard/api/state" && scoped_helper_present {
         return true;
     }
+    // 手机取应用图标：只带设备令牌也放行到 handler，handler
+    // 验令牌且只许取本设备应用的图标。
+    let device_token_present = headers
+        .get("x-device-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if device_token_present
+        && path.starts_with("/helper/api/admin/apps/")
+        && path.ends_with("/icon")
+    {
+        return true;
+    }
     let helper_admin_present = headers
         .get("x-helper-admin-token")
         .and_then(|v| v.to_str().ok())

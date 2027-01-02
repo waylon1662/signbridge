@@ -482,6 +482,10 @@ async fn remove_unshared_ipa_file(
     state: &crate::server::state::AppState,
     path: &str,
 ) {
+    // 服务器存的 SideBridge 自家包是共享资产，删应用/设备不删它。
+    if std::path::Path::new(path) == crate::server::api::sidebridge_ipa_path(state) {
+        return;
+    }
     let shared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
         .bind(path)
         .fetch_one(&state.db)
