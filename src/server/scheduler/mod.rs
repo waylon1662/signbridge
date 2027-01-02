@@ -473,9 +473,6 @@ pub async fn enqueue_job(state: &AppState, req: JobRequest) -> Result<(), String
 
 async fn remove_unshared_ipa(state: &AppState, app: &db::AppRow) {
     let Some(path) = &app.ipa_path else { return };
-    if std::path::Path::new(path) == crate::server::api::sidebridge_ipa_path(state) {
-        return;
-    }
     let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE ipa_path = ?")
         .bind(path)
         .fetch_one(&state.db)
@@ -918,16 +915,8 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             let app = db::get_app(&state.db, &req.app_id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("App {} not found", req.app_id))?;
-            match app.ipa_path {
-                Some(path) => path,
-                // SideBridge 存量记录没挂包路径：用服务器存的自家包续签。
-                None if app.bundle_id == "com.SideStore.SideStore" => {
-                    crate::server::api::sidebridge_ipa_path(state)
-                        .to_string_lossy()
-                        .to_string()
-                }
-                None => return Err(anyhow::anyhow!("App has no stored IPA")),
-            }
+            app.ipa_path
+                .ok_or_else(|| anyhow::anyhow!("App has no stored IPA"))?
         }
     };
 
@@ -1095,31 +1084,19 @@ async fn sign_sidebridge(
         "UPDATE apps SET bundle_id = ?, display_name = ?, version = COALESCE(?, version) WHERE id = ?",
     ).bind(&info.bundle_id).bind(&info.display_name).bind(&info.version).bind(&req.app_id)
     .execute(&state.db).await;
-    // 下载到的原包存为服务器自家包并挂到应用记录：图标提取、
-    // 自续签都认这份包，不再出现无图标/无 IPA。存失败不挡签名，
-    // 图标接口还有兜底路径。
-    let stored = crate::server::api::sidebridge_ipa_path(state);
-    if let Some(parent) = stored.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let staging = stored.with_extension("ipa.tmp");
-    if tokio::fs::copy(&orig, &staging).await.is_ok()
-        && tokio::fs::rename(&staging, &stored).await.is_ok()
-    {
-        let _ = sqlx::query("UPDATE apps SET ipa_path = ? WHERE id = ?")
-            .bind(stored.to_string_lossy().to_string())
-            .bind(&req.app_id)
-            .execute(&state.db)
-            .await;
-    } else {
-        let _ = tokio::fs::remove_file(&staging).await;
-    }
     let _ = db::update_job_progress(&state.db, &req.job_id, 0, "signing").await;
     let bundle_id = crate::server::api::sign_ipa_guarded(
         state, &orig, &dir, false, true, None, None, None, None,
         Some(&device.udid),
     ).await.map_err(|e| anyhow::anyhow!(e))?;
-    // 原包用完即删，临时文件夹只留 signed.ipa 等助手下载。
+    // 原包存为正式 SideBridge 包（图标/续签/自续签都靠它），
+    // 临时文件夹只留 signed.ipa 等助手下载。
+    let stored = crate::server::api::sidebridge_ipa_path(state);
+    if tokio::fs::copy(&orig, &stored).await.is_ok() {
+        let _ = sqlx::query("UPDATE apps SET ipa_path = ? WHERE id = ?")
+            .bind(stored.to_string_lossy().to_string()).bind(&req.app_id)
+            .execute(&state.db).await;
+    }
     let _ = tokio::fs::remove_file(&orig).await;
     Ok(bundle_id)
 }
