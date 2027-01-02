@@ -1189,7 +1189,20 @@ async fn delete_app(
             Ok(None) => return not_found("设备"),
             Err(e) => return internal(e),
         };
-        let pairing_bytes = match state.crypto.decrypt_with_context(
+        // 助手插 USB 时本地读已装列表上报（source=usb）：服务端在
+    // VPS 上够不着家里局域网 IP，不该逼用户手填 IP。没上报才
+    // 走服务端按已识别 IP（mDNS/已存）实连。
+    let reported: Option<std::collections::HashSet<String>> =
+        serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+            v.get("installedBundleIds")?.as_array().map(|a| {
+                a.iter().filter_map(|x| x.as_str().map(|x| x.to_string()))
+                    .filter(|x| !x.is_empty() && x.len() <= 255).collect()
+            })
+        }).filter(|set: &std::collections::HashSet<String>| !set.is_empty());
+    let installed = if let Some(set) = reported {
+        set
+    } else {
+    let pairing_bytes = match state.crypto.decrypt_with_context(
             &crate::server::crypto::ctx_device_pairing(&device.udid),
             &device.pairing_blob,
         ) {
@@ -1866,6 +1879,7 @@ async fn admin_device_sync(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(resp) = helper::require_helper_admin(&state, &headers).await {
         return resp;
@@ -1875,6 +1889,19 @@ async fn admin_device_sync(
         Ok(None) => return not_found("设备"),
         Err(e) => return internal(e),
     };
+    // 助手插 USB 时本地读已装列表上报（source=usb）：服务端在
+    // VPS 上够不着家里局域网 IP，不该逼用户手填 IP。没上报才
+    // 走服务端按已识别 IP（mDNS/已存）实连。
+    let reported: Option<std::collections::HashSet<String>> =
+        serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+            v.get("installedBundleIds")?.as_array().map(|a| {
+                a.iter().filter_map(|x| x.as_str().map(|x| x.to_string()))
+                    .filter(|x| !x.is_empty() && x.len() <= 255).collect()
+            })
+        }).filter(|set: &std::collections::HashSet<String>| !set.is_empty());
+    let installed = if let Some(set) = reported {
+        set
+    } else {
     let pairing_bytes = match state.crypto.decrypt_with_context(
         &crypto::ctx_device_pairing(&device.udid),
         &device.pairing_blob,
@@ -1888,7 +1915,7 @@ async fn admin_device_sync(
             )
         }
     };
-    let installed = match sideload::list_installed_bundle_ids(
+    match sideload::list_installed_bundle_ids(
         &device.ip,
         device.mdns_ip.as_deref(),
         sideload::pairing_port(device.port),
@@ -1905,6 +1932,7 @@ async fn admin_device_sync(
                 format!("设备不可达：{e}"),
             )
         }
+    }
     };
     if installed.is_empty() {
         return api_error(
@@ -1917,7 +1945,7 @@ async fn admin_device_sync(
         Ok(rows) => rows,
         Err(e) => return internal(e),
     };
-    let known: Vec<_> = rows.iter().filter(|r| r.installed_at.is_some()).collect();
+    let known: Vec<_> = rows.iter().filter(|r| r.installed_at.is_some() || installed.contains(&r.bundle_id)).collect();
     let missing: Vec<_> = known
         .iter()
         .filter(|r| !installed.contains(&r.bundle_id))
@@ -1932,10 +1960,21 @@ async fn admin_device_sync(
     let mut pruned: Vec<String> = Vec::new();
     let mut pending_stale: Vec<String> = Vec::new();
     for app in &rows {
-        if app.installed_at.is_none() {
+        if app.installed_at.is_none() && !installed.contains(&app.bundle_id) {
             continue;
         }
         if installed.contains(&app.bundle_id) {
+            // USB 同步实证已装：补 installed_at，剩余天数不再未知；
+            // SideBridge 补挂已存原包，图标/续签不再报无 IPA。
+            let sb_ipa = crate::server::api::sidebridge_ipa_path(&state);
+            let sb_ipa = (app.bundle_id == "com.SideStore.SideStore"
+                && sb_ipa.is_file())
+                .then(|| sb_ipa.to_string_lossy().to_string());
+            let _ = sqlx::query(
+                "UPDATE apps SET installed_at = COALESCE(installed_at, ?), \
+                 ipa_path = COALESCE(ipa_path, ?) WHERE id = ?")
+                .bind(auth::now()).bind(&sb_ipa).bind(&app.id)
+                .execute(&state.db).await;
             let _ = sqlx::query("UPDATE apps SET stale_count = 0, stale_since = NULL WHERE id = ?")
                 .bind(&app.id)
                 .execute(&state.db)
@@ -2094,9 +2133,12 @@ async fn admin_sign_sidebridge(
     };
     // 占位 app 行（真实 bundle 下载后校正）；ipa_path 不指向
     // 临时包，删净后不留悬空引用。
+    let stored_sb = crate::server::api::sidebridge_ipa_path(&state);
+    let stored_sb = stored_sb.is_file()
+        .then(|| stored_sb.to_string_lossy().to_string());
     let app_id = match db::upsert_app(&state.db, &uuid::Uuid::new_v4().to_string(),
-        &device.id, "com.SideStore.SideStore", "SideBridge", None, None,
-        Some(&account.id)).await {
+        &device.id, "com.SideStore.SideStore", "SideBridge", None,
+        stored_sb.as_deref(), Some(&account.id)).await {
         Ok(id) => id,
         Err(e) => return internal(e),
     };
