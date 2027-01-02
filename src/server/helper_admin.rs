@@ -1789,17 +1789,13 @@ async fn admin_certificates(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    // 免费团队证书上限口径与 onboard cert-status 一致。
-    let cert_limit = match team.r#type.as_deref() {
-        Some(t)
-            if t.to_ascii_lowercase()
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|token| token == "free") =>
-        {
-            Some(api::FREE_TEAM_CERT_LIMIT)
-        }
-        _ => None,
-    };
+    // 免费团队证书上限口径与 onboard cert-status 一致：
+    // 类型名判不出免费（个人团队是 Individual），结合
+    // AppID 上限快照判，见 api::cert_limit_for。
+    let cert_limit = api::cert_limit_for(
+        team.r#type.as_deref(),
+        ops::stored_app_id_max(&state.db).await,
+    );
     let certs = match dev_session.list_ios_certs(&team).await {
         Ok(certs) => certs,
         Err(e) => {
